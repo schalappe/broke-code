@@ -4,7 +4,7 @@
  * Never sends `tools`, never reads `tool_calls` (ADR 0001). Failures returned as typed values, never thrown.
  * Asks for usage (`stream_options`) and reads the counts a reply reports; a model that refuses the field gets one
  * resend without it, remembered in `ProviderSupport`, which a completed reply's prompt tokens also teach the model's
- * characters per token.
+ * characters per token. A 429 is sent again after its rate limit wait (`rateLimit`).
  * Only module that knows the reasoning wire shapes: callers see the reasoning and the answer apart.
  * One network path for every request: `http`/`https` requests, with the provider's CA trust (see `tls`).
  */
@@ -20,6 +20,15 @@ import { REPLY_MAX_LENGTH, type ReasoningEffort, type ReportedUsage } from "./pr
 import { type CutOffReason, describeProviderError, type ErrorText, type ProviderError } from "./providerError";
 import type { ProviderSupport } from "./providerSupport";
 import type { Provider } from "./providers";
+import {
+  bodyReset,
+  hintReadTime,
+  RATE_LIMIT_MAX_WAIT_MS,
+  RATE_LIMITED,
+  rateLimitWait,
+  retryAfterReset,
+  sleep,
+} from "./rateLimit";
 import { readSseData, SseEventTooLargeError } from "./sse";
 import { certificateErrorCode, providerTrust } from "./tls";
 
@@ -71,7 +80,22 @@ export type NetworkOptions = {
   timeoutMs?: number;
   /** Replaces the system host name resolution. */
   lookup?: LookupFunction;
+  /** Replaces the rate limit wait's timer; resolves true when the whole wait ran. */
+  sleep?: (ms: number, signal: AbortSignal) => Promise<boolean>;
+  /** Replaces `Date.now` for when headers arrive and when a rate limit wait starts; moved on by a replaced `sleep`. */
+  now?: () => number;
+  /** Replaces `steadyNow`, the clock of a request's rate limit deadline; moved on by a replaced `sleep`. */
+  steadyNow?: () => number;
 };
+
+/**
+ * Milliseconds on a clock that setting the Mac's clock back does not move, and that runs while the Mac sleeps: in the
+ * extension host, Node reads `performance.now` from libuv's `uv_hrtime`, `mach_continuous_time` on macOS. Measures a
+ * rate limit's 5 minutes, which `Date.now` would stretch by as much as the clock is set back.
+ */
+function steadyNow(): number {
+  return performance.now();
+}
 
 /**
  * Build streaming chat request. Body: `model`, `messages`, `stream: true`, `reasoning_effort` when one is picked, and,
@@ -141,6 +165,8 @@ export type StreamChatOptions = {
   onContent: (text: string) => void;
   /** Called with each non-empty piece of the reasoning, in order, tags removed. */
   onReasoning: (text: string) => void;
+  /** Called as each rate limit wait starts, with when the request is sent again, in epoch milliseconds. */
+  onRateLimited?: (retryAt: number) => void;
   network?: NetworkOptions;
 };
 
@@ -250,17 +276,19 @@ const FIELD_REFUSAL_STATUSES = new Set([400, 422]);
  * model refuses it. A 400 or 422 to a request with the field, while the model has not accepted the field and the user
  * has not stopped, is sent once more without it; a started stream then marks the model `refuses`. A started stream to
  * a request with the field marks it `accepts`. Any other answer is sent once, and a second failure is reported as is.
+ * Each of the two requests waits out its own 429s (`exchangeWithinRateLimit`), so a wait resends the very body that
+ * was refused; the two share one deadline, set at the first 429, which the resend without the field respects too.
  */
 async function openStream(access: ProviderAccess, options: StreamChatOptions): Promise<Sent> {
   const { model, messages, signal, support, reasoningEffort } = options;
   const { provider } = access;
-  const network = options.network ?? {};
+  const budget: RateLimitBudget = { backoffs: 0 };
   const askUsage = support.usageField(provider, model) !== "refuses";
-  const exchanged = await exchange(
+  const exchanged = await exchangeWithinRateLimit(
     access,
     buildChatRequest(access, model, messages, askUsage, reasoningEffort),
-    network,
-    signal,
+    options,
+    budget,
   );
   if (!exchanged.ok) return exchanged;
   const { response } = exchanged;
@@ -281,9 +309,76 @@ async function openStream(access: ProviderAccess, options: StreamChatOptions): P
     const detail = read.ok ? errorDetail(read.text) : "";
     return { ok: false, error: { kind: "rejected", provider: provider.name, status: response.status, detail } };
   }
-  const resent = await send(access, buildChatRequest(access, model, messages, false, reasoningEffort), network, signal);
-  if (resent.ok) support.usageFieldRefused(provider, model);
-  return resent;
+  const resent = await exchangeWithinRateLimit(
+    access,
+    buildChatRequest(access, model, messages, false, reasoningEffort),
+    options,
+    budget,
+  );
+  const sent = resent.ok ? await classify(provider.name, resent.response) : resent;
+  if (sent.ok) support.usageFieldRefused(provider, model);
+  return sent;
+}
+
+/**
+ * A chat request held on rate limits: `deadline`, 5 minutes after its first 429, on the `steadyNow` clock; `refusal`, its
+ * latest 429 waited out, reported in place of any resend that would leave after `deadline`.
+ */
+type RateLimitHold = { deadline: number; refusal: Sent };
+
+/**
+ * One chat request's rate limit state: `backoffs`, how many of its waits had no named reset and so took the backoff;
+ * `hold`, set at its first wait: no resend after its deadline, whatever the waits, the time spent reading 429 bodies or
+ * between them, and a Mac asleep during a wait added up to.
+ */
+type RateLimitBudget = { backoffs: number; hold?: RateLimitHold };
+
+/** Why a 429 body read for its reset was cut. */
+const HINT_READ_CUT = "the 5 minutes of rate limit waits ran out before it arrived";
+
+/**
+ * `exchange`, sent again unchanged after each HTTP 429 once the rate limit wait has run (`rateLimitWait`), never after
+ * the request's deadline (`exchange` checks it as each resend leaves); else the last 429, classified. A usable
+ * `Retry-After` alone schedules the resend and the body is released unread. Without one, the body is read for its hint
+ * until the deadline (`hintReadTime`), and a body that is cut, capped, or in an encoding the client cannot decode gives
+ * no hint, so the backoff applies; the read's outcome is what reports the 429. A Stop during a wait ends it at once and returns the 429, which the caller
+ * reads as stopped. No reply text was delivered before a 429, so nothing is repeated.
+ */
+async function exchangeWithinRateLimit(
+  access: ProviderAccess,
+  request: HttpRequest,
+  options: StreamChatOptions,
+  budget: RateLimitBudget,
+): Promise<Sent> {
+  const { signal } = options;
+  const network = options.network ?? {};
+  const now = network.now ?? Date.now;
+  const steady = network.steadyNow ?? steadyNow;
+  const name = access.provider.name;
+  for (;;) {
+    const exchanged = await exchange(access, request, network, signal, budget.hold);
+    if (!exchanged.ok || exchanged.response.status !== RATE_LIMITED) return exchanged;
+    const { response } = exchanged;
+    // [>]: The deadline is on the steady clock, a reset on the wall clock -> a wait is their two spans compared.
+    const deadline = budget.hold?.deadline ?? steady() + RATE_LIMIT_MAX_WAIT_MS;
+    // [!]: The header needs no body: one that will not decode or stalls must not stop or delay a resend it names.
+    const named = retryAfterReset(response.retryAfter, response.receivedAt);
+    const readFor = named === undefined ? hintReadTime(deadline - steady()) : undefined;
+    const limited = readFor === undefined ? undefined : await classify(name, response, readFor);
+    const reset = named ?? (limited?.ok === false ? limited.resetAt : undefined);
+    const waitFrom = now();
+    const delay = rateLimitWait(reset, waitFrom, budget.backoffs, deadline - steady());
+    if (delay === undefined || signal.aborted) return limited ?? (await classify(name, response));
+    if (!limited) release(response.body);
+    if (reset === undefined) budget.backoffs++;
+    const refusal = limited ?? {
+      ok: false,
+      error: { kind: "rejected", provider: name, status: RATE_LIMITED, detail: "" },
+    };
+    budget.hold = { deadline, refusal };
+    options.onRateLimited?.(waitFrom + delay);
+    if (!(await (network.sleep ?? sleep)(delay, signal))) return refusal;
+  }
 }
 
 const THINK_OPEN = "<think>";
@@ -389,6 +484,9 @@ function partialSuffix(text: string, tag: string): number {
 type ProviderResponse = {
   status: number;
   location: string | undefined;
+  retryAfter: string | undefined;
+  /** When the headers arrived, in epoch milliseconds: what a `Retry-After` in seconds counts from. */
+  receivedAt: number;
   body: ReadableStream<Uint8Array>;
   unsupportedEncoding?: string;
 };
@@ -403,7 +501,8 @@ const DECODERS = new Map<string, () => NodeJS.ReadWriteStream>([
   ["br", zlib.createBrotliDecompress],
 ]);
 
-type Sent = { ok: true; response: ProviderResponse } | { ok: false; error: ProviderError };
+/** `resetAt`: on a 429, when its error message says the limit resets (`bodyReset`), in epoch milliseconds. */
+type Sent = { ok: true; response: ProviderResponse } | { ok: false; error: ProviderError; resetAt?: number };
 
 /**
  * Send request with the provider's CA trust and classify non-2xx. Caller checks own signal to tell stop from
@@ -419,16 +518,23 @@ async function send(
   return exchanged.ok ? await classify(access.provider.name, exchanged.response) : exchanged;
 }
 
-/** Send request with the provider's CA trust; the response whatever its status, or why none came. */
+/**
+ * Send request with the provider's CA trust; the response whatever its status, or why none came. Under a rate limit
+ * `hold`, a request that would leave after its deadline is not sent, and the hold's 429 is returned instead.
+ */
 async function exchange(
   access: ProviderAccess,
   request: HttpRequest,
   network: NetworkOptions,
   signal?: AbortSignal,
+  hold?: RateLimitHold,
 ): Promise<Sent> {
   const { name, baseUrl } = access.provider;
   const trust = await providerTrust(access.provider);
   if (!trust.ok) return trust;
+  // [!]: Checked here, the last step every resend passes before it leaves, after the CA loads: a wait's timer that
+  // fires late (a Mac asleep) or a slow usage-field refusal must not send past the deadline.
+  if (hold && (network.steadyNow ?? steadyNow)() > hold.deadline) return hold.refusal;
   try {
     return { ok: true, response: await transmit(request, trust.ca, network, signal) };
   } catch (error) {
@@ -438,8 +544,11 @@ async function exchange(
   }
 }
 
-/** A 2xx response the client can decode, or the error its status, encoding, or body gives. */
-async function classify(name: string, response: ProviderResponse): Promise<Sent> {
+/**
+ * A 2xx response the client can decode, or the error its status, encoding, or body gives. `hintReadMs`: for a 429 read
+ * for its reset, how long its body may take; a body cut by it is reported as unreadable.
+ */
+async function classify(name: string, response: ProviderResponse, hintReadMs?: number): Promise<Sent> {
   const { status } = response;
   const redirected = status >= 300 && status < 400;
   if (redirected || status === 401 || status === 403) {
@@ -461,10 +570,18 @@ async function classify(name: string, response: ProviderResponse): Promise<Sent>
     };
   }
   if (status >= 200 && status < 300) return { ok: true, response };
-  const read = await readText(response.body, ERROR_BODY_MAX_BYTES);
-  if (!read.ok)
-    return { ok: false, error: { kind: "rejected", provider: name, status, detail: "", bodyReadError: read.cause } };
-  return { ok: false, error: { kind: "rejected", provider: name, status, detail: errorDetail(read.text) } };
+  const cut = hintReadMs === undefined ? undefined : { ms: hintReadMs, cause: HINT_READ_CUT };
+  const read = await readText(response.body, ERROR_BODY_MAX_BYTES, cut);
+  const error: ProviderError = read.ok
+    ? { kind: "rejected", provider: name, status, detail: errorDetail(read.text) }
+    : { kind: "rejected", provider: name, status, detail: "", bodyReadError: read.cause };
+  // [>]: The decoded message, not the raw JSON: an escaped line break (`\n`) would hide the reset after it. Only a
+  // whole body: a cap may cut "1m30s" after "1m".
+  const resetAt =
+    status === RATE_LIMITED && read.ok && read.complete
+      ? bodyReset(errorText(read.text), response.receivedAt)
+      : undefined;
+  return resetAt === undefined ? { ok: false, error } : { ok: false, error, resetAt };
 }
 
 /**
@@ -504,7 +621,7 @@ function transmit(
         timer.refresh();
         incoming.once("close", () => clearTimeout(timer));
         try {
-          resolve(responseOf(incoming, () => timer.refresh()));
+          resolve(responseOf(incoming, (network.now ?? Date.now)(), () => timer.refresh()));
         } catch (error) {
           // [!]: Thrown here, an error would escape the client as an uncaught exception.
           incoming.destroy();
@@ -528,12 +645,17 @@ function transmit(
 }
 
 /**
- * Response of `incoming` with its body decoded. `onChunk` runs for each raw body chunk, to re-arm the idle timer.
+ * Response of `incoming`, its headers arrived at `receivedAt`, with its body decoded. `onChunk` runs for each raw body chunk, to re-arm the idle timer.
  * Content codings are case-insensitive (RFC 9110 8.4.1). One coding is supported; a list of several, like any coding
  * outside `DECODERS`, is reported as unsupported.
  */
-function responseOf(incoming: http.IncomingMessage, onChunk: () => void): ProviderResponse {
-  const response = { status: incoming.statusCode ?? 0, location: incoming.headers.location };
+function responseOf(incoming: http.IncomingMessage, receivedAt: number, onChunk: () => void): ProviderResponse {
+  const response = {
+    status: incoming.statusCode ?? 0,
+    location: incoming.headers.location,
+    retryAfter: incoming.headers["retry-after"],
+    receivedAt,
+  };
   const encoding = incoming.headers["content-encoding"]?.trim().toLowerCase() || "identity";
   const decoder = DECODERS.get(encoding);
   if (encoding !== "identity" && decoder === undefined) {
@@ -571,16 +693,29 @@ type TextRead = { ok: true; text: string; complete: boolean } | { ok: false; cau
 
 /**
  * Read body as UTF-8 text, at most `maxBytes`. Over the cap -> download cancelled, `complete: false`,
- * `text` = first `maxBytes` bytes.
+ * `text` = first `maxBytes` bytes. Not whole after `cut.ms` -> download cancelled, failed with `cut.cause`.
  */
-async function readText(body: ReadableStream<Uint8Array>, maxBytes: number): Promise<TextRead> {
+async function readText(
+  body: ReadableStream<Uint8Array>,
+  maxBytes: number,
+  cut?: { ms: number; cause: string },
+): Promise<TextRead> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let text = "";
   let bytes = 0;
+  let late = false;
+  // [>]: Cancelling ends a pending `read` as done, so the loop below sees `late` at once.
+  const timer =
+    cut &&
+    setTimeout(() => {
+      late = true;
+      reader.cancel().catch(noop);
+    }, cut.ms);
   try {
     for (;;) {
       const { done, value } = await reader.read();
+      if (late) return { ok: false, cause: cut!.cause };
       if (done) return { ok: true, text: text + decoder.decode(), complete: true };
       if (bytes + value.byteLength > maxBytes) {
         reader.cancel().catch(() => {
@@ -592,7 +727,9 @@ async function readText(body: ReadableStream<Uint8Array>, maxBytes: number): Pro
       text += decoder.decode(value, { stream: true });
     }
   } catch (error) {
-    return { ok: false, cause: describeError(error) };
+    return { ok: false, cause: late ? cut!.cause : describeError(error) };
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -671,16 +808,21 @@ function parseModelIds(body: string): string[] | undefined {
   return ids.every((id) => id !== undefined) ? ids : undefined;
 }
 
-/** `error.message` of `{ error: { message } }` (OpenAI, Ollama), else raw body truncated. */
+/** `error.message` of `{ error: { message } }` (OpenAI, Ollama), else raw body, truncated. */
 function errorDetail(body: string): string {
+  return truncate(errorText(body));
+}
+
+/** `error.message` of `{ error: { message } }` (OpenAI, Ollama), else raw body trimmed, whole. */
+function errorText(body: string): string {
   try {
     const value: unknown = JSON.parse(body);
     const message = isRecord(value) ? errorMessage(value.error) : undefined;
-    if (message) return truncate(message);
+    if (message) return message;
   } catch {
     // [>]: Not JSON -> raw body below.
   }
-  return truncate(body.trim());
+  return body.trim();
 }
 
 function errorMessage(error: unknown): string | undefined {

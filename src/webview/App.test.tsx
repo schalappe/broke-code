@@ -66,6 +66,93 @@ function render(reply: Omit<Reply, "role">): string {
   return renderToStaticMarkup(<App state={state} language="en" />);
 }
 
+describe("rate limit wait", () => {
+  /** A reply waiting on `rateLimit`, as the last entry of the conversation. */
+  function waitingState(rateLimit: ChatState["rateLimit"]): ChatState {
+    return {
+      providers: ["P"],
+      skipped: [],
+      skillWarnings: [],
+      ...unsaved,
+      provider: "P",
+      models: { status: "loaded", models: ["m"] },
+      model: "m",
+      reasoningEffort: undefined,
+      rateLimit,
+      entries: [
+        { role: "user", content: "Hi", mentions: [] },
+        { role: "assistant", reasoning: "", content: "", status: "waiting" },
+      ],
+    };
+  }
+
+  function waiting(rateLimit: ChatState["rateLimit"], language = "en"): string {
+    return renderToStaticMarkup(<App state={waitingState(rateLimit)} language={language} />);
+  }
+
+  test("replaces the waiting status with who refused, when the request goes again, and the seconds left", () => {
+    const retryAt = Date.now() + 41_500;
+    const html = waiting({ provider: "AI4DEV", retryAt });
+    const time = new Date(retryAt).toLocaleTimeString("en");
+    expect(html).toContain(`<span role="status">AI4DEV limits the request rate. Sending again at ${time}.</span>`);
+    expect(html).toContain('<span aria-hidden="true">42 s left</span>');
+    expect(html).not.toContain("Waiting for the reply…");
+  });
+
+  test("writes the time in the panel's language, not the runtime's", () => {
+    const retryAt = Date.parse("2026-12-02T15:24:50Z");
+    // [>]: One of the two differs from the runtime's default, whatever it is: 24-hour against AM/PM.
+    for (const language of ["fr", "en-US"]) {
+      expect(waiting({ provider: "P", retryAt }, language)).toContain(
+        `Sending again at ${new Date(retryAt).toLocaleTimeString(language)}.`,
+      );
+    }
+  });
+
+  test("shows the waiting status without a wait, and no time left below zero", () => {
+    expect(waiting(undefined)).toContain('<span role="status">Waiting for the reply…</span></p>');
+    expect(waiting({ provider: "P", retryAt: Date.now() - 5_000 })).toContain("0 s left");
+  });
+
+  test("keeps the waiting status's live region through the wait, its text replaced, and leaves the count outside", async () => {
+    await withPanel(waitingState(undefined), async ({ host, show }) => {
+      const status = () => host.querySelector('.loading [role="status"]');
+      const region = status();
+      expect(region?.textContent).toBe("Waiting for the reply…");
+      await show(waitingState({ provider: "P", retryAt: Date.now() + 42_000 }));
+      // [>]: The very node: a region mounted with its text already in may go unannounced.
+      expect(status()).toBe(region);
+      expect(region?.textContent).toStartWith("P limits the request rate.");
+      expect(region?.querySelector('[aria-hidden="true"]')).toBeNull();
+      await show(waitingState(undefined));
+      expect(status()).toBe(region);
+      expect(region?.textContent).toBe("Waiting for the reply…");
+    });
+  });
+
+  test("counts down each second and stops at zero, leaving the live region alone", async () => {
+    await withPanel(waitingState(undefined), async ({ host, show }) => {
+      const now = Date.parse("2026-12-02T10:24:00Z");
+      jest.useFakeTimers({ now });
+      try {
+        await show(waitingState({ provider: "P", retryAt: now + 42_000 }));
+        const left = () => host.querySelector('.loading [aria-hidden="true"]')?.textContent;
+        const region = host.querySelector('.loading [role="status"]');
+        const sentence = region?.textContent;
+        expect(left()).toBe("42 s left");
+        await act(async () => jest.advanceTimersByTime(1_000));
+        expect(left()).toBe("41 s left");
+        expect(host.querySelector('.loading [role="status"]')).toBe(region);
+        expect(region?.textContent).toBe(sentence);
+        await act(async () => jest.advanceTimersByTime(50_000));
+        expect(left()).toBe("0 s left");
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+  });
+});
+
 describe("reasoning block", () => {
   test("is absent from a reply without reasoning", () => {
     expect(render({ reasoning: "", content: "", status: "waiting" })).not.toContain("<details");

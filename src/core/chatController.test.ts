@@ -132,6 +132,15 @@ const server = Bun.serve({
     }
     requests.set(prefix, [...(requests.get(prefix) ?? []), await request.json()]);
     if (prefix === "fails") return new Response("model crashed", { status: 500 });
+    // [>]: The first request of a `limited-<seconds>` prefix is refused with that Retry-After; the next streams "Hi".
+    const limit = /^limited-(\d+)$/.exec(prefix);
+    if (limit && requests.get(prefix)!.length === 1) {
+      return Response.json(
+        { error: { message: "Rate limit exceeded" } },
+        { status: 429, headers: { "retry-after": limit[1]! } },
+      );
+    }
+    if (limit) return scriptedResponse({ content: "Hi" });
     const script = scripts.get(prefix);
     if (script) return scriptedResponse(script.shift());
     if (prefix === "late-flush") {
@@ -307,6 +316,40 @@ describe("ChatController settings change during a reply", () => {
       content: "Partial end",
       status: "done",
     });
+  });
+});
+
+describe("ChatController rate limit wait", () => {
+  test("shows the wait while a 429 holds the reply, then streams it once the request goes through", async () => {
+    const provider: Provider = { name: "Limited", baseUrl: `http://localhost:${server.port}/limited-0/v1` };
+    const seen: { status: string | undefined; rateLimit: ChatState["rateLimit"] }[] = [];
+    const { controller, state } = await ready(provider, noMentions, (published) => {
+      const last = published.entries.at(-1);
+      seen.push({ status: last?.role === "assistant" ? last.status : undefined, rateLimit: published.rateLimit });
+    });
+    const before = Date.now();
+    await controller.send("Hi");
+    const wait = seen.find((shown) => shown.rateLimit !== undefined)?.rateLimit;
+    expect(wait?.provider).toBe("Limited");
+    expect(wait?.retryAt).toBeGreaterThanOrEqual(before + 1_000);
+    // [>]: The first text clears the wait, while the request is still open, not only once it ends.
+    expect(seen.find((shown) => shown.status === "streaming")).toEqual({ status: "streaming", rateLimit: undefined });
+    expect(state().rateLimit).toBeUndefined();
+    expect(state().entries.at(-1)).toMatchObject({ status: "done", content: "Hi" });
+    expect(requests.get("limited-0")).toHaveLength(2);
+  });
+
+  test("Stop during the wait ends the reply stopped, sends nothing more, and clears the wait", async () => {
+    const provider: Provider = { name: "Limited", baseUrl: `http://localhost:${server.port}/limited-60/v1` };
+    const { controller, state } = await ready(provider);
+    const sent = controller.send("Hi");
+    await until(state, (s) => s.rateLimit !== undefined);
+    expect(state().entries.at(-1)).toMatchObject({ status: "waiting" });
+    controller.stop();
+    await sent;
+    expect(state().rateLimit).toBeUndefined();
+    expect(state().entries.at(-1)).toMatchObject({ status: "stopped" });
+    expect(requests.get("limited-60")).toHaveLength(1);
   });
 });
 

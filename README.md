@@ -111,6 +111,14 @@ provider. For a provider that needs no key, such as Ollama, leave the box empty.
 Keys live in the editor's secret storage (the macOS Keychain), never in `settings.json`. broke-code sends a key to its
 own provider only, as a bearer token.
 
+## Rate limits
+
+When a provider refuses a request because you have hit its rate limit (HTTP 429), broke-code waits and sends the
+request again. It waits until the reset time the provider gives, or 10, 20, 40, then 80 seconds when it gives none.
+The reply shows when it sends again and counts down. Stop cancels the wait. broke-code never sends a request again
+later than 5 minutes after its first 429. When the limit resets later than that, the chat shows the provider's error
+and its Retry button.
+
 ## Mention files and folders
 
 Type `@` in the message box to attach a workspace file or folder. A menu lists up to 20 rows.

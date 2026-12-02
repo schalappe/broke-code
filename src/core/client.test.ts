@@ -10,6 +10,7 @@ import {
 } from "./client";
 import { REPLY_MAX_LENGTH } from "./protocol";
 import { ProviderSupport } from "./providerSupport";
+import { RATE_LIMIT_MAX_WAIT_MS } from "./rateLimit";
 import { vllmOpening, vllmPlainStream, vllmReasoningRest } from "./vllmFixture";
 
 type Handler = (request: Request) => Response | Promise<Response>;
@@ -959,6 +960,376 @@ describe("the usage field", () => {
     expect(first.askedUsage).toEqual([true, false, true]);
     expect(support.usageField(first.access.provider, "other")).toBe("accepts");
     expect(support.usageField(first.access.provider, "m")).toBe("refuses");
+  });
+});
+
+describe("the rate limit wait", () => {
+  const reply = () => sse([delta("Hi", "stop"), "data: [DONE]\n\n"]);
+  const limited =
+    (headers: Record<string, string> = {}, message = "Rate limit exceeded") =>
+    () =>
+      Response.json({ error: { message } }, { status: 429, headers });
+  /** The start of a JSON error body, then nothing more while the connection stays open. */
+  const stalledBody = () =>
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"error":{"message":"Rate limit'));
+      },
+      pull: () => new Promise<void>(() => {}),
+    });
+
+  /**
+   * `access` answered by `answers` in turn, the last one repeating; `sent()`: how many requests arrived; `bodies`: the
+   * body of each, in order.
+   */
+  function scripted(prefix: string, answers: Handler[]) {
+    const bodies: string[] = [];
+    const access = routed(prefix, (request) => {
+      bodies.push(received.get(prefix)?.body ?? "");
+      return answers[Math.min(bodies.length, answers.length) - 1]!(request);
+    });
+    return { access, bodies, sent: () => bodies.length };
+  }
+
+  /**
+   * A wall clock and a steady clock that each fake wait moves on at once; `advance` moves both as a slow provider
+   * would, `setBack` the wall clock alone as a user setting the Mac's clock back would.
+   */
+  function fakeClock() {
+    let offset = 0;
+    let setBackBy = 0;
+    return {
+      now: () => Date.now() + offset - setBackBy,
+      steadyNow: () => performance.now() + offset,
+      advance: (ms: number) => {
+        offset += ms;
+      },
+      setBack: (ms: number) => {
+        setBackBy += ms;
+      },
+    };
+  }
+
+  /**
+   * Streams through `access` on `clock`, with a sleep that records each wait and moves `clock` on at once, by
+   * `oversleep` more than the wait (a Mac asleep while its timer runs), unless `signal` aborts.
+   */
+  async function chat(
+    access: ProviderAccess,
+    {
+      signal = new AbortController().signal,
+      support = new ProviderSupport(),
+      clock = fakeClock(),
+      timeoutMs,
+      oversleep = 0,
+    }: {
+      signal?: AbortSignal;
+      support?: ProviderSupport;
+      clock?: ReturnType<typeof fakeClock>;
+      timeoutMs?: number;
+      oversleep?: number;
+    } = {},
+  ) {
+    const waits: number[] = [];
+    const retryAts: number[] = [];
+    let content = "";
+    const outcome = await streamChat(access, {
+      model: "m",
+      messages: [{ role: "user", content: "Hi" }],
+      signal,
+      support,
+      onContent: (text) => {
+        content += text;
+      },
+      onReasoning: () => {},
+      onRateLimited: (at) => retryAts.push(at),
+      network: {
+        now: clock.now,
+        steadyNow: clock.steadyNow,
+        sleep: async (ms, waitSignal) => {
+          waits.push(ms);
+          clock.advance(ms + oversleep);
+          return !waitSignal.aborted;
+        },
+        ...(timeoutMs === undefined ? {} : { timeoutMs }),
+      },
+    });
+    return { outcome, waits, retryAts, content };
+  }
+
+  test("waits as long as Retry-After says, over the body's hint, then sends again and streams the reply", async () => {
+    const hinted = limited({ "retry-after": "7" }, "Please try again in 60s.");
+    const { access, sent } = scripted("limit-header", [hinted, reply]);
+    const before = Date.now();
+    const { outcome, waits, retryAts, content } = await chat(access);
+    expect(outcome).toEqual({ status: "done" });
+    expect(content).toBe("Hi");
+    expect(sent()).toBe(2);
+    expect(waits).toHaveLength(1);
+    expect(waits[0]).toBeGreaterThan(7_000);
+    expect(waits[0]).toBeLessThanOrEqual(8_000);
+    expect(retryAts[0]).toBeGreaterThanOrEqual(before + waits[0]!);
+  });
+
+  test("waits until the reset the body names when no header says it", async () => {
+    const reset = new Date(Date.now() + 30_000)
+      .toISOString()
+      .replace("T", " ")
+      .replace(/\.\d+Z$/, " UTC");
+    const message = `Rate limit exceeded. Limit type: tokens. Remaining: 0. Limit resets at: ${reset}`;
+    const { access } = scripted("limit-body", [limited({}, message), reply]);
+    const { outcome, waits } = await chat(access);
+    expect(outcome).toEqual({ status: "done" });
+    expect(waits[0]).toBeGreaterThan(28_000);
+    expect(waits[0]).toBeLessThanOrEqual(31_000);
+  });
+
+  test("reads the reset a JSON error message names after a line break", async () => {
+    const { access } = scripted("limit-break", [limited({}, "Rate limit reached.\nPlease try again in\n60s."), reply]);
+    const { outcome, waits } = await chat(access);
+    expect(outcome).toEqual({ status: "done" });
+    expect(waits[0]).toBeGreaterThan(59_000);
+    expect(waits[0]).toBeLessThanOrEqual(61_000);
+  });
+
+  test("doubles its wait when the provider says nothing about the reset", async () => {
+    const { access, sent } = scripted("limit-backoff", [limited(), limited(), limited(), reply]);
+    const { outcome, waits } = await chat(access);
+    expect(outcome).toEqual({ status: "done" });
+    expect(waits).toEqual([10_000, 20_000, 40_000]);
+    expect(sent()).toBe(4);
+  });
+
+  test("doubles only the waits without a named reset, all of them in one 5-minute budget", async () => {
+    const hinted = limited({ "retry-after": "0" });
+    const answers = [hinted, hinted, hinted, hinted, hinted, limited(), hinted, limited(), limited(), limited()];
+    const { access, sent } = scripted("limit-mixed", answers);
+    const { outcome, waits } = await chat(access);
+    expect(outcome).toMatchObject({ status: "failed", error: { kind: "rejected", status: 429 } });
+    // [>]: 5 s on the hinted 429s, then 10, 1, 20, 40, 80 s; a last 160 s wait would bring the 156 s past 300 s.
+    expect(waits).toEqual([1_000, 1_000, 1_000, 1_000, 1_000, 10_000, 1_000, 20_000, 40_000, 80_000]);
+    expect(sent()).toBe(11);
+  });
+
+  test("reports the 429 without waiting when the reset is more than 5 minutes away", async () => {
+    const { access, sent } = scripted("limit-far", [limited({ "retry-after": "301" }), reply]);
+    const { outcome, waits } = await chat(access);
+    expect(outcome).toEqual({
+      status: "failed",
+      error: { kind: "rejected", provider: "P-limit-far", status: 429, detail: "Rate limit exceeded" },
+    });
+    expect(waits).toEqual([]);
+    expect(sent()).toBe(1);
+  });
+
+  test("reports the last 429 once a resend would come more than 5 minutes after the first 429", async () => {
+    const { access, sent } = scripted("limit-endless", [limited()]);
+    const { outcome, waits } = await chat(access);
+    expect(outcome).toMatchObject({ status: "failed", error: { kind: "rejected", status: 429 } });
+    // [>]: A fifth wait, 160 s, would bring the 150 s waited so far past 300 s.
+    expect(waits).toEqual([10_000, 20_000, 40_000, 80_000]);
+    expect(sent()).toBe(5);
+  });
+
+  test("keeps every resend within 5 minutes of the first 429 when the Mac's clock is set back", async () => {
+    const clock = fakeClock();
+    const setBack = () => {
+      clock.setBack(120_000);
+      return limited()();
+    };
+    const { access, sent } = scripted("limit-set-back", [limited(), setBack, limited()]);
+    const { outcome, waits } = await chat(access, { clock });
+    expect(outcome).toMatchObject({ status: "failed", error: { kind: "rejected", status: 429 } });
+    // [>]: The 2 minutes the clock went back do not buy a fifth, 160 s wait past the 150 s waited.
+    expect(waits).toEqual([10_000, 20_000, 40_000, 80_000]);
+    expect(sent()).toBe(5);
+  });
+
+  test("counts the time 429s take to arrive in the 5 minutes, not the waits alone", async () => {
+    const clock = fakeClock();
+    // [>]: Each 429 arrives 100 s after its request, and its body stalls until the network timeout.
+    const slow = () => {
+      clock.advance(100_000);
+      return new Response(stalledBody(), { status: 429 });
+    };
+    const { access, sent } = scripted("limit-slow-429", [slow]);
+    const { outcome, waits } = await chat(access, { clock, timeoutMs: 200 });
+    expect(outcome).toMatchObject({ status: "failed", error: { kind: "rejected", status: 429, detail: "" } });
+    // [>]: 429s at 0, 110, 230, then 370 s, past the 300 s the request is held at most.
+    expect(waits).toEqual([10_000, 20_000, 40_000]);
+    expect(sent()).toBe(4);
+  });
+
+  test("reports the 429, sending nothing more, when the wait ends after the 5 minutes", async () => {
+    const { access, sent } = scripted("limit-overslept", [limited(), reply]);
+    // [>]: A 10 s wait scheduled well within the 5 minutes, whose timer fires 5 minutes late.
+    const { outcome, waits } = await chat(access, { oversleep: RATE_LIMIT_MAX_WAIT_MS });
+    expect(outcome).toEqual({
+      status: "failed",
+      error: { kind: "rejected", provider: "P-limit-overslept", status: 429, detail: "Rate limit exceeded" },
+    });
+    expect(waits).toEqual([10_000]);
+    expect(sent()).toBe(1);
+  });
+
+  test("reports the 429, sending nothing more, when a usage-field refusal arrives after the 5 minutes", async () => {
+    const clock = fakeClock();
+    const lateRefusal = () => {
+      clock.advance(RATE_LIMIT_MAX_WAIT_MS);
+      return Response.json({ error: { message: "unknown field" } }, { status: 400 });
+    };
+    const { access, sent } = scripted("limit-usage-late", [limited(), lateRefusal, reply]);
+    const { outcome, waits } = await chat(access, { clock });
+    expect(outcome).toEqual({
+      status: "failed",
+      error: { kind: "rejected", provider: "P-limit-usage-late", status: 429, detail: "Rate limit exceeded" },
+    });
+    expect(waits).toEqual([10_000]);
+    expect(sent()).toBe(2);
+  });
+
+  test("stops reading a 429 body for its reset at the 5 minutes, and reports the 429", async () => {
+    const clock = fakeClock();
+    const late = () => {
+      clock.advance(288_500);
+      return new Response(stalledBody(), { status: 429 });
+    };
+    const { access, sent } = scripted("limit-late-body", [limited(), late]);
+    const started = Date.now();
+    const { outcome, waits } = await chat(access, { clock, timeoutMs: 20_000 });
+    expect(outcome).toMatchObject({
+      status: "failed",
+      error: { kind: "rejected", status: 429, detail: "", bodyReadError: expect.stringContaining("5 minutes") },
+    });
+    expect(waits).toEqual([10_000]);
+    expect(sent()).toBe(2);
+    // [>]: About 1.5 s were left of the 5 minutes, far below the 20 s network timeout.
+    expect(Date.now() - started).toBeLessThan(5_000);
+  });
+
+  test("keeps every resend within 5 minutes of the first 429 whichever mu a delay is written with", async () => {
+    const { access } = scripted("limit-mu", [limited({}, "Please try again in 850\u03bcs.")]);
+    const { outcome, waits } = await chat(access);
+    expect(outcome).toMatchObject({ status: "failed", error: { kind: "rejected", status: 429 } });
+    // [>]: 850 µs, rounded to 1 ms and often already past, then the 1 s margin, each time.
+    for (const wait of waits) expect(wait === 1_000 || wait === 1_001).toBe(true);
+    expect(waits.length).toBeGreaterThan(250);
+    expect(waits.length).toBeLessThanOrEqual(300);
+  });
+
+  test("backs off on a 429 body in an unsupported encoding, and reports the encoding at last", async () => {
+    const zstd = () => new Response("not zstd", { status: 429, headers: { "content-encoding": "zstd" } });
+    const once = scripted("limit-zstd-backoff", [zstd, reply]);
+    const waited = await chat(once.access);
+    expect(waited.outcome).toEqual({ status: "done" });
+    expect(waited.waits).toEqual([10_000]);
+    expect(once.sent()).toBe(2);
+
+    const always = scripted("limit-zstd-endless", [zstd]);
+    const { outcome, waits } = await chat(always.access);
+    expect(outcome).toMatchObject({ status: "failed", error: { kind: "invalidResponse", encoding: "zstd" } });
+    expect(waits).toEqual([10_000, 20_000, 40_000, 80_000]);
+  });
+
+  test("reads no reset from a 429 body cut at its size cap", async () => {
+    const hint = "Try again in 1m";
+    // [>]: 64 KiB, the error body cap, end right after "1m" of "1m30s".
+    const body = `${"x".repeat(64 * 1024 - hint.length)}${hint}30s`;
+    const { access } = scripted("limit-capped", [() => new Response(body, { status: 429 }), reply]);
+    const { outcome, waits } = await chat(access);
+    expect(outcome).toEqual({ status: "done" });
+    expect(waits).toEqual([10_000]);
+  });
+
+  test("ends stopped, sending nothing more, when Stop lands during the wait", async () => {
+    const { access, sent } = scripted("limit-stop", [limited({ "retry-after": "5" }), reply]);
+    const stop = new AbortController();
+    const outcome = await streamChat(access, {
+      model: "m",
+      messages: [{ role: "user", content: "Hi" }],
+      signal: stop.signal,
+      support: new ProviderSupport(),
+      onContent: () => {},
+      onReasoning: () => {},
+      onRateLimited: () => stop.abort(),
+    });
+    expect(outcome).toEqual({ status: "stopped" });
+    expect(sent()).toBe(1);
+  });
+
+  test("waits on Retry-After without decoding a body in an unsupported encoding", async () => {
+    const zstd = () =>
+      new Response("not zstd", { status: 429, headers: { "retry-after": "7", "content-encoding": "zstd" } });
+    const { access, sent } = scripted("limit-zstd", [zstd, reply]);
+    const { outcome, waits } = await chat(access);
+    expect(outcome).toEqual({ status: "done" });
+    expect(waits).toHaveLength(1);
+    expect(waits[0]).toBeGreaterThan(7_000);
+    expect(sent()).toBe(2);
+  });
+
+  test("waits on Retry-After without reading a body that stalls after the headers", async () => {
+    const stalled = () => new Response(stalledBody(), { status: 429, headers: { "retry-after": "7" } });
+    const { access, sent } = scripted("limit-stalled", [stalled, reply]);
+    const { outcome, waits } = await chat(access);
+    expect(outcome).toEqual({ status: "done" });
+    expect(waits).toHaveLength(1);
+    expect(waits[0]).toBeGreaterThan(7_000);
+    expect(sent()).toBe(2);
+  });
+
+  test("counts a delay the body names from the headers, not from the end of a slow body", async () => {
+    const encoder = new TextEncoder();
+    const slow = () => {
+      let pulls = 0;
+      const body = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          if (pulls++ === 0) return controller.enqueue(encoder.encode('{"error":{"message":"Try again in 1s."'));
+          await Bun.sleep(1_500);
+          controller.enqueue(encoder.encode("}}"));
+          controller.close();
+        },
+      });
+      return new Response(body, { status: 429 });
+    };
+    const { access } = scripted("limit-slow", [slow, reply]);
+    const { outcome, waits } = await chat(access);
+    expect(outcome).toEqual({ status: "done" });
+    // [>]: The reset passed while the body arrived -> the margin alone is left to wait.
+    expect(waits).toEqual([1_000]);
+  });
+
+  test("sends again the very body the 429 answered, after a refused usage field", async () => {
+    const refusal = () => Response.json({ error: { message: "unknown field" } }, { status: 400 });
+    const { access, bodies } = scripted("limit-usage", [refusal, limited({ "retry-after": "1" }), reply]);
+    const support = new ProviderSupport();
+    const { outcome, waits } = await chat(access, { support });
+    expect(outcome).toEqual({ status: "done" });
+    expect(waits).toHaveLength(1);
+    expect(bodies.map((body) => "stream_options" in JSON.parse(body))).toEqual([true, false, false]);
+    expect(bodies[2]).toBe(bodies[1]!);
+    expect(support.usageField(access.provider, "m")).toBe("refuses");
+  });
+
+  test("shares one 5-minute budget between the request and its resend without the usage field", async () => {
+    const refusal = () => Response.json({ error: { message: "unknown field" } }, { status: 400 });
+    const { access, sent } = scripted("limit-usage-budget", [limited(), limited(), refusal, limited()]);
+    const { outcome, waits } = await chat(access);
+    expect(outcome).toMatchObject({ status: "failed", error: { kind: "rejected", status: 429 } });
+    // [>]: Two 429s and their waits, the 400, then two 429s waited out and a last one past the budget.
+    expect(waits).toEqual([10_000, 20_000, 40_000, 80_000]);
+    expect(sent()).toBe(6);
+  });
+
+  test("never waits on another status", async () => {
+    const { access, sent } = scripted("limit-503", [
+      () => Response.json({ error: { message: "down" } }, { status: 503, headers: { "retry-after": "1" } }),
+      reply,
+    ]);
+    const { outcome, waits } = await chat(access);
+    expect(outcome).toMatchObject({ status: "failed", error: { kind: "rejected", status: 503 } });
+    expect(waits).toEqual([]);
+    expect(sent()).toBe(1);
   });
 });
 
