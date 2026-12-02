@@ -104,6 +104,44 @@ function reasoningDelta(text: string, field: "reasoning" | "reasoning_content" =
   return event({ choices: [{ index: 0, delta: { content: "", [field]: text }, finish_reason: null }] });
 }
 
+/**
+ * A 400 to the usage field whose body ends only once the client has checked the field after the headers. Another
+ * request then proves the field (`accepts`) before the body's last byte leaves, so only the client's check after reading
+ * the body can see the proof. `onRequest` runs for each request the server receives.
+ */
+function fieldProvedWhileBodyArrives(message: string, onRequest: () => void = () => {}) {
+  let release = () => {};
+  // [>]: `openStream` reads the field before the request, then right after the headers; that second read releases.
+  class Support extends ProviderSupport {
+    private reads = 0;
+    override usageField(provider: ProviderAccess["provider"], model: string) {
+      const known = super.usageField(provider, model);
+      if (++this.reads === 2) {
+        queueMicrotask(() => {
+          this.usageFieldAccepted(provider, model);
+          release();
+        });
+      }
+      return known;
+    }
+  }
+  const handler: Handler = () => {
+    onRequest();
+    const encoder = new TextEncoder();
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(`{"error":{"message":${JSON.stringify(message)}}`));
+        release = () => {
+          controller.enqueue(encoder.encode("}"));
+          controller.close();
+        };
+      },
+    });
+    return new Response(body, { status: 400, headers: { "content-type": "application/json" } });
+  };
+  return { support: new Support(), handler };
+}
+
 describe("buildChatRequest", () => {
   const access: ProviderAccess = {
     provider: { name: "Ollama", baseUrl: "http://localhost:11434/v1" },
@@ -903,24 +941,8 @@ describe("the usage field", () => {
   });
 
   test("sends a 400 once when another request proves the field while its body arrives", async () => {
-    const support = new ProviderSupport();
-    const { access, askedUsage } = scripted("field-proved-meanwhile", [
-      () => {
-        // The headers go at once; another request's stream starts before the body ends.
-        const body = new ReadableStream<Uint8Array>({
-          start(controller) {
-            controller.enqueue(new TextEncoder().encode('{"error":{"message":"unknown field"}'));
-            setTimeout(() => {
-              support.usageFieldAccepted(access.provider, "m");
-              controller.enqueue(new TextEncoder().encode("}"));
-              controller.close();
-            }, 50);
-          },
-        });
-        return new Response(body, { status: 400, headers: { "content-type": "application/json" } });
-      },
-      reply,
-    ]);
+    const { support, handler } = fieldProvedWhileBodyArrives("unknown field");
+    const { access, askedUsage } = scripted("field-proved-meanwhile", [handler, reply]);
     expect(await chat(access, support)).toEqual({
       status: "failed",
       error: { kind: "rejected", provider: "P-field-proved-meanwhile", status: 400, detail: "unknown field" },
@@ -1626,6 +1648,74 @@ describe("timeouts", () => {
     }
   });
 
+  test("replaces the key in runtime error text: connection, body read, and dropped reply causes", async () => {
+    // [>]: A key that is a word of the client's own timeout messages puts it in each runtime cause.
+    const keyed = (port: number): ProviderAccess => ({ ...at(port, "Keyed"), apiKey: "provider" });
+    const head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n";
+    const mute = silentServer();
+    const rejected = silentServer("HTTP/1.1 500 Internal Server Error\r\nTransfer-Encoding: chunked\r\n\r\n");
+    const models = silentServer(`${head}Content-Type: application/json\r\n\r\n2\r\n{"\r\n`);
+    const chat = silentServer(`${head}Content-Type: text/event-stream\r\n\r\n${chunk(delta("Partial "))}`);
+    try {
+      expect(await listModels(keyed(mute.port), network)).toEqual({
+        ok: false,
+        error: {
+          kind: "unreachable",
+          provider: "Keyed",
+          baseUrl: `http://127.0.0.1:${mute.port}/v1`,
+          cause: "timed out: no response from the [API key] within 0.05 s",
+        },
+      });
+      expect(await listModels(keyed(rejected.port), network)).toEqual({
+        ok: false,
+        error: {
+          kind: "rejected",
+          provider: "Keyed",
+          status: 500,
+          detail: "",
+          bodyReadError: "no data from the [API key] for 0.05 s",
+        },
+      });
+      expect(await listModels(keyed(models.port), network)).toEqual({
+        ok: false,
+        error: {
+          kind: "cutOff",
+          provider: "Keyed",
+          reason: "listDropped",
+          cause: "no data from the [API key] for 0.05 s",
+        },
+      });
+      const outcome = await streamChat(keyed(chat.port), {
+        model: "m",
+        messages: [{ role: "user", content: "Hi" }],
+        signal: new AbortController().signal,
+        support: new ProviderSupport(),
+        onContent: () => {},
+        onReasoning: () => {},
+        network,
+      });
+      expect(outcome).toEqual({
+        status: "failed",
+        error: { kind: "cutOff", provider: "Keyed", reason: "dropped", cause: "no data from the [API key] for 0.05 s" },
+      });
+    } finally {
+      for (const listener of [mute, rejected, models, chat]) listener.stop(true);
+    }
+  });
+
+  test("replaces the key in an unreadable CA file's cause and keeps the configured path", async () => {
+    const caFile = "/nonexistent-broke-code/sk-test-123/ca.pem";
+    const access: ProviderAccess = {
+      provider: { name: "Keyed", baseUrl: "http://127.0.0.1:1/v1", caFile },
+      apiKey: "sk-test-123",
+    };
+    const result = await listModels(access);
+    if (result.ok || result.error.kind !== "caFileInvalid") throw new Error(`got ${JSON.stringify(result)}`);
+    expect(result.error).toMatchObject({ provider: "Keyed", path: caFile, reason: "unreadable" });
+    expect(result.error.cause).toContain("/nonexistent-broke-code/[API key]/ca.pem");
+    expect(result.error.cause).not.toContain("sk-test-123");
+  });
+
   /** Raw TCP server: headers after `headersAfter` ms, then each of `pieces` `every` ms apart, then the end. */
   function slowServer(headersAfter: number, every: number, pieces: string[]) {
     return Bun.listen({
@@ -1850,26 +1940,9 @@ describe("the API key in provider errors", () => {
   }
 
   test("replaces the key in a usage-field refusal kept because another request proved the field meanwhile", async () => {
-    const support = new ProviderSupport();
     let sent = 0;
-    const access = routed(
-      "key-field-proved",
-      () => {
-        sent++;
-        const body = new ReadableStream<Uint8Array>({
-          start(controller) {
-            controller.enqueue(new TextEncoder().encode(`{"error":{"message":"unknown field, key ${KEY}"}`));
-            setTimeout(() => {
-              support.usageFieldAccepted(access.provider, "m");
-              controller.enqueue(new TextEncoder().encode("}"));
-              controller.close();
-            }, 50);
-          },
-        });
-        return new Response(body, { status: 400, headers: { "content-type": "application/json" } });
-      },
-      KEY,
-    );
+    const { support, handler } = fieldProvedWhileBodyArrives(`unknown field, key ${KEY}`, () => sent++);
+    const access = routed("key-field-proved", handler, KEY);
     expect(keyless(await chat(access, support))).toEqual({
       kind: "rejected",
       provider: "P-key-field-proved",
