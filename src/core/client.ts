@@ -852,7 +852,7 @@ function describeError(error: unknown): string {
  */
 function redacted(error: ProviderError, apiKey: string | undefined): ProviderError {
   const hide = (text: string, key = apiKey) => (key ? text.replaceAll(key, API_KEY_PLACEHOLDER) : text);
-  const shown = (text: string) => truncate(hide(text));
+  const shown = (text: string) => cutRedacted(text, apiKey);
   switch (error.kind) {
     case "rejected":
       return error.bodyReadError === undefined
@@ -879,6 +879,25 @@ function redacted(error: ProviderError, apiKey: string | undefined): ProviderErr
     case "internal":
       return error;
   }
+}
+
+/**
+ * `truncate(text.replaceAll(apiKey, API_KEY_PLACEHOLDER))` without building the whole replaced text: an 8 MiB body
+ * full of a one-character key would grow ninefold only to keep `DETAIL_LIMIT` characters. Same left-to-right pass of
+ * exact matches on the original text; it stops once the output passes the limit, which is all `truncate` reads.
+ */
+export function cutRedacted(text: string, apiKey: string | undefined): string {
+  if (!apiKey) return truncate(text);
+  let out = "";
+  let from = 0;
+  while (out.length <= DETAIL_LIMIT) {
+    const at = text.indexOf(apiKey, from);
+    out += text.slice(from, Math.min(at === -1 ? text.length : at, from + DETAIL_LIMIT + 1 - out.length));
+    if (at === -1 || out.length > DETAIL_LIMIT) break;
+    out += API_KEY_PLACEHOLDER;
+    from = at + apiKey.length;
+  }
+  return truncate(out);
 }
 
 function truncate(text: string): string {

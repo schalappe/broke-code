@@ -3,6 +3,7 @@ import { brotliCompressSync, deflateSync, gzipSync } from "node:zlib";
 import {
   buildChatRequest,
   type ChatOutcome,
+  cutRedacted,
   lateReasoning,
   listModels,
   MODEL_LIST_MAX_BYTES,
@@ -1810,12 +1811,12 @@ describe("the API key in provider errors", () => {
     return error;
   }
 
-  test("replaces the key in a rejection's detail", async () => {
+  test("replaces every echo of the key in a rejection's detail", async () => {
     const access = routed(
       "key-429",
       () =>
         Response.json(
-          { error: { message: `quota exceeded for Authorization: Bearer ${KEY}` } },
+          { error: { message: `quota exceeded for Authorization: Bearer ${KEY} (key ${KEY})` } },
           { status: 429, headers: { "retry-after": "600" } },
         ),
       KEY,
@@ -1824,7 +1825,7 @@ describe("the API key in provider errors", () => {
       kind: "rejected",
       provider: "P-key-429",
       status: 429,
-      detail: `quota exceeded for Authorization: Bearer ${PLACEHOLDER}`,
+      detail: `quota exceeded for Authorization: Bearer ${PLACEHOLDER} (key ${PLACEHOLDER})`,
     });
   });
 
@@ -1850,9 +1851,11 @@ describe("the API key in provider errors", () => {
 
   test("replaces the key in a usage-field refusal kept because another request proved the field meanwhile", async () => {
     const support = new ProviderSupport();
+    let sent = 0;
     const access = routed(
       "key-field-proved",
       () => {
+        sent++;
         const body = new ReadableStream<Uint8Array>({
           start(controller) {
             controller.enqueue(new TextEncoder().encode(`{"error":{"message":"unknown field, key ${KEY}"}`));
@@ -1873,6 +1876,7 @@ describe("the API key in provider errors", () => {
       status: 400,
       detail: `unknown field, key ${PLACEHOLDER}`,
     });
+    expect(sent).toBe(1);
   });
 
   test("replaces the key in a stream error event's message", async () => {
@@ -1951,6 +1955,35 @@ describe("the API key in provider errors", () => {
     expect(error.detail).not.toContain("sk-");
   });
 
+  test("cuts a near-limit body full of a one-character key to the display limit", async () => {
+    const access = routed("key-flood", () => new Response("x".repeat(MODEL_LIST_MAX_BYTES - 1)), "x");
+    expect(await listModels(access)).toEqual({
+      ok: false,
+      error: { kind: "invalidResponse", provider: "P-key-flood", detail: `${PLACEHOLDER.repeat(55)}[API …` },
+    });
+  });
+
+  test("cuts the redacted text exactly as replacing every echo, then cutting, would", () => {
+    const naive = (text: string, key: string | undefined) => {
+      const replaced = key ? text.replaceAll(key, PLACEHOLDER) : text;
+      return replaced.length > 500 ? `${replaced.slice(0, 500)}…` : replaced;
+    };
+    const keys = [undefined, "", "a", "aa", "ab", KEY];
+    const pieces = ["a", "b", "aa", KEY, "x".repeat(37), "x".repeat(491)];
+    // [>]: Seeded LCG, so a failure replays.
+    let seed = 1;
+    const next = (n: number) => {
+      seed = (seed * 1_103_515_245 + 12_345) % 2 ** 31;
+      return seed % n;
+    };
+    for (let round = 0; round < 2_000; round++) {
+      let text = "";
+      const parts = next(80);
+      for (let i = 0; i < parts; i++) text += pieces[next(pieces.length)];
+      for (const key of keys) expect(cutRedacted(text, key)).toBe(naive(text, key));
+    }
+  });
+
   test("cuts a long stream error event's message like any other provider detail", async () => {
     const access = routed("key-long-error-event", () => sse([event({ error: { message: "x".repeat(2_000) } })]));
     expect(await chat(access)).toEqual({
@@ -1965,18 +1998,20 @@ describe("the API key in provider errors", () => {
   });
 
   test.each([
-    ["no key", undefined],
-    ["an empty key", ""],
-    ["a key the text does not hold", "sk-other-999"],
-  ])("leaves the error as it was with %s", async (_, apiKey) => {
+    ["no key", "none", undefined],
+    ["an empty key", "empty", ""],
+    ["a key the text does not hold", "other", "sk-other-999"],
+  ])("leaves the error as it was with %s", async (_, label, apiKey) => {
     const access = routed(
-      `key-absent-${apiKey ?? "none"}`,
+      `key-absent-${label}`,
       () => Response.json({ error: { message: `echo of ${KEY}` } }, { status: 500 }),
       apiKey,
     );
-    expect(await listModels(access)).toEqual({
+    const result = await listModels(access);
+    expect(result).toEqual({
       ok: false,
-      error: { kind: "rejected", provider: `P-key-absent-${apiKey ?? "none"}`, status: 500, detail: `echo of ${KEY}` },
+      error: { kind: "rejected", provider: `P-key-absent-${label}`, status: 500, detail: `echo of ${KEY}` },
     });
+    if (apiKey) expect(JSON.stringify(result)).not.toContain(apiKey);
   });
 });
