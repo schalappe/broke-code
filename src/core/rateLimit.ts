@@ -7,7 +7,7 @@
 
 /** HTTP status of a rate limit refusal (RFC 6585). */
 export const RATE_LIMITED = 429;
-/** Longest time one request waits on rate limits, all its waits added; a longer wait reports the 429 instead. */
+/** Longest time one request is held on rate limits: never sent again later than this after its first 429. */
 export const RATE_LIMIT_MAX_WAIT_MS = 5 * 60_000;
 /** First wait when the provider says nothing about the reset; doubled at each such wait that follows. */
 const BACKOFF_MS = 10_000;
@@ -86,20 +86,26 @@ export function retryAfterReset(header: string | undefined, now: number): number
   return /^\d+$/.test(value) ? now + Number(value) * 1000 : httpDate(value, now);
 }
 
-/** Milliseconds in each unit of a Go duration, the form OpenAI writes its delays in ("1m0s", "1h2m3.5s", "850ms"). */
-const DURATION_UNITS: Record<string, number> = {
-  h: 3_600_000,
-  m: 60_000,
-  s: 1_000,
-  ms: 1,
-  us: 1e-3,
-  µs: 1e-3,
-  ns: 1e-6,
-};
+/**
+ * Milliseconds in each unit of a Go duration, the form OpenAI writes its delays in ("1m0s", "1h2m3.5s", "850ms"); `us`
+ * stands for both micro spellings, the micro sign Go writes (µ, U+00B5) and the Greek letter mu (μ, U+03BC).
+ */
+const DURATION_UNITS = new Map([
+  ["h", 3_600_000],
+  ["m", 60_000],
+  ["s", 1_000],
+  ["ms", 1],
+  ["us", 1e-3],
+  ["ns", 1e-6],
+]);
 /** One amount and its unit; `ms` before `m`, so "850ms" is not 850 minutes and an "s". */
-const DURATION_PART = /(\d+(?:\.\d+)?)\s*(ms|us|µs|ns|h|m|s)/gi;
-/** "try again in" and a whole duration, one part or several ("1h2m3.5s"); group 1 holds the duration. */
-const DELAY = new RegExp(`try again in\\s*((?:${DURATION_PART.source})+)\\b`, "i");
+const DURATION_PART = /(\d+(?:\.\d+)?)\s*(ms|us|µs|μs|ns|h|m|s)/gi;
+/**
+ * "try again in" and a whole duration, one part or several ("1h2m3.5s"), with no word or decimal part after it, so
+ * "1m.5s" or "1 minute" read as nothing rather than as one minute; group 1 holds the duration. Go's other forms ("0",
+ * ".5s", "+6.5s") read as nothing too: no provider is known to write them, and a 429 with no reset backs off.
+ */
+const DELAY = new RegExp(`try again in\\s*((?:${DURATION_PART.source})+)(?!\\.?\\w)`, "i");
 
 /**
  * When an error message says the limit resets, in epoch milliseconds, `undefined` when it says nothing readable. Read
@@ -122,25 +128,38 @@ export function bodyReset(message: string, now: number): number | undefined {
   if (!delay) return undefined;
   let ms = 0;
   for (const [, amount, unit] of delay[1]!.matchAll(DURATION_PART)) {
-    ms += Number(amount) * DURATION_UNITS[unit!.toLowerCase()]!;
+    // [!]: The case-insensitive match also takes "Μs" (capital mu) -> lower case, then one spelling per unit.
+    ms += Number(amount) * (DURATION_UNITS.get(unit!.toLowerCase().replace(/[µμ]/, "u")) ?? Number.NaN);
   }
-  return now + Math.round(ms);
+  return Number.isFinite(ms) ? now + Math.round(ms) : undefined;
 }
 
 /**
  * How long to wait before sending again after a 429 to one request: until the named reset plus a margin, at least the
  * margin, else the backoff after the `backoffs` waits the request has already taken without a named reset. `undefined`
- * when the wait would bring the request's waits, `waited` before it, over `RATE_LIMIT_MAX_WAIT_MS`: the limit lasts longer than is worth
- * holding the reply for, so the 429 is reported.
+ * when the resend would come after `deadline`, 5 minutes after the request's first 429, or when the wait is not a
+ * number (a reset no clock can reach): the limit lasts longer than is worth holding the reply for, so the 429 is
+ * reported. Every wait passes here, so this one check keeps every resend within the deadline.
  */
 export function rateLimitWait(
   reset: number | undefined,
   now: number,
   backoffs: number,
-  waited: number,
+  deadline: number,
 ): number | undefined {
   const wait = reset === undefined ? BACKOFF_MS * 2 ** backoffs : Math.max(reset - now, 0) + MARGIN_MS;
-  return waited + wait > RATE_LIMIT_MAX_WAIT_MS ? undefined : wait;
+  // [!]: Written as what must hold, so a NaN wait fails it instead of slipping past a "too long" comparison.
+  return Number.isFinite(wait) && now + wait <= deadline ? wait : undefined;
+}
+
+/**
+ * How long a 429 body without a usable `Retry-After` may be read for its reset: until `deadline`. `undefined` once no
+ * reset could still allow a resend, since even the margin alone would end past `deadline`; the body is then read only
+ * to report the 429, as any error's.
+ */
+export function hintReadTime(deadline: number, now: number): number | undefined {
+  const left = deadline - now;
+  return left > MARGIN_MS ? left : undefined;
 }
 
 /** Resolve after `ms`, or at once when `signal` aborts; true when the whole wait ran. */

@@ -968,6 +968,14 @@ describe("the rate limit wait", () => {
     (headers: Record<string, string> = {}, message = "Rate limit exceeded") =>
     () =>
       Response.json({ error: { message } }, { status: 429, headers });
+  /** The start of a JSON error body, then nothing more while the connection stays open. */
+  const stalledBody = () =>
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"error":{"message":"Rate limit'));
+      },
+      pull: () => new Promise<void>(() => {}),
+    });
 
   /**
    * `access` answered by `answers` in turn, the last one repeating; `sent()`: how many requests arrived; `bodies`: the
@@ -982,8 +990,35 @@ describe("the rate limit wait", () => {
     return { access, bodies, sent: () => bodies.length };
   }
 
-  /** Streams through `access` with a sleep that records each wait and returns at once, unless `signal` aborts. */
-  async function chat(access: ProviderAccess, signal = new AbortController().signal, support = new ProviderSupport()) {
+  /** A clock that each fake wait moves on at once; `advance` moves it as a slow provider would. */
+  function fakeClock() {
+    let offset = 0;
+    return {
+      now: () => Date.now() + offset,
+      advance: (ms: number) => {
+        offset += ms;
+      },
+    };
+  }
+
+  /**
+   * Streams through `access` on `clock`, with a sleep that records each wait and moves `clock` on at once, unless
+   * `signal` aborts.
+   */
+  async function chat(
+    access: ProviderAccess,
+    {
+      signal = new AbortController().signal,
+      support = new ProviderSupport(),
+      clock = fakeClock(),
+      timeoutMs,
+    }: {
+      signal?: AbortSignal;
+      support?: ProviderSupport;
+      clock?: ReturnType<typeof fakeClock>;
+      timeoutMs?: number;
+    } = {},
+  ) {
     const waits: number[] = [];
     const retryAts: number[] = [];
     let content = "";
@@ -998,10 +1033,13 @@ describe("the rate limit wait", () => {
       onReasoning: () => {},
       onRateLimited: (at) => retryAts.push(at),
       network: {
+        now: clock.now,
         sleep: async (ms, waitSignal) => {
           waits.push(ms);
+          clock.advance(ms);
           return !waitSignal.aborted;
         },
+        ...(timeoutMs === undefined ? {} : { timeoutMs }),
       },
     });
     return { outcome, waits, retryAts, content };
@@ -1072,13 +1110,81 @@ describe("the rate limit wait", () => {
     expect(sent()).toBe(1);
   });
 
-  test("reports the last 429 once the waits added would pass 5 minutes", async () => {
+  test("reports the last 429 once a resend would come more than 5 minutes after the first 429", async () => {
     const { access, sent } = scripted("limit-endless", [limited()]);
     const { outcome, waits } = await chat(access);
     expect(outcome).toMatchObject({ status: "failed", error: { kind: "rejected", status: 429 } });
     // [>]: A fifth wait, 160 s, would bring the 150 s waited so far past 300 s.
     expect(waits).toEqual([10_000, 20_000, 40_000, 80_000]);
     expect(sent()).toBe(5);
+  });
+
+  test("counts the time 429s take to arrive in the 5 minutes, not the waits alone", async () => {
+    const clock = fakeClock();
+    // [>]: Each 429 arrives 100 s after its request, and its body stalls until the network timeout.
+    const slow = () => {
+      clock.advance(100_000);
+      return new Response(stalledBody(), { status: 429 });
+    };
+    const { access, sent } = scripted("limit-slow-429", [slow]);
+    const { outcome, waits } = await chat(access, { clock, timeoutMs: 200 });
+    expect(outcome).toMatchObject({ status: "failed", error: { kind: "rejected", status: 429, detail: "" } });
+    // [>]: 429s at 0, 110, 230, then 370 s, past the 300 s the request is held at most.
+    expect(waits).toEqual([10_000, 20_000, 40_000]);
+    expect(sent()).toBe(4);
+  });
+
+  test("stops reading a 429 body for its reset at the 5 minutes, and reports the 429", async () => {
+    const clock = fakeClock();
+    const late = () => {
+      clock.advance(288_500);
+      return new Response(stalledBody(), { status: 429 });
+    };
+    const { access, sent } = scripted("limit-late-body", [limited(), late]);
+    const started = Date.now();
+    const { outcome, waits } = await chat(access, { clock, timeoutMs: 20_000 });
+    expect(outcome).toMatchObject({
+      status: "failed",
+      error: { kind: "rejected", status: 429, detail: "", bodyReadError: expect.stringContaining("5 minutes") },
+    });
+    expect(waits).toEqual([10_000]);
+    expect(sent()).toBe(2);
+    // [>]: About 1.5 s were left of the 5 minutes, far below the 20 s network timeout.
+    expect(Date.now() - started).toBeLessThan(5_000);
+  });
+
+  test("keeps every resend within 5 minutes of the first 429 whichever mu a delay is written with", async () => {
+    const { access } = scripted("limit-mu", [limited({}, "Please try again in 850\u03bcs.")]);
+    const { outcome, waits } = await chat(access);
+    expect(outcome).toMatchObject({ status: "failed", error: { kind: "rejected", status: 429 } });
+    // [>]: 850 µs, rounded to 1 ms and often already past, then the 1 s margin, each time.
+    for (const wait of waits) expect(wait === 1_000 || wait === 1_001).toBe(true);
+    expect(waits.length).toBeGreaterThan(250);
+    expect(waits.length).toBeLessThanOrEqual(300);
+  });
+
+  test("backs off on a 429 body in an unsupported encoding, and reports the encoding at last", async () => {
+    const zstd = () => new Response("not zstd", { status: 429, headers: { "content-encoding": "zstd" } });
+    const once = scripted("limit-zstd-backoff", [zstd, reply]);
+    const waited = await chat(once.access);
+    expect(waited.outcome).toEqual({ status: "done" });
+    expect(waited.waits).toEqual([10_000]);
+    expect(once.sent()).toBe(2);
+
+    const always = scripted("limit-zstd-endless", [zstd]);
+    const { outcome, waits } = await chat(always.access);
+    expect(outcome).toMatchObject({ status: "failed", error: { kind: "invalidResponse", encoding: "zstd" } });
+    expect(waits).toEqual([10_000, 20_000, 40_000, 80_000]);
+  });
+
+  test("reads no reset from a 429 body cut at its size cap", async () => {
+    const hint = "Try again in 1m";
+    // [>]: 64 KiB, the error body cap, end right after "1m" of "1m30s".
+    const body = `${"x".repeat(64 * 1024 - hint.length)}${hint}30s`;
+    const { access } = scripted("limit-capped", [() => new Response(body, { status: 429 }), reply]);
+    const { outcome, waits } = await chat(access);
+    expect(outcome).toEqual({ status: "done" });
+    expect(waits).toEqual([10_000]);
   });
 
   test("ends stopped, sending nothing more, when Stop lands during the wait", async () => {
@@ -1109,15 +1215,7 @@ describe("the rate limit wait", () => {
   });
 
   test("waits on Retry-After without reading a body that stalls after the headers", async () => {
-    const stalled = () => {
-      const body = new ReadableStream<Uint8Array>({
-        start(controller) {
-          controller.enqueue(new TextEncoder().encode('{"error":{"message":"Rate limit'));
-        },
-        pull: () => new Promise<void>(() => {}),
-      });
-      return new Response(body, { status: 429, headers: { "retry-after": "7" } });
-    };
+    const stalled = () => new Response(stalledBody(), { status: 429, headers: { "retry-after": "7" } });
     const { access, sent } = scripted("limit-stalled", [stalled, reply]);
     const { outcome, waits } = await chat(access);
     expect(outcome).toEqual({ status: "done" });
@@ -1151,7 +1249,7 @@ describe("the rate limit wait", () => {
     const refusal = () => Response.json({ error: { message: "unknown field" } }, { status: 400 });
     const { access, bodies } = scripted("limit-usage", [refusal, limited({ "retry-after": "1" }), reply]);
     const support = new ProviderSupport();
-    const { outcome, waits } = await chat(access, undefined, support);
+    const { outcome, waits } = await chat(access, { support });
     expect(outcome).toEqual({ status: "done" });
     expect(waits).toHaveLength(1);
     expect(bodies.map((body) => "stream_options" in JSON.parse(body))).toEqual([true, false, false]);

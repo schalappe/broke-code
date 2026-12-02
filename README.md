@@ -115,8 +115,9 @@ own provider only, as a bearer token.
 
 When a provider refuses a request because you have hit its rate limit (HTTP 429), broke-code waits and sends the
 request again. It waits until the reset time the provider gives, or 10, 20, 40, then 80 seconds when it gives none.
-The reply shows when it sends again and counts down. Stop cancels the wait. One request waits at most 5 minutes in
-all. When the limit resets later than that, the chat shows the provider's error and its Retry button.
+The reply shows when it sends again and counts down. Stop cancels the wait. broke-code never sends a request again
+later than 5 minutes after its first 429. When the limit resets later than that, the chat shows the provider's error
+and its Retry button.
 
 ## Mention files and folders
 

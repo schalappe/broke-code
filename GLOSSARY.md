@@ -180,7 +180,7 @@ _Avoid_: token count (alone), actual usage, real tokens
 
 **Rate limit wait**:
 The pause a chat request answered by HTTP 429 takes before it is sent again, until the reset the provider names,
-else a doubling backoff from 10 seconds, at most 5 minutes in all for one request. Stop ends it. Not Retry, which is
+else a doubling backoff from 10 seconds, never resending a request later than 5 minutes after its first 429. Stop ends it. Not Retry, which is
 the user's, nor the usage field's resend.
 _Avoid_: throttling, rate limiter, auto-retry
 

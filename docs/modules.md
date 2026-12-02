@@ -16,7 +16,7 @@ This file says which file holds which responsibility. Update it when a module ga
   fills), the API key shape check, the provider
   HTTP client (`client.ts`: the request body with the reasoning effort and the usage field, its one resend without it after a 400 or 422, the
   rate limit wait's sleeps and sends after a 429, and the reply's reported usage in its outcome; `collectReply`, one reply read whole for the commit message and "Edit
-  selection"), the rate limit wait's rules (`rateLimit.ts`: the reset a 429 names, the backoff, the 5-minute cap), the
+  selection"), the rate limit wait's rules (`rateLimit.ts`: the reset a 429 names, the backoff, the 5-minute deadline, how long a 429 body is read for its reset), the
   provider support memory (`providerSupport.ts`: `ProviderSupport`,
   per provider name, base URL, and model, whether the usage field is taken and the characters per token the replies'
   reported usage taught; one instance, made by the host, shared by the chat controller, the commit message, and

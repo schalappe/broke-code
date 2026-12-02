@@ -75,12 +75,19 @@ This file specifies how broke-code talks to a provider: the HTTP contract, the s
   a date that does not exist such as 31 February, or a day name that does not match its date included, is ignored),
   a reset time in the error body's `error.message` (else the raw body) with an explicit UTC zone and no offset after
   it ("Limit resets at: 2026-12-02 10:24:49 UTC", as LiteLLM-style gateways word it; a date that does not exist, or a
-  zone such as "UTC+02:00", is ignored), and a delay there as a Go duration ("Please try again in 6.5s", "in 1m0s",
-  or "in 850ms", as OpenAI words it); a reset already past waits the second alone. A usable header alone schedules
-  the resend: the body is then released unread, so one in an encoding broke-code cannot decode, or one that stalls,
-  neither stops nor delays the wait; the body is read when the header gives no reset, and to report the 429. Each 429 whose
-  provider names no reset waits the next of 10, 20, 40, then 80 seconds; a 429 that names one does not advance them. One request waits at most 5 minutes,
-  all its waits added, its resend without the usage field counted in: a wait that would pass that is not started, and the last 429 is reported as any rejection.
+  zone such as "UTC+02:00", is ignored), and a delay there after "try again in", one or more amounts each followed
+  by its unit, `h`, `m`, `s`, `ms`, `us` (or `µs`, or `μs`), or `ns`, as OpenAI writes Go durations ("Please try
+  again in 6.5s", "in 1m0s", or "in 850ms"; anything else, such as "in 1 minute", ".5s", or "1m.5s", is ignored); a
+  reset already past waits the second alone. A usable header alone schedules the resend: the body is then released
+  unread, so one in an encoding broke-code cannot decode, or one that stalls, neither stops nor delays the wait.
+  Without one, the body is read for its reset, and only a whole body gives one: a body cut at its size cap, in an
+  encoding broke-code cannot decode, or unreadable names no reset. That read stops when the 5 minutes below run out,
+  and the 429 is then reported with the body unread; once a reset could no longer allow a resend, the body is read
+  only to report the 429, as any error's. Each 429 whose provider names no reset waits the next of 10, 20, 40, then
+  80 seconds; a 429 that names one does not advance them. A request is never sent again later than 5 minutes after
+  its first 429, whatever the waits, the time 429s take to arrive, and its resend without the usage field add up to:
+  a wait that would end later is not started, nor is one whose length is not a number, and the last 429 is reported
+  as any rejection, or as the encoding error when its body is in one broke-code cannot decode.
   Stop (in the chat) or Cancel (on the progress notification) ends a wait at once, as a stop, and sends nothing more.
   While a wait holds a chat reply, the reply's "Waiting for the reply…" reads "<provider> limits the request rate.
   Sending again at <time>." with the seconds left beside it (`ChatState.rateLimit`, `docs/spec/chat-panel.md`). The
