@@ -266,7 +266,7 @@ const FIELD_REFUSAL_STATUSES = new Set([400, 422]);
  * has not stopped, is sent once more without it; a started stream then marks the model `refuses`. A started stream to
  * a request with the field marks it `accepts`. Any other answer is sent once, and a second failure is reported as is.
  * Each of the two requests waits out its own 429s (`exchangeWithinRateLimit`), so a wait resends the very body that
- * was refused; the two share one deadline, set at the first 429.
+ * was refused; the two share one deadline, set at the first 429, which the resend without the field respects too.
  */
 async function openStream(access: ProviderAccess, options: StreamChatOptions): Promise<Sent> {
   const { model, messages, signal, support, reasoningEffort } = options;
@@ -310,21 +310,27 @@ async function openStream(access: ProviderAccess, options: StreamChatOptions): P
 }
 
 /**
- * One chat request's rate limit state: `backoffs`, how many of its waits had no named reset and so took the backoff;
- * `deadline`, set at its first 429, 5 minutes later, in epoch milliseconds: no resend after it, whatever the waits
- * and the time spent reading 429 bodies or between them added up to.
+ * A chat request held on rate limits: `deadline`, 5 minutes after its first 429, in epoch milliseconds; `refusal`, its
+ * latest 429 waited out, reported in place of any resend that would leave after `deadline`.
  */
-type RateLimitBudget = { backoffs: number; deadline?: number };
+type RateLimitHold = { deadline: number; refusal: Sent };
+
+/**
+ * One chat request's rate limit state: `backoffs`, how many of its waits had no named reset and so took the backoff;
+ * `hold`, set at its first wait: no resend after its deadline, whatever the waits, the time spent reading 429 bodies or
+ * between them, and a Mac asleep during a wait added up to.
+ */
+type RateLimitBudget = { backoffs: number; hold?: RateLimitHold };
 
 /** Why a 429 body read for its reset was cut. */
 const HINT_READ_CUT = "the 5 minutes of rate limit waits ran out before it arrived";
 
 /**
  * `exchange`, sent again unchanged after each HTTP 429 once the rate limit wait has run (`rateLimitWait`), never after
- * the request's `budget.deadline`; else the last 429, classified. A usable `Retry-After` alone schedules the resend and
- * the body is released unread. Without one, the body is read for its hint until the deadline (`hintReadTime`), and a
- * body that is cut, capped, or in an encoding the client cannot decode gives no hint, so the backoff applies; the
- * read's outcome is what reports the 429. A Stop during a wait ends it at once and returns the 429, which the caller
+ * the request's deadline (`exchange` checks it as each resend leaves); else the last 429, classified. A usable
+ * `Retry-After` alone schedules the resend and the body is released unread. Without one, the body is read for its hint
+ * until the deadline (`hintReadTime`), and a body that is cut, capped, or in an encoding the client cannot decode gives
+ * no hint, so the backoff applies; the read's outcome is what reports the 429. A Stop during a wait ends it at once and returns the 429, which the caller
  * reads as stopped. No reply text was delivered before a 429, so nothing is repeated.
  */
 async function exchangeWithinRateLimit(
@@ -338,11 +344,10 @@ async function exchangeWithinRateLimit(
   const now = network.now ?? Date.now;
   const name = access.provider.name;
   for (;;) {
-    const exchanged = await exchange(access, request, network, signal);
+    const exchanged = await exchange(access, request, network, signal, budget.hold);
     if (!exchanged.ok || exchanged.response.status !== RATE_LIMITED) return exchanged;
     const { response } = exchanged;
-    budget.deadline ??= response.receivedAt + RATE_LIMIT_MAX_WAIT_MS;
-    const { deadline } = budget;
+    const deadline = budget.hold?.deadline ?? response.receivedAt + RATE_LIMIT_MAX_WAIT_MS;
     // [!]: The header needs no body: one that will not decode or stalls must not stop or delay a resend it names.
     const named = retryAfterReset(response.retryAfter, response.receivedAt);
     const readFor = named === undefined ? hintReadTime(deadline, now()) : undefined;
@@ -353,10 +358,13 @@ async function exchangeWithinRateLimit(
     if (delay === undefined || signal.aborted) return limited ?? (await classify(name, response));
     if (!limited) release(response.body);
     if (reset === undefined) budget.backoffs++;
+    const refusal = limited ?? {
+      ok: false,
+      error: { kind: "rejected", provider: name, status: RATE_LIMITED, detail: "" },
+    };
+    budget.hold = { deadline, refusal };
     options.onRateLimited?.(waitFrom + delay);
-    if (!(await (network.sleep ?? sleep)(delay, signal))) {
-      return limited ?? { ok: false, error: { kind: "rejected", provider: name, status: RATE_LIMITED, detail: "" } };
-    }
+    if (!(await (network.sleep ?? sleep)(delay, signal))) return refusal;
   }
 }
 
@@ -497,16 +505,23 @@ async function send(
   return exchanged.ok ? await classify(access.provider.name, exchanged.response) : exchanged;
 }
 
-/** Send request with the provider's CA trust; the response whatever its status, or why none came. */
+/**
+ * Send request with the provider's CA trust; the response whatever its status, or why none came. Under a rate limit
+ * `hold`, a request that would leave after its deadline is not sent, and the hold's 429 is returned instead.
+ */
 async function exchange(
   access: ProviderAccess,
   request: HttpRequest,
   network: NetworkOptions,
   signal?: AbortSignal,
+  hold?: RateLimitHold,
 ): Promise<Sent> {
   const { name, baseUrl } = access.provider;
   const trust = await providerTrust(access.provider);
   if (!trust.ok) return trust;
+  // [!]: Checked here, the last step every resend passes before it leaves, after the CA loads: a wait's timer that
+  // fires late (a Mac asleep) or a slow usage-field refusal must not send past the deadline.
+  if (hold && (network.now ?? Date.now)() > hold.deadline) return hold.refusal;
   try {
     return { ok: true, response: await transmit(request, trust.ca, network, signal) };
   } catch (error) {

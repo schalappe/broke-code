@@ -10,6 +10,7 @@ import {
 } from "./client";
 import { REPLY_MAX_LENGTH } from "./protocol";
 import { ProviderSupport } from "./providerSupport";
+import { RATE_LIMIT_MAX_WAIT_MS } from "./rateLimit";
 import { vllmOpening, vllmPlainStream, vllmReasoningRest } from "./vllmFixture";
 
 type Handler = (request: Request) => Response | Promise<Response>;
@@ -1002,8 +1003,8 @@ describe("the rate limit wait", () => {
   }
 
   /**
-   * Streams through `access` on `clock`, with a sleep that records each wait and moves `clock` on at once, unless
-   * `signal` aborts.
+   * Streams through `access` on `clock`, with a sleep that records each wait and moves `clock` on at once, by
+   * `oversleep` more than the wait (a Mac asleep while its timer runs), unless `signal` aborts.
    */
   async function chat(
     access: ProviderAccess,
@@ -1012,11 +1013,13 @@ describe("the rate limit wait", () => {
       support = new ProviderSupport(),
       clock = fakeClock(),
       timeoutMs,
+      oversleep = 0,
     }: {
       signal?: AbortSignal;
       support?: ProviderSupport;
       clock?: ReturnType<typeof fakeClock>;
       timeoutMs?: number;
+      oversleep?: number;
     } = {},
   ) {
     const waits: number[] = [];
@@ -1036,7 +1039,7 @@ describe("the rate limit wait", () => {
         now: clock.now,
         sleep: async (ms, waitSignal) => {
           waits.push(ms);
-          clock.advance(ms);
+          clock.advance(ms + oversleep);
           return !waitSignal.aborted;
         },
         ...(timeoutMs === undefined ? {} : { timeoutMs }),
@@ -1132,6 +1135,34 @@ describe("the rate limit wait", () => {
     // [>]: 429s at 0, 110, 230, then 370 s, past the 300 s the request is held at most.
     expect(waits).toEqual([10_000, 20_000, 40_000]);
     expect(sent()).toBe(4);
+  });
+
+  test("reports the 429, sending nothing more, when the wait ends after the 5 minutes", async () => {
+    const { access, sent } = scripted("limit-overslept", [limited(), reply]);
+    // [>]: A 10 s wait scheduled well within the 5 minutes, whose timer fires 5 minutes late.
+    const { outcome, waits } = await chat(access, { oversleep: RATE_LIMIT_MAX_WAIT_MS });
+    expect(outcome).toEqual({
+      status: "failed",
+      error: { kind: "rejected", provider: "P-limit-overslept", status: 429, detail: "Rate limit exceeded" },
+    });
+    expect(waits).toEqual([10_000]);
+    expect(sent()).toBe(1);
+  });
+
+  test("reports the 429, sending nothing more, when a usage-field refusal arrives after the 5 minutes", async () => {
+    const clock = fakeClock();
+    const lateRefusal = () => {
+      clock.advance(RATE_LIMIT_MAX_WAIT_MS);
+      return Response.json({ error: { message: "unknown field" } }, { status: 400 });
+    };
+    const { access, sent } = scripted("limit-usage-late", [limited(), lateRefusal, reply]);
+    const { outcome, waits } = await chat(access, { clock });
+    expect(outcome).toEqual({
+      status: "failed",
+      error: { kind: "rejected", provider: "P-limit-usage-late", status: 429, detail: "Rate limit exceeded" },
+    });
+    expect(waits).toEqual([10_000]);
+    expect(sent()).toBe(2);
   });
 
   test("stops reading a 429 body for its reset at the 5 minutes, and reports the 429", async () => {

@@ -139,7 +139,8 @@ export function bodyReset(message: string, now: number): number | undefined {
  * margin, else the backoff after the `backoffs` waits the request has already taken without a named reset. `undefined`
  * when the resend would come after `deadline`, 5 minutes after the request's first 429, or when the wait is not a
  * number (a reset no clock can reach): the limit lasts longer than is worth holding the reply for, so the 429 is
- * reported. Every wait passes here, so this one check keeps every resend within the deadline.
+ * reported. A wait that would end past `deadline` is thus never started; the client checks `deadline` once more as the
+ * resend leaves, since a timer may fire late.
  */
 export function rateLimitWait(
   reset: number | undefined,
@@ -155,11 +156,11 @@ export function rateLimitWait(
 /**
  * How long a 429 body without a usable `Retry-After` may be read for its reset: until `deadline`. `undefined` once no
  * reset could still allow a resend, since even the margin alone would end past `deadline`; the body is then read only
- * to report the 429, as any error's.
+ * to report the 429, as any error's. Inclusive, as `rateLimitWait` is: a resend at `deadline` itself is allowed.
  */
 export function hintReadTime(deadline: number, now: number): number | undefined {
   const left = deadline - now;
-  return left > MARGIN_MS ? left : undefined;
+  return left >= MARGIN_MS ? left : undefined;
 }
 
 /** Resolve after `ms`, or at once when `signal` aborts; true when the whole wait ran. */

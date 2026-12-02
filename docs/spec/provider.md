@@ -86,8 +86,10 @@ This file specifies how broke-code talks to a provider: the HTTP contract, the s
   only to report the 429, as any error's. Each 429 whose provider names no reset waits the next of 10, 20, 40, then
   80 seconds; a 429 that names one does not advance them. A request is never sent again later than 5 minutes after
   its first 429, whatever the waits, the time 429s take to arrive, and its resend without the usage field add up to:
-  a wait that would end later is not started, nor is one whose length is not a number, and the last 429 is reported
-  as any rejection, or as the encoding error when its body is in one broke-code cannot decode.
+  a wait that would end later is not started, nor is one whose length is not a number, and a resend that would still
+  leave later (a wait that ended late because the Mac slept, or a usage-field refusal that arrived late) is not sent.
+  The last 429 is then reported as any rejection, or as the encoding error when its body is in one broke-code cannot
+  decode; a 429 whose body was released unread for its `Retry-After` is reported without detail.
   Stop (in the chat) or Cancel (on the progress notification) ends a wait at once, as a stop, and sends nothing more.
   While a wait holds a chat reply, the reply's "Waiting for the reply…" reads "<provider> limits the request rate.
   Sending again at <time>." with the seconds left beside it (`ChatState.rateLimit`, `docs/spec/chat-panel.md`). The

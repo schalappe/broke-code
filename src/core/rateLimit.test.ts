@@ -143,10 +143,11 @@ describe("hintReadTime", () => {
   test("reads until the deadline while a reset could still allow a resend", () => {
     expect(hintReadTime(now + 30_000, now)).toBe(30_000);
     expect(hintReadTime(now + 1_001, now)).toBe(1_001);
+    expect(hintReadTime(now + 1_000, now)).toBe(1_000);
   });
 
   test("reads for no reset once even the margin would end past the deadline", () => {
-    for (const left of [1_000, 0, -5_000]) expect(hintReadTime(now + left, now)).toBeUndefined();
+    for (const left of [999, 0, -5_000]) expect(hintReadTime(now + left, now)).toBeUndefined();
   });
 });
 
