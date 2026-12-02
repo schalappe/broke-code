@@ -132,6 +132,22 @@ const server = Bun.serve({
     }
     requests.set(prefix, [...(requests.get(prefix) ?? []), await request.json()]);
     if (prefix === "fails") return new Response("model crashed", { status: 500 });
+    // [>]: A reset beyond the 5-minute wait -> reported at once, its message echoing the key the request sent.
+    if (prefix === "leaky") {
+      return Response.json(
+        { error: { message: `quota exceeded for ${request.headers.get("authorization")}` } },
+        { status: 429, headers: { "retry-after": "600" } },
+      );
+    }
+    // [>]: The first request of a `limited-<seconds>` prefix is refused with that Retry-After; the next streams "Hi".
+    const limit = /^limited-(\d+)$/.exec(prefix);
+    if (limit && requests.get(prefix)!.length === 1) {
+      return Response.json(
+        { error: { message: "Rate limit exceeded" } },
+        { status: 429, headers: { "retry-after": limit[1]! } },
+      );
+    }
+    if (limit) return scriptedResponse({ content: "Hi" });
     const script = scripts.get(prefix);
     if (script) return scriptedResponse(script.shift());
     if (prefix === "late-flush") {
@@ -307,6 +323,40 @@ describe("ChatController settings change during a reply", () => {
       content: "Partial end",
       status: "done",
     });
+  });
+});
+
+describe("ChatController rate limit wait", () => {
+  test("shows the wait while a 429 holds the reply, then streams it once the request goes through", async () => {
+    const provider: Provider = { name: "Limited", baseUrl: `http://localhost:${server.port}/limited-0/v1` };
+    const seen: { status: string | undefined; rateLimit: ChatState["rateLimit"] }[] = [];
+    const { controller, state } = await ready(provider, noMentions, (published) => {
+      const last = published.entries.at(-1);
+      seen.push({ status: last?.role === "assistant" ? last.status : undefined, rateLimit: published.rateLimit });
+    });
+    const before = Date.now();
+    await controller.send("Hi");
+    const wait = seen.find((shown) => shown.rateLimit !== undefined)?.rateLimit;
+    expect(wait?.provider).toBe("Limited");
+    expect(wait?.retryAt).toBeGreaterThanOrEqual(before + 1_000);
+    // [>]: The first text clears the wait, while the request is still open, not only once it ends.
+    expect(seen.find((shown) => shown.status === "streaming")).toEqual({ status: "streaming", rateLimit: undefined });
+    expect(state().rateLimit).toBeUndefined();
+    expect(state().entries.at(-1)).toMatchObject({ status: "done", content: "Hi" });
+    expect(requests.get("limited-0")).toHaveLength(2);
+  });
+
+  test("Stop during the wait ends the reply stopped, sends nothing more, and clears the wait", async () => {
+    const provider: Provider = { name: "Limited", baseUrl: `http://localhost:${server.port}/limited-60/v1` };
+    const { controller, state } = await ready(provider);
+    const sent = controller.send("Hi");
+    await until(state, (s) => s.rateLimit !== undefined);
+    expect(state().entries.at(-1)).toMatchObject({ status: "waiting" });
+    controller.stop();
+    await sent;
+    expect(state().rateLimit).toBeUndefined();
+    expect(state().entries.at(-1)).toMatchObject({ status: "stopped" });
+    expect(requests.get("limited-60")).toHaveLength(1);
   });
 });
 
@@ -1280,6 +1330,28 @@ describe("ChatController conversations", () => {
       "version",
     ]);
     expect(saved).toMatchObject({ version: 2, provider: "Saved", model: "m" });
+  });
+
+  test("replaces the API key a provider error echoes, in the reply shown and in the saved conversation", async () => {
+    const ws = workspace();
+    const provider: Provider = { name: "Leaky", baseUrl: `http://localhost:${server.port}/leaky/v1` };
+    const { controller, state } = await load(ws, { provider, apiKey: "sk-test-123" });
+    await controller.send("Hi");
+    expect(state().entries.at(-1)).toMatchObject({
+      status: "failed",
+      error: {
+        kind: "rejected",
+        provider: "Leaky",
+        status: 429,
+        detail: "quota exceeded for Bearer [API key]",
+      },
+    });
+    expect(JSON.stringify(state().entries)).not.toContain("sk-test-123");
+    const name = `${state().conversationId}.json`;
+    await eventually(() => ws.files.files.get(name)?.includes('"failed"') ?? false, "the failed reply's save");
+    const text = ws.files.files.get(name)!;
+    expect(text).toContain("[API key]");
+    expect(text).not.toContain("sk-test-123");
   });
 
   /** Files whose writes, reads, or removes wait for `release` while held. */

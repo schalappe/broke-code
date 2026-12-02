@@ -182,7 +182,8 @@ between its regions: header, notices, the conversation (or History in its place)
   one turn sit 4px apart, and so do a folded turn's row and its final reply. Opened, the fold lays its entries out in
   a column of its own with the same spacing, 4px under its row.
 - Long content never widens the panel: a path or a title on one line is cut with an ellipsis, and a step row's path
-  keeps ten characters at least, its status going to a line of its own at the right instead; a Changed files path
+  keeps ten characters at least, its status going to a line of its own at the right instead, while the chevron of a
+  row that opens stays at the right end of the first line; a Changed files path
   wraps only between its folder and file names, each atomic (`.path-segment`), and keeps its longest name whole, "created"
   and the counts going under it when they do not fit; inside a name only when one is wider than the row; a message, a command, and a chip wrap anywhere; a folded turn's row wraps between words; a code block, a step result, and a table scroll
   inside themselves.
@@ -197,6 +198,11 @@ between its regions: header, notices, the conversation (or History in its place)
   a light panel at that size.
 - The conversation keeps 4px of side padding inside its scroll box, so a focus ring on a row at its edge is not
   clipped.
+- Every scroll box of the panel (the conversation, History, a menu, the queue, a command block) shows the webview's
+  10px scrollbar in the theme's slider color, in a lane of its own at the box's right: nothing sits under it, whatever
+  the system's scroll bar setting. The webview's default style sets `scrollbar-color` on `html`, which turns that bar
+  off for an overlay or native one, so the panel sets it back to `auto`. Content gets 10px narrower once a box starts
+  to scroll; no lane is kept before that. The blocks with a thin bar of their own keep it (see "Components").
 - The conversation follows its bottom while the user is there (within 24px of it) and stays where it is once they
   scroll up; a message they send brings them back to the bottom. Scrolled up, one sticky row at the bottom of the view
   (`.jump-row`) says "Jump to latest", dim, quiet like the header's buttons, on the panel's opaque ground with an 8px
@@ -324,7 +330,8 @@ least, so a long queue never pushes a waiting decision out of view.
 - A row that opens (reasoning, a tool step, a folded turn) ends with its chevron, turned down once open.
 - Reasoning: a small dim row; opened, its text sits behind a 1px rule. On the thread only when its reply holds a
   step.
-- Tool step: one small dim line: tool name (`--bc-tool`), main argument (a `read_file` range after its path, `big.log 2001-`), status at the right, then the chevron. It opens to its result in a
+- Tool step: one small dim line: tool name (`--bc-tool`), main argument (a `read_file` range after its path, `big.log 2001-`), status at the right, then the chevron. The chevron stays at the right end of the row's first line, in one
+  column with the other rows' chevrons, when the status goes to a line of its own under it. It opens to its result in a
   code block. A command shows whole in a block under its line. A failed status is in the error color. A write that
   "Undo changes" put back says so first in its status, in words ("undone, ok, 1 line"), in the default look: nothing
   failed, and the line count stays the result's.
@@ -433,7 +440,7 @@ Each kind of state has one look, distinct from the others at a glance:
 
 | State | Look |
 | --- | --- |
-| Loading (waiting for the reply, thinking, tool running, models loading, History's "Searching…", text still streaming) | Dim steady text; a line of its own leads with a dot that breathes; while an answer's text arrives, the dot alone breathes on a line after it (`.streaming-mark`, not read aloud); and a running step's node breathes. The pickers and the mode selector are disabled. While a mode change is being written, the mode selector and Send are disabled, with no other sign: the write takes a moment. While an undo runs, its button reads "Undoing changes…" and is disabled, and so is Send. |
+| Loading (waiting for the reply or for a rate limit to reset, thinking, tool running, models loading, History's "Searching…", text still streaming) | Dim steady text; a line of its own leads with a dot that breathes; while an answer's text arrives, the dot alone breathes on a line after it (`.streaming-mark`, not read aloud); and a running step's node breathes. The pickers and the mode selector are disabled. While a mode change is being written, the mode selector and Send are disabled, with no other sign: the write takes a moment. While an undo runs, its button reads "Undoing changes…" and is disabled, and so is Send. |
 | Empty (no provider, new conversation, empty History, no History row left by the search) | One dim line, centered in the room it has; a link under it when there is something to do. No provider: a second dim line says what a provider is (an OpenAI-compatible service, its base URL, a key if it asks for one), then Add provider (primary) and the Open provider settings link side by side under it. |
 | Notice (older tool results left out of the next request, the queue paused or full, an undo that put every file back) | One small dim line, wrapped to avoid a lone last word (`text-wrap: pretty`). Nothing went wrong, so no block. The left-out count sits over the message box, before the nearly-full sentence when both apply, so the context speaks in one place. An unknown context size is the header's Set context size link instead. |
 | Warning (skipped providers and skills, an undo that skipped files, conversations History could not search, a full context) | A block on the theme's warning fill; under skipped providers, Add provider (secondary) below the block, only while a valid provider exists: without one, the empty state's Add provider is the panel's only one. |

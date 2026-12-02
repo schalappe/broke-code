@@ -11,6 +11,8 @@
   "Retry": "Réessayer",
   "Send a message to start.": "Envoyez un message pour commencer.",
   "Waiting for the reply…": "En attente de la réponse…",
+  "{0} limits the request rate. Sending again at {1}.": "{0} limite le débit des requêtes. Nouvel envoi à {1}.",
+  "{0} s left": "encore {0} s",
   "Stopped": "Réponse arrêtée",
   "Thinking…": "Réflexion…",
   "Reasoning": "Raisonnement",

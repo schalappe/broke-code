@@ -19,7 +19,7 @@ export type CutOffReason =
   | "tooLarge"
   /** Model list body exceeded the size limit; download cancelled. */
   | "listTooLarge"
-  /** Provider sent `{ error }` event mid-stream. */
+  /** Provider sent `{ error }` event mid-stream; `cause` = its message, truncated. */
   | "providerError";
 
 /** Why a provider's CA file was refused. Checked when the provider is used, before any request. */
@@ -31,6 +31,10 @@ export type CaFileProblem =
   /** No `CERTIFICATE` PEM block, or one that does not parse; `cause` says which. */
   | "notPem";
 
+/**
+ * In an error the provider client returns, each exact echo of the request's API key in the free-text fields
+ * (`detail`, `bodyReadError`, `location`, `encoding`, `cause`) reads `[API key]`, replaced before any cut.
+ */
 export type ProviderError =
   /** No response: DNS, connection refused, timeout, TLS other than certificate trust. `cause` = runtime error text. */
   | { kind: "unreachable"; provider: string; baseUrl: string; cause: string }
