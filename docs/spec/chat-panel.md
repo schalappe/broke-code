@@ -6,8 +6,9 @@ This file specifies what the chat panel does around a turn: the rate limit wait,
 
 - While a rate limit wait (`docs/spec/provider.md`) holds the request of the reply in flight, `ChatState.rateLimit`
   names the provider and when the request goes again, and that reply, still `waiting`, shows "<provider> limits the
-  request rate. Sending again at <time>." (the time written for the VS Code display language, in its own polite live region, read once)
-  in place of "Waiting for the reply…", followed by "<N> s left", counted down each second, never below 0, and hidden
+  request rate. Sending again at <time>." (the time written for the VS Code display language) in place of "Waiting for
+  the reply…": one polite live region, mounted with "Waiting for the reply…" and kept, takes each sentence in turn, so
+  a screen reader reads the time once. It is followed by "<N> s left", counted down each second, never below 0, and hidden
   from screen readers. The host clears the field at the reply's first text and when its request ends, whatever ends
   it; Stop stays available throughout.
 

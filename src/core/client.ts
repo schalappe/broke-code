@@ -513,8 +513,11 @@ async function classify(name: string, response: ProviderResponse): Promise<Sent>
   const error: ProviderError = read.ok
     ? { kind: "rejected", provider: name, status, detail: errorDetail(read.text) }
     : { kind: "rejected", provider: name, status, detail: "", bodyReadError: read.cause };
+  // [>]: The decoded message, not the raw JSON: an escaped line break (`\n`) would hide the reset after it.
   const resetAt =
-    status === RATE_LIMITED ? resetTime(response.retryAfter, read.ok ? read.text : "", response.receivedAt) : undefined;
+    status === RATE_LIMITED
+      ? resetTime(response.retryAfter, read.ok ? errorText(read.text) : "", response.receivedAt)
+      : undefined;
   return resetAt === undefined ? { ok: false, error } : { ok: false, error, resetAt };
 }
 
@@ -727,16 +730,21 @@ function parseModelIds(body: string): string[] | undefined {
   return ids.every((id) => id !== undefined) ? ids : undefined;
 }
 
-/** `error.message` of `{ error: { message } }` (OpenAI, Ollama), else raw body truncated. */
+/** `error.message` of `{ error: { message } }` (OpenAI, Ollama), else raw body, truncated. */
 function errorDetail(body: string): string {
+  return truncate(errorText(body));
+}
+
+/** `error.message` of `{ error: { message } }` (OpenAI, Ollama), else raw body trimmed, whole. */
+function errorText(body: string): string {
   try {
     const value: unknown = JSON.parse(body);
     const message = isRecord(value) ? errorMessage(value.error) : undefined;
-    if (message) return truncate(message);
+    if (message) return message;
   } catch {
     // [>]: Not JSON -> raw body below.
   }
-  return truncate(body.trim());
+  return body.trim();
 }
 
 function errorMessage(error: unknown): string | undefined {

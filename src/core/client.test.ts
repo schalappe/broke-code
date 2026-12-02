@@ -1033,6 +1033,14 @@ describe("the rate limit wait", () => {
     expect(waits[0]).toBeLessThanOrEqual(31_000);
   });
 
+  test("reads the reset a JSON error message names after a line break", async () => {
+    const { access } = scripted("limit-break", [limited({}, "Rate limit reached.\nPlease try again in\n60s."), reply]);
+    const { outcome, waits } = await chat(access);
+    expect(outcome).toEqual({ status: "done" });
+    expect(waits[0]).toBeGreaterThan(59_000);
+    expect(waits[0]).toBeLessThanOrEqual(61_000);
+  });
+
   test("doubles its wait when the provider says nothing about the reset", async () => {
     const { access, sent } = scripted("limit-backoff", [limited(), limited(), limited(), reply]);
     const { outcome, waits } = await chat(access);

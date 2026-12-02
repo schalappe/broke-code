@@ -13,22 +13,62 @@ const BACKOFF_MS = 10_000;
 /** Added to a reset the provider names: its clock and this machine's may differ by a little. */
 const MARGIN_MS = 1_000;
 
-/** An HTTP date as IMF-fixdate ("Wed, 02 Dec 2026 10:24:49 GMT") or the obsolete RFC 850 form (RFC 9110 5.6.7). */
-const HTTP_DATE = /^[A-Za-z]{3,9}, \d{2}[ -][A-Za-z]{3}[ -]\d{2}(?:\d{2})? \d{2}:\d{2}:\d{2} GMT$/;
+/** Month names of an HTTP date, January first. */
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+/** Day names of an HTTP date, Sunday first as `getUTCDay` counts. */
+const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const LONG_DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+/** The three HTTP date forms (RFC 9110 5.6.7), each with the day names it takes; all UTC, names case-sensitive. */
+const HTTP_DATES: [RegExp, string[]][] = [
+  // IMF-fixdate: "Wed, 02 Dec 2026 10:24:49 GMT".
+  [/^(?<weekday>\w+), (?<day>\d{2}) (?<month>\w+) (?<year>\d{4}) (?<time>\d{2}:\d{2}:\d{2}) GMT$/, DAYS],
+  // Obsolete RFC 850: "Wednesday, 02-Dec-26 10:24:49 GMT".
+  [/^(?<weekday>\w+), (?<day>\d{2})-(?<month>\w+)-(?<year>\d{2}) (?<time>\d{2}:\d{2}:\d{2}) GMT$/, LONG_DAYS],
+  // Obsolete asctime: "Wed Dec  2 10:24:49 2026", a one-digit day after a space.
+  [/^(?<weekday>\w+) (?<month>\w+) (?<day>\d{2}| \d) (?<time>\d{2}:\d{2}:\d{2}) (?<year>\d{4})$/, DAYS],
+];
+type HttpDateParts = Record<"weekday" | "day" | "month" | "year" | "time", string>;
+
+/**
+ * An HTTP date in epoch milliseconds, `undefined` when `value` is none: another shape, an unknown name, or a date that
+ * does not exist ("31 Feb", "25:00:00", a Monday that falls on a Wednesday). `now` places a two-digit year: within the
+ * next 50 years, else the century before (RFC 9110 5.6.7).
+ */
+function httpDate(value: string, now: number): number | undefined {
+  for (const [shape, weekdays] of HTTP_DATES) {
+    const parts = shape.exec(value)?.groups as HttpDateParts | undefined;
+    if (!parts) continue;
+    const written = [Number(parts.day), ...parts.time.split(":").map(Number)] as [number, number, number, number];
+    let year = Number(parts.year);
+    if (parts.year.length === 2) {
+      const thisYear = new Date(now).getUTCFullYear();
+      year += thisYear - (thisYear % 100);
+      if (year > thisYear + 50) year -= 100;
+    }
+    const date = new Date(Date.UTC(year, MONTHS.indexOf(parts.month), ...written));
+    // [!]: `Date.UTC` rolls what does not exist into the next unit ("31 Feb" is 3 Mar) -> read each part back.
+    const readBack = [date.getUTCDate(), date.getUTCHours(), date.getUTCMinutes(), date.getUTCSeconds()];
+    const real =
+      MONTHS.includes(parts.month) &&
+      weekdays.indexOf(parts.weekday) === date.getUTCDay() &&
+      readBack.every((part, index) => part === written[index]);
+    return real ? date.getTime() : undefined;
+  }
+  return undefined;
+}
 
 /**
  * When the provider says its limit resets, in epoch milliseconds, `undefined` when it says nothing readable. `now`:
  * when the response arrived, what a delay counts from. Read in order: the `Retry-After` header, seconds or an HTTP date
- * (RFC 9110 10.2.3), any other value being ignored; a reset time in the body with an explicit
+ * (RFC 9110 10.2.3) in any of its three forms, any other value being ignored; a reset time in the body with an explicit
  * UTC zone ("Limit resets at: 2026-12-02 10:24:49 UTC", as LiteLLM-style gateways word it); a delay in the body
  * ("Please try again in 6.5s", as OpenAI words it).
  */
 export function resetTime(retryAfter: string | undefined, body: string, now: number): number | undefined {
   const header = retryAfter?.trim() ?? "";
   if (/^\d+$/.test(header)) return now + Number(header) * 1000;
-  // [!]: `Date.parse` reads far more than an HTTP date ("6.5" is a day in 2001) -> check the shape first.
-  const date = HTTP_DATE.test(header) ? Date.parse(header) : Number.NaN;
-  if (!Number.isNaN(date)) return date;
+  const date = httpDate(header, now);
+  if (date !== undefined) return date;
   const stamp = /resets? at:?\s*(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2}(?:\.\d+)?)\s*(?:UTC|Z)\b/i.exec(body);
   if (stamp) {
     const parsed = Date.parse(`${stamp[1]}T${stamp[2]}Z`);

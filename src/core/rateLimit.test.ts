@@ -9,9 +9,37 @@ describe("resetTime", () => {
     expect(resetTime(" 0 ", "", now)).toBe(now);
   });
 
-  test("reads Retry-After as an HTTP date", () => {
-    expect(resetTime("Wed, 02 Dec 2026 10:24:49 GMT", "", now)).toBe(Date.parse("2026-12-02T10:24:49Z"));
-    expect(resetTime("Wednesday, 02-Dec-26 10:24:49 GMT", "", now)).toBe(Date.parse("2026-12-02T10:24:49Z"));
+  test("reads Retry-After as an HTTP date in each of its three forms, in UTC", () => {
+    const reset = Date.parse("2026-12-02T10:24:49Z");
+    expect(resetTime("Wed, 02 Dec 2026 10:24:49 GMT", "", now)).toBe(reset);
+    expect(resetTime("Wednesday, 02-Dec-26 10:24:49 GMT", "", now)).toBe(reset);
+    expect(resetTime("Wed Dec  2 10:24:49 2026", "", now)).toBe(reset);
+    expect(resetTime("Sat Dec 12 10:24:49 2026", "", now)).toBe(Date.parse("2026-12-12T10:24:49Z"));
+  });
+
+  test("reads a two-digit year within the next 50 years, else the century before", () => {
+    expect(resetTime("Wednesday, 02-Dec-76 10:24:49 GMT", "", now)).toBe(Date.parse("2076-12-02T10:24:49Z"));
+    expect(resetTime("Friday, 02-Dec-77 10:24:49 GMT", "", now)).toBe(Date.parse("1977-12-02T10:24:49Z"));
+  });
+
+  test("reads the body past a Retry-After shaped as an HTTP date that is not one", () => {
+    for (const header of [
+      "Bogus, 02-Dec-2026 10:24:49 GMT",
+      "Bogus, 02 Dec 2026 10:24:49 GMT",
+      "Wed, 31 Feb 2027 10:24:49 GMT",
+      "Wed, 00 Dec 2026 10:24:49 GMT",
+      "Wed, 02 Dec 2026 24:00:00 GMT",
+      "Wed, 02 Dec 2026 10:60:49 GMT",
+      "Mon, 02 Dec 2026 10:24:49 GMT",
+      "Wed, 02 Foo 2026 10:24:49 GMT",
+      "wed, 02 dec 2026 10:24:49 GMT",
+      "Wed, 02 Dec 2026 10:24:49 UTC",
+      "Wed, 02-Dec-26 10:24:49 GMT",
+      "Wed Dec 2 10:24:49 2026",
+      "Wed Dec 32 10:24:49 2026",
+    ]) {
+      expect(resetTime(header, "Please try again in 60s.", now)).toBe(now + 60_000);
+    }
   });
 
   test("reads the body past a Retry-After that is neither whole seconds nor an HTTP date", () => {

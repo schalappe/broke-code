@@ -576,24 +576,37 @@ function TextBlock({ text, children }: { text: ErrorText; children?: ReactNode }
 }
 
 /**
- * In place of "Waiting for the reply…" while a 429 holds the request: who refused and when the request goes again, in
- * the live region, and the seconds left, outside it, so a screen reader hears the time once, not a count each second.
- * The time is written for `language`, the panel's, not the webview runtime's.
+ * The status of a reply still waiting: "Waiting for the reply…", or, while a 429 holds its request, who refused and
+ * when the request goes again, with the seconds left. One live region from the first text to the last, only its text
+ * replaced: a screen reader may miss a region mounted with its text already in. The seconds sit outside it, so a
+ * screen reader hears the time once, not a count each second. The time is written for `language`, the panel's, not
+ * the webview runtime's.
  */
-function RateLimitNote({ wait, language }: { wait: RateLimitWait; language: string }) {
+function WaitingNote({ rateLimit, language }: { rateLimit: RateLimitWait | undefined; language: string }) {
+  return (
+    <p className="loading">
+      <span role="status">
+        {rateLimit
+          ? l10n.t(
+              "{0} limits the request rate. Sending again at {1}.",
+              rateLimit.provider,
+              new Date(rateLimit.retryAt).toLocaleTimeString(language),
+            )
+          : l10n.t("Waiting for the reply…")}
+      </span>
+      {rateLimit && <SecondsLeft until={rateLimit.retryAt} />}
+    </p>
+  );
+}
+
+/** "<N> s left" until `until`, counted down each second, never below 0, hidden from screen readers. */
+function SecondsLeft({ until }: { until: number }) {
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
   }, []);
-  const seconds = Math.max(0, Math.ceil((wait.retryAt - now) / 1000));
-  const time = new Date(wait.retryAt).toLocaleTimeString(language);
-  return (
-    <p className="loading">
-      <span role="status">{l10n.t("{0} limits the request rate. Sending again at {1}.", wait.provider, time)}</span>
-      <span aria-hidden="true">{l10n.t("{0} s left", seconds)}</span>
-    </p>
-  );
+  return <span aria-hidden="true">{l10n.t("{0} s left", Math.max(0, Math.ceil((until - now) / 1000)))}</span>;
 }
 
 function ErrorBlock({ error, retry }: { error: ProviderError; retry?: () => void }) {
@@ -1272,14 +1285,7 @@ function Reply({
       {/* [>]: Text still arriving: a breathing mark after it, so a stalled stream and a live one look different. Not a
       live region: the reply's end is announced. */}
       {entry.status === "streaming" && answer !== "" && !call && <span className="streaming-mark" aria-hidden="true" />}
-      {entry.status === "waiting" &&
-        (rateLimit ? (
-          <RateLimitNote wait={rateLimit} language={language} />
-        ) : (
-          <p className="loading" role="status">
-            {l10n.t("Waiting for the reply…")}
-          </p>
-        ))}
+      {entry.status === "waiting" && <WaitingNote rateLimit={rateLimit} language={language} />}
       {entry.status === "stopped" && <p className="mark">{l10n.t("Stopped")}</p>}
       {/* [>]: Every halt, a full context's included, is a past ending: the block over the message box says while the
       context is still full, with its way out, so the warning shows once. */}

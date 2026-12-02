@@ -110,8 +110,24 @@ describe("rate limit wait", () => {
   });
 
   test("shows the waiting status without a wait, and no time left below zero", () => {
-    expect(waiting(undefined)).toContain("Waiting for the reply…");
+    expect(waiting(undefined)).toContain('<span role="status">Waiting for the reply…</span></p>');
     expect(waiting({ provider: "P", retryAt: Date.now() - 5_000 })).toContain("0 s left");
+  });
+
+  test("keeps the waiting status's live region through the wait, its text replaced, and leaves the count outside", async () => {
+    await withPanel(waitingState(undefined), async ({ host, show }) => {
+      const status = () => host.querySelector('.loading [role="status"]');
+      const region = status();
+      expect(region?.textContent).toBe("Waiting for the reply…");
+      await show(waitingState({ provider: "P", retryAt: Date.now() + 42_000 }));
+      // [>]: The very node: a region mounted with its text already in may go unannounced.
+      expect(status()).toBe(region);
+      expect(region?.textContent).toStartWith("P limits the request rate.");
+      expect(region?.querySelector('[aria-hidden="true"]')).toBeNull();
+      await show(waitingState(undefined));
+      expect(status()).toBe(region);
+      expect(region?.textContent).toBe("Waiting for the reply…");
+    });
   });
 
   test("counts down each second and stops at zero, leaving the live region alone", async () => {
@@ -121,11 +137,13 @@ describe("rate limit wait", () => {
       try {
         await show(waitingState({ provider: "P", retryAt: now + 42_000 }));
         const left = () => host.querySelector('.loading [aria-hidden="true"]')?.textContent;
-        const sentence = host.querySelector('.loading [role="status"]')?.textContent;
+        const region = host.querySelector('.loading [role="status"]');
+        const sentence = region?.textContent;
         expect(left()).toBe("42 s left");
         await act(async () => jest.advanceTimersByTime(1_000));
         expect(left()).toBe("41 s left");
-        expect(host.querySelector('.loading [role="status"]')?.textContent).toBe(sentence);
+        expect(host.querySelector('.loading [role="status"]')).toBe(region);
+        expect(region?.textContent).toBe(sentence);
         await act(async () => jest.advanceTimersByTime(50_000));
         expect(left()).toBe("0 s left");
       } finally {
