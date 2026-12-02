@@ -264,6 +264,12 @@ export function isReasoningEffort(value: unknown): value is ReasoningEffort {
   return REASONING_EFFORTS.some((effort) => effort === value);
 }
 
+/**
+ * A rate limit wait: `provider` refused the request with HTTP 429, and the client sends it again at `retryAt`, in epoch
+ * milliseconds (`docs/spec/provider.md`).
+ */
+export type RateLimitWait = { provider: string; retryAt: number };
+
 export type ChatState = {
   providers: string[];
   skipped: SkippedProvider[];
@@ -298,6 +304,8 @@ export type ChatState = {
    * `run_script` call runs while its script runs: false only while a call the script made waits on its approval.
    */
   callRunning: boolean;
+  /** The rate limit wait holding the request of the reply in flight; absent otherwise, and from the reply's first text on. */
+  rateLimit?: RateLimitWait;
   /**
    * The steps of the calls the `run_script` script in flight has completed, in call order, while its reply is the last
    * entry; absent otherwise. They join `entries`, after that reply and before the script's own step, in the update that

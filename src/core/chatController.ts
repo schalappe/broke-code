@@ -1383,8 +1383,10 @@ export class ChatController {
     const cut = new AbortController();
     const ratioBefore = this.selectedRatio();
     let scanned = 0;
+    let rateLimit: ChatState["rateLimit"];
     const delta = (field: "content" | "reasoning") => (text: string) => {
       if (signal.aborted || cut.signal.aborted) return;
+      if (this.state.rateLimit === rateLimit) this.state.rateLimit = undefined;
       reply[field] += text;
       reply.status = "streaming";
       if (field === "content" && reply.reasoning === "") {
@@ -1417,9 +1419,18 @@ export class ChatController {
         support: this.providerSupport,
         onContent: delta("content"),
         onReasoning: delta("reasoning"),
+        onRateLimited: (retryAt) => {
+          if (signal.aborted) return;
+          rateLimit = { provider: access.provider.name, retryAt };
+          this.state.rateLimit = rateLimit;
+          this.emit();
+        },
       }),
       signal,
-    );
+    ).finally(() => {
+      // [>]: Never outlives its request; the reply's end emits. Another reply's wait, set since, stays.
+      if (this.state.rateLimit === rateLimit) this.state.rateLimit = undefined;
+    });
     // [>]: A request ended: its counts, or none. A reply stopped by navigation belongs to a conversation no longer shown.
     if (conversation === this.conversation) this.reported = outcome?.status === "done" ? outcome.usage : undefined;
     // [>]: `streamChat` taught the ratio from the reply's usage: the header's estimate moves now, with the same entries,

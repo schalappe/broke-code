@@ -4,7 +4,7 @@
  * Never sends `tools`, never reads `tool_calls` (ADR 0001). Failures returned as typed values, never thrown.
  * Asks for usage (`stream_options`) and reads the counts a reply reports; a model that refuses the field gets one
  * resend without it, remembered in `ProviderSupport`, which a completed reply's prompt tokens also teach the model's
- * characters per token.
+ * characters per token. A 429 is sent again after its rate limit wait (`rateLimit`).
  * Only module that knows the reasoning wire shapes: callers see the reasoning and the answer apart.
  * One network path for every request: `http`/`https` requests, with the provider's CA trust (see `tls`).
  */
@@ -20,6 +20,7 @@ import { REPLY_MAX_LENGTH, type ReasoningEffort, type ReportedUsage } from "./pr
 import { type CutOffReason, describeProviderError, type ErrorText, type ProviderError } from "./providerError";
 import type { ProviderSupport } from "./providerSupport";
 import type { Provider } from "./providers";
+import { RATE_LIMITED, rateLimitWait, resetTime, sleep } from "./rateLimit";
 import { readSseData, SseEventTooLargeError } from "./sse";
 import { certificateErrorCode, providerTrust } from "./tls";
 
@@ -71,6 +72,8 @@ export type NetworkOptions = {
   timeoutMs?: number;
   /** Replaces the system host name resolution. */
   lookup?: LookupFunction;
+  /** Replaces the rate limit wait's timer; resolves true when the whole wait ran. */
+  sleep?: (ms: number, signal: AbortSignal) => Promise<boolean>;
 };
 
 /**
@@ -141,6 +144,8 @@ export type StreamChatOptions = {
   onContent: (text: string) => void;
   /** Called with each non-empty piece of the reasoning, in order, tags removed. */
   onReasoning: (text: string) => void;
+  /** Called as each rate limit wait starts, with when the request is sent again, in epoch milliseconds. */
+  onRateLimited?: (retryAt: number) => void;
   network?: NetworkOptions;
 };
 
@@ -201,7 +206,7 @@ async function readReply(
 ): Promise<ChatOutcome> {
   const { signal } = options;
   const provider = access.provider.name;
-  const sent = await openStream(access, options);
+  const sent = await openWithinRateLimit(access, options);
   if (!sent.ok) return signal.aborted ? { status: "stopped" } : { status: "failed", error: sent.error };
 
   const body = sent.response.body;
@@ -240,6 +245,26 @@ async function readReply(
   }
   if (signal.aborted) return { status: "stopped" };
   return finished ? done() : cutOff("ended");
+}
+
+/**
+ * `openStream`, sent again after each HTTP 429 once the rate limit wait has run (`rateLimitWait`): the request's waits
+ * added stay within `RATE_LIMIT_MAX_WAIT_MS`, else the last 429 is returned. A Stop during a wait ends it at once and
+ * returns the 429, which the caller reads as stopped. No reply text was delivered before a 429, so nothing is repeated.
+ */
+async function openWithinRateLimit(access: ProviderAccess, options: StreamChatOptions): Promise<Sent> {
+  const wait = options.network?.sleep ?? sleep;
+  let waited = 0;
+  for (let attempt = 0; ; attempt++) {
+    const sent = await openStream(access, options);
+    if (sent.ok || sent.error.kind !== "rejected" || sent.error.status !== RATE_LIMITED) return sent;
+    const now = Date.now();
+    const delay = rateLimitWait(sent.resetAt, now, attempt, waited);
+    if (delay === undefined || options.signal.aborted) return sent;
+    waited += delay;
+    options.onRateLimited?.(now + delay);
+    if (!(await wait(delay, options.signal))) return sent;
+  }
 }
 
 /** Statuses a provider may answer the usage field with when it does not take it; nothing in them says which field. */
@@ -389,6 +414,7 @@ function partialSuffix(text: string, tag: string): number {
 type ProviderResponse = {
   status: number;
   location: string | undefined;
+  retryAfter: string | undefined;
   body: ReadableStream<Uint8Array>;
   unsupportedEncoding?: string;
 };
@@ -403,7 +429,8 @@ const DECODERS = new Map<string, () => NodeJS.ReadWriteStream>([
   ["br", zlib.createBrotliDecompress],
 ]);
 
-type Sent = { ok: true; response: ProviderResponse } | { ok: false; error: ProviderError };
+/** `resetAt`: on a 429, when the provider says its limit resets (`resetTime`), in epoch milliseconds. */
+type Sent = { ok: true; response: ProviderResponse } | { ok: false; error: ProviderError; resetAt?: number };
 
 /**
  * Send request with the provider's CA trust and classify non-2xx. Caller checks own signal to tell stop from
@@ -462,9 +489,12 @@ async function classify(name: string, response: ProviderResponse): Promise<Sent>
   }
   if (status >= 200 && status < 300) return { ok: true, response };
   const read = await readText(response.body, ERROR_BODY_MAX_BYTES);
-  if (!read.ok)
-    return { ok: false, error: { kind: "rejected", provider: name, status, detail: "", bodyReadError: read.cause } };
-  return { ok: false, error: { kind: "rejected", provider: name, status, detail: errorDetail(read.text) } };
+  const error: ProviderError = read.ok
+    ? { kind: "rejected", provider: name, status, detail: errorDetail(read.text) }
+    : { kind: "rejected", provider: name, status, detail: "", bodyReadError: read.cause };
+  const resetAt =
+    status === RATE_LIMITED ? resetTime(response.retryAfter, read.ok ? read.text : "", Date.now()) : undefined;
+  return resetAt === undefined ? { ok: false, error } : { ok: false, error, resetAt };
 }
 
 /**
@@ -533,7 +563,11 @@ function transmit(
  * outside `DECODERS`, is reported as unsupported.
  */
 function responseOf(incoming: http.IncomingMessage, onChunk: () => void): ProviderResponse {
-  const response = { status: incoming.statusCode ?? 0, location: incoming.headers.location };
+  const response = {
+    status: incoming.statusCode ?? 0,
+    location: incoming.headers.location,
+    retryAfter: incoming.headers["retry-after"],
+  };
   const encoding = incoming.headers["content-encoding"]?.trim().toLowerCase() || "identity";
   const decoder = DECODERS.get(encoding);
   if (encoding !== "identity" && decoder === undefined) {

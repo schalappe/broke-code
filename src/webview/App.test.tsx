@@ -66,6 +66,42 @@ function render(reply: Omit<Reply, "role">): string {
   return renderToStaticMarkup(<App state={state} language="en" />);
 }
 
+describe("rate limit wait", () => {
+  /** Markup of a reply waiting on `rateLimit`, as the last entry of the conversation. */
+  function waiting(rateLimit: ChatState["rateLimit"]): string {
+    const state: ChatState = {
+      providers: ["P"],
+      skipped: [],
+      skillWarnings: [],
+      ...unsaved,
+      provider: "P",
+      models: { status: "loaded", models: ["m"] },
+      model: "m",
+      reasoningEffort: undefined,
+      rateLimit,
+      entries: [
+        { role: "user", content: "Hi", mentions: [] },
+        { role: "assistant", reasoning: "", content: "", status: "waiting" },
+      ],
+    };
+    return renderToStaticMarkup(<App state={state} language="en" />);
+  }
+
+  test("replaces the waiting status with who refused, when the request goes again, and the seconds left", () => {
+    const retryAt = Date.now() + 41_500;
+    const html = waiting({ provider: "AI4DEV", retryAt });
+    const time = new Date(retryAt).toLocaleTimeString();
+    expect(html).toContain(`<span role="status">AI4DEV limits the request rate. Sending again at ${time}.</span>`);
+    expect(html).toContain('<span aria-hidden="true">42 s left</span>');
+    expect(html).not.toContain("Waiting for the reply…");
+  });
+
+  test("shows the waiting status without a wait, and no time left below zero", () => {
+    expect(waiting(undefined)).toContain("Waiting for the reply…");
+    expect(waiting({ provider: "P", retryAt: Date.now() - 5_000 })).toContain("0 s left");
+  });
+});
+
 describe("reasoning block", () => {
   test("is absent from a reply without reasoning", () => {
     expect(render({ reasoning: "", content: "", status: "waiting" })).not.toContain("<details");

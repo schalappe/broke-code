@@ -962,6 +962,127 @@ describe("the usage field", () => {
   });
 });
 
+describe("the rate limit wait", () => {
+  const reply = () => sse([delta("Hi", "stop"), "data: [DONE]\n\n"]);
+  const limited =
+    (headers: Record<string, string> = {}, message = "Rate limit exceeded") =>
+    () =>
+      Response.json({ error: { message } }, { status: 429, headers });
+
+  /** `access` answered by `answers` in turn, the last one repeating; `sent()`: how many requests arrived. */
+  function scripted(prefix: string, answers: Handler[]) {
+    let count = 0;
+    const access = routed(prefix, (request) => answers[Math.min(++count, answers.length) - 1]!(request));
+    return { access, sent: () => count };
+  }
+
+  /** Streams through `access` with a sleep that records each wait and returns at once, unless `signal` aborts. */
+  async function chat(access: ProviderAccess, signal = new AbortController().signal) {
+    const waits: number[] = [];
+    const retryAts: number[] = [];
+    let content = "";
+    const outcome = await streamChat(access, {
+      model: "m",
+      messages: [{ role: "user", content: "Hi" }],
+      signal,
+      support: new ProviderSupport(),
+      onContent: (text) => {
+        content += text;
+      },
+      onReasoning: () => {},
+      onRateLimited: (at) => retryAts.push(at),
+      network: {
+        sleep: async (ms, waitSignal) => {
+          waits.push(ms);
+          return !waitSignal.aborted;
+        },
+      },
+    });
+    return { outcome, waits, retryAts, content };
+  }
+
+  test("waits as long as Retry-After says, then sends again and streams the reply", async () => {
+    const { access, sent } = scripted("limit-header", [limited({ "retry-after": "7" }), reply]);
+    const before = Date.now();
+    const { outcome, waits, retryAts, content } = await chat(access);
+    expect(outcome).toEqual({ status: "done" });
+    expect(content).toBe("Hi");
+    expect(sent()).toBe(2);
+    expect(waits).toHaveLength(1);
+    expect(waits[0]).toBeGreaterThan(7_000);
+    expect(waits[0]).toBeLessThanOrEqual(8_000);
+    expect(retryAts[0]).toBeGreaterThanOrEqual(before + waits[0]!);
+  });
+
+  test("waits until the reset the body names when no header says it", async () => {
+    const reset = new Date(Date.now() + 30_000)
+      .toISOString()
+      .replace("T", " ")
+      .replace(/\.\d+Z$/, " UTC");
+    const message = `Rate limit exceeded. Limit type: tokens. Remaining: 0. Limit resets at: ${reset}`;
+    const { access } = scripted("limit-body", [limited({}, message), reply]);
+    const { outcome, waits } = await chat(access);
+    expect(outcome).toEqual({ status: "done" });
+    expect(waits[0]).toBeGreaterThan(28_000);
+    expect(waits[0]).toBeLessThanOrEqual(31_000);
+  });
+
+  test("doubles its wait when the provider says nothing about the reset", async () => {
+    const { access, sent } = scripted("limit-backoff", [limited(), limited(), limited(), reply]);
+    const { outcome, waits } = await chat(access);
+    expect(outcome).toEqual({ status: "done" });
+    expect(waits).toEqual([10_000, 20_000, 40_000]);
+    expect(sent()).toBe(4);
+  });
+
+  test("reports the 429 without waiting when the reset is more than 5 minutes away", async () => {
+    const { access, sent } = scripted("limit-far", [limited({ "retry-after": "301" }), reply]);
+    const { outcome, waits } = await chat(access);
+    expect(outcome).toEqual({
+      status: "failed",
+      error: { kind: "rejected", provider: "P-limit-far", status: 429, detail: "Rate limit exceeded" },
+    });
+    expect(waits).toEqual([]);
+    expect(sent()).toBe(1);
+  });
+
+  test("reports the last 429 once the waits added would pass 5 minutes", async () => {
+    const { access, sent } = scripted("limit-endless", [limited()]);
+    const { outcome, waits } = await chat(access);
+    expect(outcome).toMatchObject({ status: "failed", error: { kind: "rejected", status: 429 } });
+    // [>]: A fifth wait, 160 s, would bring the 150 s waited so far past 300 s.
+    expect(waits).toEqual([10_000, 20_000, 40_000, 80_000]);
+    expect(sent()).toBe(5);
+  });
+
+  test("ends stopped, sending nothing more, when Stop lands during the wait", async () => {
+    const { access, sent } = scripted("limit-stop", [limited({ "retry-after": "5" }), reply]);
+    const stop = new AbortController();
+    const outcome = await streamChat(access, {
+      model: "m",
+      messages: [{ role: "user", content: "Hi" }],
+      signal: stop.signal,
+      support: new ProviderSupport(),
+      onContent: () => {},
+      onReasoning: () => {},
+      onRateLimited: () => stop.abort(),
+    });
+    expect(outcome).toEqual({ status: "stopped" });
+    expect(sent()).toBe(1);
+  });
+
+  test("never waits on another status", async () => {
+    const { access, sent } = scripted("limit-503", [
+      () => Response.json({ error: { message: "down" } }, { status: 503, headers: { "retry-after": "1" } }),
+      reply,
+    ]);
+    const { outcome, waits } = await chat(access);
+    expect(outcome).toMatchObject({ status: "failed", error: { kind: "rejected", status: 503 } });
+    expect(waits).toEqual([]);
+    expect(sent()).toBe(1);
+  });
+});
+
 describe("compressed responses", () => {
   const modelList = '{"data":[{"id":"m"}]}';
   const reply = [

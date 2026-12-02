@@ -19,8 +19,8 @@ This file specifies how broke-code talks to a provider: the HTTP contract, the s
   "accepts" and the user has not stopped; that second send is a new request with its own deadline, and no reply text
   was delivered before it. If it gets a started stream while the model is still unknown, the model becomes "refuses",
   which lasts until a request with the field, built before then, gets a started stream. If it fails, its error is
-  reported as any provider error and nothing changes; a Stop before its stream starts changes nothing either. Nothing
-  else is sent twice: not another status, a network error, a 400 or 422 to a model that accepts, an error inside a
+  reported as any provider error and nothing changes; a Stop before its stream starts changes nothing either. Apart
+  from the rate limit wait below, nothing else is sent twice: not another status, a network error, a 400 or 422 to a model that accepts, an error inside a
   stream, or a request built without the field. A refusal is never told apart by its wording: how the internal
   service words one is unknown. An edited base URL under the same name, and another model, start unknown. Docs and
   code call this a resend; Retry is the user's action.
@@ -65,6 +65,20 @@ This file specifies how broke-code talks to a provider: the HTTP contract, the s
 - A status other than 2xx, 3xx, 401, and 403 shows "<provider> rejected the request (HTTP <status>)." for a 4xx, and
   "<provider> failed to answer the request (HTTP <status>)." for a 5xx, the provider failing (such as a gateway down)
   rather than refusing what was sent; both carry the body's `error.message`, else the raw body cut short, as detail.
+- The rate limit wait (`rateLimit.ts`): a chat completion request answered by HTTP 429, whatever sent it (a turn, a
+  summary, the commit message, "Edit selection"), waits, then is sent again whole, with the same body; no reply text
+  was delivered before a 429, so nothing shows twice. The wait runs until the reset the provider names, plus one
+  second for clock skew, read in order from the `Retry-After` header (seconds or an HTTP date), a reset time in the
+  error body with an explicit UTC zone ("Limit resets at: 2026-12-02 10:24:49 UTC", as LiteLLM-style gateways word
+  it), and a delay in the body ("Please try again in 6.5s", as OpenAI words it); a reset already past waits the second
+  alone. When the provider names none, the waits are 10, 20, 40, then 80 seconds. One request waits at most 5 minutes,
+  all its waits added: a wait that would pass that is not started, and the last 429 is reported as any rejection.
+  Stop (in the chat) or Cancel (on the progress notification) ends a wait at once, as a stop, and sends nothing more.
+  While a wait holds a chat reply, the reply's "Waiting for the reply…" reads "<provider> limits the request rate.
+  Sending again at <time>." with the seconds left beside it (`ChatState.rateLimit`, `docs/spec/chat-panel.md`). The
+  commit message and "Edit selection" wait under their progress notification, which says nothing more. The model
+  list request is never sent again: a 429 to it is reported at once. broke-code never paces requests before a 429,
+  since the limit's window and size are the provider's and nothing reports them before it refuses.
 - Requests never follow HTTP redirects; a redirect is reported as an error. Provider response bodies are read
   under size caps that cancel the download when exceeded. Responses may be compressed with gzip, deflate, or br;
   the caps count decoded bytes, and any other `Content-Encoding` is reported as an error.
