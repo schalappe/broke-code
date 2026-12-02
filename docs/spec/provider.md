@@ -65,6 +65,17 @@ This file specifies how broke-code talks to a provider: the HTTP contract, the s
 - A status other than 2xx, 3xx, 401, and 403 shows "<provider> rejected the request (HTTP <status>)." for a 4xx, and
   "<provider> failed to answer the request (HTTP <status>)." for a 5xx, the provider failing (such as a gateway down)
   rather than refusing what was sent; both carry the body's `error.message`, else the raw body cut short, as detail.
+- A provider error never repeats the API key it was sent with. Every error the client returns, from the model list
+  or a chat reply, the rate limit and usage-field resends included, has each exact, case-sensitive occurrence of the
+  request's non-empty key replaced by `[API key]`, in one left-to-right pass, in its provider and runtime text: a
+  rejection's detail and body read failure, a redirect's location, an invalid response's detail and encoding, a
+  cut-off reply's cause, an unreachable provider's cause, and a CA file failure's cause. The encoding, shown
+  lowercased, matches the key ignoring case. The provider's name, base URL, status, and the other fixed values stay
+  as they are, so "Set API key" still names the provider even when its name equals the key. The replacement runs
+  before the 500-character cut of a rejection's detail, an invalid model list's detail, a redirect's location, a
+  malformed chunk, and a stream error event's message, so a key across the cut leaks none of its characters. The
+  placeholder is the same in every display language. Encoded forms of the key (URL-encoded, JSON-escaped, base64)
+  and a key split by the 64 KiB cap on an error body are not replaced.
 - The rate limit wait (`rateLimit.ts`): a chat completion request answered by HTTP 429, whatever sent it (a turn, a
   summary, the commit message, "Edit selection"), waits, then is sent again whole, with the very body the 429
   answered, the resend without the usage field included; no reply text was delivered before a 429, so nothing shows

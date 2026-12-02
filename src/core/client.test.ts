@@ -2,13 +2,16 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { brotliCompressSync, deflateSync, gzipSync } from "node:zlib";
 import {
   buildChatRequest,
+  type ChatOutcome,
   lateReasoning,
   listModels,
   MODEL_LIST_MAX_BYTES,
+  type ModelListing,
   type ProviderAccess,
   streamChat,
 } from "./client";
 import { REPLY_MAX_LENGTH } from "./protocol";
+import type { ProviderError } from "./providerError";
 import { ProviderSupport } from "./providerSupport";
 import { RATE_LIMIT_MAX_WAIT_MS } from "./rateLimit";
 import { vllmOpening, vllmPlainStream, vllmReasoningRest } from "./vllmFixture";
@@ -1780,5 +1783,200 @@ describe("the learned ratio", () => {
     });
     expect(outcome.status).toBe("failed");
     expect(support.ratio(ended.provider, "m")).toBe(4);
+  });
+});
+
+describe("the API key in provider errors", () => {
+  // [!]: No part of this key occurs in the placeholder, so its absence proves the replacement.
+  const KEY = "sk-test-123";
+  const PLACEHOLDER = "[API key]";
+
+  async function chat(access: ProviderAccess, support = new ProviderSupport()) {
+    return await streamChat(access, {
+      model: "m",
+      messages: [{ role: "user", content: "Hi" }],
+      signal: new AbortController().signal,
+      support,
+      onContent: () => {},
+      onReasoning: () => {},
+    });
+  }
+
+  /** The error of a failed outcome or listing, after checking the key appears nowhere in it. */
+  function keyless(result: ChatOutcome | ModelListing): ProviderError {
+    if (!("error" in result)) throw new Error(`expected an error, got ${JSON.stringify(result)}`);
+    const { error } = result;
+    expect(JSON.stringify(error)).not.toContain(KEY);
+    return error;
+  }
+
+  test("replaces the key in a rejection's detail", async () => {
+    const access = routed(
+      "key-429",
+      () =>
+        Response.json(
+          { error: { message: `quota exceeded for Authorization: Bearer ${KEY}` } },
+          { status: 429, headers: { "retry-after": "600" } },
+        ),
+      KEY,
+    );
+    expect(keyless(await chat(access))).toEqual({
+      kind: "rejected",
+      provider: "P-key-429",
+      status: 429,
+      detail: `quota exceeded for Authorization: Bearer ${PLACEHOLDER}`,
+    });
+  });
+
+  for (const status of [400, 422]) {
+    test(`replaces the key in the resend's rejection after a ${status} to the usage field`, async () => {
+      let sent = 0;
+      const access = routed(
+        `key-field-${status}`,
+        () => {
+          const message = ++sent === 1 ? "unknown field" : "context too long";
+          return Response.json({ error: { message: `${message}, key ${KEY}` } }, { status });
+        },
+        KEY,
+      );
+      expect(keyless(await chat(access))).toEqual({
+        kind: "rejected",
+        provider: `P-key-field-${status}`,
+        status,
+        detail: `context too long, key ${PLACEHOLDER}`,
+      });
+    });
+  }
+
+  test("replaces the key in a usage-field refusal kept because another request proved the field meanwhile", async () => {
+    const support = new ProviderSupport();
+    const access = routed(
+      "key-field-proved",
+      () => {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(`{"error":{"message":"unknown field, key ${KEY}"}`));
+            setTimeout(() => {
+              support.usageFieldAccepted(access.provider, "m");
+              controller.enqueue(new TextEncoder().encode("}"));
+              controller.close();
+            }, 50);
+          },
+        });
+        return new Response(body, { status: 400, headers: { "content-type": "application/json" } });
+      },
+      KEY,
+    );
+    expect(keyless(await chat(access, support))).toEqual({
+      kind: "rejected",
+      provider: "P-key-field-proved",
+      status: 400,
+      detail: `unknown field, key ${PLACEHOLDER}`,
+    });
+  });
+
+  test("replaces the key in a stream error event's message", async () => {
+    const access = routed("key-error-event", () => sse([event({ error: { message: `bad key ${KEY}` } })]), KEY);
+    expect(keyless(await chat(access))).toEqual({
+      kind: "cutOff",
+      provider: "P-key-error-event",
+      reason: "providerError",
+      cause: `bad key ${PLACEHOLDER}`,
+    });
+  });
+
+  test("replaces the key in a malformed stream chunk", async () => {
+    const access = routed("key-malformed", () => sse([`data: {not json ${KEY}\n\n`]), KEY);
+    expect(keyless(await chat(access))).toEqual({
+      kind: "cutOff",
+      provider: "P-key-malformed",
+      reason: "malformed",
+      cause: `{not json ${PLACEHOLDER}`,
+    });
+  });
+
+  test("replaces the key in a redirect's location", async () => {
+    const access = routed(
+      "key-redirect",
+      () => new Response(null, { status: 302, headers: { location: `https://gateway.test/login?token=${KEY}` } }),
+      KEY,
+    );
+    expect(keyless(await listModels(access))).toEqual({
+      kind: "redirected",
+      provider: "P-key-redirect",
+      status: 302,
+      location: `https://gateway.test/login?token=${PLACEHOLDER}`,
+    });
+  });
+
+  test("replaces the key ignoring case in an unsupported encoding, which the client shows lowercased", async () => {
+    const mixedKey = "sk-Test-123";
+    const access = routed(
+      "key-encoding",
+      () => new Response("{}", { headers: { "content-encoding": "x-sk-test-123" } }),
+      mixedKey,
+    );
+    const result = await listModels(access);
+    expect(JSON.stringify(result).toLowerCase()).not.toContain(mixedKey.toLowerCase());
+    expect(result).toEqual({
+      ok: false,
+      error: { kind: "invalidResponse", provider: "P-key-encoding", detail: "", encoding: `x-${PLACEHOLDER}` },
+    });
+  });
+
+  test("replaces the key in a model list response that is not a model list", async () => {
+    const access = routed("key-not-list", () => new Response(`<html>Bearer ${KEY}</html>`), KEY);
+    expect(keyless(await listModels(access))).toEqual({
+      kind: "invalidResponse",
+      provider: "P-key-not-list",
+      detail: `<html>Bearer ${PLACEHOLDER}</html>`,
+    });
+  });
+
+  test("keeps the provider's name in an invalid-key error when it equals the key", async () => {
+    routes.set("key-named", () => new Response("", { status: 401 }));
+    const access: ProviderAccess = {
+      provider: { name: KEY, baseUrl: `http://localhost:${server.port}/key-named/v1` },
+      apiKey: KEY,
+    };
+    expect(await listModels(access)).toEqual({ ok: false, error: { kind: "invalidKey", provider: KEY, status: 401 } });
+  });
+
+  test("replaces the key before the display cut, so a key across the cut leaks none of its characters", async () => {
+    const access = routed("key-straddle", () => new Response(`${"x".repeat(495)}${KEY}`, { status: 500 }), KEY);
+    const error = keyless(await listModels(access));
+    if (error.kind !== "rejected") throw new Error(`expected rejected, got ${JSON.stringify(error)}`);
+    expect(error.detail).toBe(`${"x".repeat(495)}[API …`);
+    expect(error.detail).toHaveLength(501);
+    expect(error.detail).not.toContain("sk-");
+  });
+
+  test("cuts a long stream error event's message like any other provider detail", async () => {
+    const access = routed("key-long-error-event", () => sse([event({ error: { message: "x".repeat(2_000) } })]));
+    expect(await chat(access)).toEqual({
+      status: "failed",
+      error: {
+        kind: "cutOff",
+        provider: "P-key-long-error-event",
+        reason: "providerError",
+        cause: `${"x".repeat(500)}…`,
+      },
+    });
+  });
+
+  test.each([
+    ["no key", undefined],
+    ["an empty key", ""],
+    ["a key the text does not hold", "sk-other-999"],
+  ])("leaves the error as it was with %s", async (_, apiKey) => {
+    const access = routed(
+      `key-absent-${apiKey ?? "none"}`,
+      () => Response.json({ error: { message: `echo of ${KEY}` } }, { status: 500 }),
+      apiKey,
+    );
+    expect(await listModels(access)).toEqual({
+      ok: false,
+      error: { kind: "rejected", provider: `P-key-absent-${apiKey ?? "none"}`, status: 500, detail: `echo of ${KEY}` },
+    });
   });
 });

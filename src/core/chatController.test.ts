@@ -132,6 +132,13 @@ const server = Bun.serve({
     }
     requests.set(prefix, [...(requests.get(prefix) ?? []), await request.json()]);
     if (prefix === "fails") return new Response("model crashed", { status: 500 });
+    // [>]: A reset beyond the 5-minute wait -> reported at once, its message echoing the key the request sent.
+    if (prefix === "leaky") {
+      return Response.json(
+        { error: { message: `quota exceeded for ${request.headers.get("authorization")}` } },
+        { status: 429, headers: { "retry-after": "600" } },
+      );
+    }
     // [>]: The first request of a `limited-<seconds>` prefix is refused with that Retry-After; the next streams "Hi".
     const limit = /^limited-(\d+)$/.exec(prefix);
     if (limit && requests.get(prefix)!.length === 1) {
@@ -1323,6 +1330,28 @@ describe("ChatController conversations", () => {
       "version",
     ]);
     expect(saved).toMatchObject({ version: 2, provider: "Saved", model: "m" });
+  });
+
+  test("replaces the API key a provider error echoes, in the reply shown and in the saved conversation", async () => {
+    const ws = workspace();
+    const provider: Provider = { name: "Leaky", baseUrl: `http://localhost:${server.port}/leaky/v1` };
+    const { controller, state } = await load(ws, { provider, apiKey: "sk-test-123" });
+    await controller.send("Hi");
+    expect(state().entries.at(-1)).toMatchObject({
+      status: "failed",
+      error: {
+        kind: "rejected",
+        provider: "Leaky",
+        status: 429,
+        detail: "quota exceeded for Bearer [API key]",
+      },
+    });
+    expect(JSON.stringify(state().entries)).not.toContain("sk-test-123");
+    const name = `${state().conversationId}.json`;
+    await eventually(() => ws.files.files.get(name)?.includes('"failed"') ?? false, "the failed reply's save");
+    const text = ws.files.files.get(name)!;
+    expect(text).toContain("[API key]");
+    expect(text).not.toContain("sk-test-123");
   });
 
   /** Files whose writes, reads, or removes wait for `release` while held. */
