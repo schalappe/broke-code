@@ -45,7 +45,9 @@ This file specifies how conversations are saved, listed, pruned, and reopened, a
   `diff`, and `selection` and the statuses `noProblems`, `noChanges`, `noRepository`, `gitUnavailable`, `noEditor`,
   and `emptySelection`, each validated: an older build skips such a record as invalid and keeps it on disk (accepted,
   ADR 0003, 2026-11-11). An unknown kind or status makes the record invalid. It holds no API key and nothing else of `ProviderAccess`; a failed reply's error keeps the provider's base
-  URL for display, since it is user settings, not a secret. Times are whole milliseconds within the `Date` range. A
+  URL for display, since it is user settings, not a secret, and has any echo of the API key in the provider's text
+  replaced by `[API key]` before it is saved (`docs/spec/provider.md`). Files saved before that replacement are not
+  rewritten. Times are whole milliseconds within the `Date` range. A
   file that fails validation or has an unknown version is logged and skipped; a file that cannot be read is shown as
   a listing failure. On load, a reply still `waiting` or `streaming` becomes `stopped`, wherever it stands.
 - The record holds the displayed entries; what the model is sent is derived from them at each request (`toHistory`,

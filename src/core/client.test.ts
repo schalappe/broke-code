@@ -2,13 +2,17 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { brotliCompressSync, deflateSync, gzipSync } from "node:zlib";
 import {
   buildChatRequest,
+  type ChatOutcome,
+  cutRedacted,
   lateReasoning,
   listModels,
   MODEL_LIST_MAX_BYTES,
+  type ModelListing,
   type ProviderAccess,
   streamChat,
 } from "./client";
 import { REPLY_MAX_LENGTH } from "./protocol";
+import type { ProviderError } from "./providerError";
 import { ProviderSupport } from "./providerSupport";
 import { RATE_LIMIT_MAX_WAIT_MS } from "./rateLimit";
 import { vllmOpening, vllmPlainStream, vllmReasoningRest } from "./vllmFixture";
@@ -98,6 +102,44 @@ function delta(content: string, finishReason: string | null = null): string {
 /** Reasoning delta as Ollama (`reasoning`) or vLLM-style servers (`reasoning_content`) send it. */
 function reasoningDelta(text: string, field: "reasoning" | "reasoning_content" = "reasoning"): string {
   return event({ choices: [{ index: 0, delta: { content: "", [field]: text }, finish_reason: null }] });
+}
+
+/**
+ * A 400 to the usage field whose body ends only once the client has checked the field after the headers. Another
+ * request then proves the field (`accepts`) before the body's last byte leaves, so only the client's check after reading
+ * the body can see the proof. `onRequest` runs for each request the server receives.
+ */
+function fieldProvedWhileBodyArrives(message: string, onRequest: () => void = () => {}) {
+  let release = () => {};
+  // [>]: `openStream` reads the field before the request, then right after the headers; that second read releases.
+  class Support extends ProviderSupport {
+    private reads = 0;
+    override usageField(provider: ProviderAccess["provider"], model: string) {
+      const known = super.usageField(provider, model);
+      if (++this.reads === 2) {
+        queueMicrotask(() => {
+          this.usageFieldAccepted(provider, model);
+          release();
+        });
+      }
+      return known;
+    }
+  }
+  const handler: Handler = () => {
+    onRequest();
+    const encoder = new TextEncoder();
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(`{"error":{"message":${JSON.stringify(message)}}`));
+        release = () => {
+          controller.enqueue(encoder.encode("}"));
+          controller.close();
+        };
+      },
+    });
+    return new Response(body, { status: 400, headers: { "content-type": "application/json" } });
+  };
+  return { support: new Support(), handler };
 }
 
 describe("buildChatRequest", () => {
@@ -899,24 +941,8 @@ describe("the usage field", () => {
   });
 
   test("sends a 400 once when another request proves the field while its body arrives", async () => {
-    const support = new ProviderSupport();
-    const { access, askedUsage } = scripted("field-proved-meanwhile", [
-      () => {
-        // The headers go at once; another request's stream starts before the body ends.
-        const body = new ReadableStream<Uint8Array>({
-          start(controller) {
-            controller.enqueue(new TextEncoder().encode('{"error":{"message":"unknown field"}'));
-            setTimeout(() => {
-              support.usageFieldAccepted(access.provider, "m");
-              controller.enqueue(new TextEncoder().encode("}"));
-              controller.close();
-            }, 50);
-          },
-        });
-        return new Response(body, { status: 400, headers: { "content-type": "application/json" } });
-      },
-      reply,
-    ]);
+    const { support, handler } = fieldProvedWhileBodyArrives("unknown field");
+    const { access, askedUsage } = scripted("field-proved-meanwhile", [handler, reply]);
     expect(await chat(access, support)).toEqual({
       status: "failed",
       error: { kind: "rejected", provider: "P-field-proved-meanwhile", status: 400, detail: "unknown field" },
@@ -1622,6 +1648,74 @@ describe("timeouts", () => {
     }
   });
 
+  test("replaces the key in runtime error text: connection, body read, and dropped reply causes", async () => {
+    // [>]: A key that is a word of the client's own timeout messages puts it in each runtime cause.
+    const keyed = (port: number): ProviderAccess => ({ ...at(port, "Keyed"), apiKey: "provider" });
+    const head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n";
+    const mute = silentServer();
+    const rejected = silentServer("HTTP/1.1 500 Internal Server Error\r\nTransfer-Encoding: chunked\r\n\r\n");
+    const models = silentServer(`${head}Content-Type: application/json\r\n\r\n2\r\n{"\r\n`);
+    const chat = silentServer(`${head}Content-Type: text/event-stream\r\n\r\n${chunk(delta("Partial "))}`);
+    try {
+      expect(await listModels(keyed(mute.port), network)).toEqual({
+        ok: false,
+        error: {
+          kind: "unreachable",
+          provider: "Keyed",
+          baseUrl: `http://127.0.0.1:${mute.port}/v1`,
+          cause: "timed out: no response from the [API key] within 0.05 s",
+        },
+      });
+      expect(await listModels(keyed(rejected.port), network)).toEqual({
+        ok: false,
+        error: {
+          kind: "rejected",
+          provider: "Keyed",
+          status: 500,
+          detail: "",
+          bodyReadError: "no data from the [API key] for 0.05 s",
+        },
+      });
+      expect(await listModels(keyed(models.port), network)).toEqual({
+        ok: false,
+        error: {
+          kind: "cutOff",
+          provider: "Keyed",
+          reason: "listDropped",
+          cause: "no data from the [API key] for 0.05 s",
+        },
+      });
+      const outcome = await streamChat(keyed(chat.port), {
+        model: "m",
+        messages: [{ role: "user", content: "Hi" }],
+        signal: new AbortController().signal,
+        support: new ProviderSupport(),
+        onContent: () => {},
+        onReasoning: () => {},
+        network,
+      });
+      expect(outcome).toEqual({
+        status: "failed",
+        error: { kind: "cutOff", provider: "Keyed", reason: "dropped", cause: "no data from the [API key] for 0.05 s" },
+      });
+    } finally {
+      for (const listener of [mute, rejected, models, chat]) listener.stop(true);
+    }
+  });
+
+  test("replaces the key in an unreadable CA file's cause and keeps the configured path", async () => {
+    const caFile = "/nonexistent-broke-code/sk-test-123/ca.pem";
+    const access: ProviderAccess = {
+      provider: { name: "Keyed", baseUrl: "http://127.0.0.1:1/v1", caFile },
+      apiKey: "sk-test-123",
+    };
+    const result = await listModels(access);
+    if (result.ok || result.error.kind !== "caFileInvalid") throw new Error(`got ${JSON.stringify(result)}`);
+    expect(result.error).toMatchObject({ provider: "Keyed", path: caFile, reason: "unreadable" });
+    expect(result.error.cause).toContain("/nonexistent-broke-code/[API key]/ca.pem");
+    expect(result.error.cause).not.toContain("sk-test-123");
+  });
+
   /** Raw TCP server: headers after `headersAfter` ms, then each of `pieces` `every` ms apart, then the end. */
   function slowServer(headersAfter: number, every: number, pieces: string[]) {
     return Bun.listen({
@@ -1780,5 +1874,217 @@ describe("the learned ratio", () => {
     });
     expect(outcome.status).toBe("failed");
     expect(support.ratio(ended.provider, "m")).toBe(4);
+  });
+});
+
+describe("the API key in provider errors", () => {
+  // [!]: No part of this key occurs in the placeholder, so its absence proves the replacement.
+  const KEY = "sk-test-123";
+  const PLACEHOLDER = "[API key]";
+
+  async function chat(access: ProviderAccess, support = new ProviderSupport()) {
+    return await streamChat(access, {
+      model: "m",
+      messages: [{ role: "user", content: "Hi" }],
+      signal: new AbortController().signal,
+      support,
+      onContent: () => {},
+      onReasoning: () => {},
+    });
+  }
+
+  /** The error of a failed outcome or listing, after checking the key appears nowhere in it. */
+  function keyless(result: ChatOutcome | ModelListing): ProviderError {
+    if (!("error" in result)) throw new Error(`expected an error, got ${JSON.stringify(result)}`);
+    const { error } = result;
+    expect(JSON.stringify(error)).not.toContain(KEY);
+    return error;
+  }
+
+  test("replaces every echo of the key in a rejection's detail", async () => {
+    const access = routed(
+      "key-429",
+      () =>
+        Response.json(
+          { error: { message: `quota exceeded for Authorization: Bearer ${KEY} (key ${KEY})` } },
+          { status: 429, headers: { "retry-after": "600" } },
+        ),
+      KEY,
+    );
+    expect(keyless(await chat(access))).toEqual({
+      kind: "rejected",
+      provider: "P-key-429",
+      status: 429,
+      detail: `quota exceeded for Authorization: Bearer ${PLACEHOLDER} (key ${PLACEHOLDER})`,
+    });
+  });
+
+  for (const status of [400, 422]) {
+    test(`replaces the key in the resend's rejection after a ${status} to the usage field`, async () => {
+      let sent = 0;
+      const access = routed(
+        `key-field-${status}`,
+        () => {
+          const message = ++sent === 1 ? "unknown field" : "context too long";
+          return Response.json({ error: { message: `${message}, key ${KEY}` } }, { status });
+        },
+        KEY,
+      );
+      expect(keyless(await chat(access))).toEqual({
+        kind: "rejected",
+        provider: `P-key-field-${status}`,
+        status,
+        detail: `context too long, key ${PLACEHOLDER}`,
+      });
+    });
+  }
+
+  test("replaces the key in a usage-field refusal kept because another request proved the field meanwhile", async () => {
+    let sent = 0;
+    const { support, handler } = fieldProvedWhileBodyArrives(`unknown field, key ${KEY}`, () => sent++);
+    const access = routed("key-field-proved", handler, KEY);
+    expect(keyless(await chat(access, support))).toEqual({
+      kind: "rejected",
+      provider: "P-key-field-proved",
+      status: 400,
+      detail: `unknown field, key ${PLACEHOLDER}`,
+    });
+    expect(sent).toBe(1);
+  });
+
+  test("replaces the key in a stream error event's message", async () => {
+    const access = routed("key-error-event", () => sse([event({ error: { message: `bad key ${KEY}` } })]), KEY);
+    expect(keyless(await chat(access))).toEqual({
+      kind: "cutOff",
+      provider: "P-key-error-event",
+      reason: "providerError",
+      cause: `bad key ${PLACEHOLDER}`,
+    });
+  });
+
+  test("replaces the key in a malformed stream chunk", async () => {
+    const access = routed("key-malformed", () => sse([`data: {not json ${KEY}\n\n`]), KEY);
+    expect(keyless(await chat(access))).toEqual({
+      kind: "cutOff",
+      provider: "P-key-malformed",
+      reason: "malformed",
+      cause: `{not json ${PLACEHOLDER}`,
+    });
+  });
+
+  test("replaces the key in a redirect's location", async () => {
+    const access = routed(
+      "key-redirect",
+      () => new Response(null, { status: 302, headers: { location: `https://gateway.test/login?token=${KEY}` } }),
+      KEY,
+    );
+    expect(keyless(await listModels(access))).toEqual({
+      kind: "redirected",
+      provider: "P-key-redirect",
+      status: 302,
+      location: `https://gateway.test/login?token=${PLACEHOLDER}`,
+    });
+  });
+
+  test("replaces the key ignoring case in an unsupported encoding, which the client shows lowercased", async () => {
+    const mixedKey = "sk-Test-123";
+    const access = routed(
+      "key-encoding",
+      () => new Response("{}", { headers: { "content-encoding": "x-sk-test-123" } }),
+      mixedKey,
+    );
+    const result = await listModels(access);
+    expect(JSON.stringify(result).toLowerCase()).not.toContain(mixedKey.toLowerCase());
+    expect(result).toEqual({
+      ok: false,
+      error: { kind: "invalidResponse", provider: "P-key-encoding", detail: "", encoding: `x-${PLACEHOLDER}` },
+    });
+  });
+
+  test("replaces the key in a model list response that is not a model list", async () => {
+    const access = routed("key-not-list", () => new Response(`<html>Bearer ${KEY}</html>`), KEY);
+    expect(keyless(await listModels(access))).toEqual({
+      kind: "invalidResponse",
+      provider: "P-key-not-list",
+      detail: `<html>Bearer ${PLACEHOLDER}</html>`,
+    });
+  });
+
+  test("keeps the provider's name in an invalid-key error when it equals the key", async () => {
+    routes.set("key-named", () => new Response("", { status: 401 }));
+    const access: ProviderAccess = {
+      provider: { name: KEY, baseUrl: `http://localhost:${server.port}/key-named/v1` },
+      apiKey: KEY,
+    };
+    expect(await listModels(access)).toEqual({ ok: false, error: { kind: "invalidKey", provider: KEY, status: 401 } });
+  });
+
+  test("replaces the key before the display cut, so a key across the cut leaks none of its characters", async () => {
+    const access = routed("key-straddle", () => new Response(`${"x".repeat(495)}${KEY}`, { status: 500 }), KEY);
+    const error = keyless(await listModels(access));
+    if (error.kind !== "rejected") throw new Error(`expected rejected, got ${JSON.stringify(error)}`);
+    expect(error.detail).toBe(`${"x".repeat(495)}[API …`);
+    expect(error.detail).toHaveLength(501);
+    expect(error.detail).not.toContain("sk-");
+  });
+
+  test("cuts a near-limit body full of a one-character key to the display limit", async () => {
+    const access = routed("key-flood", () => new Response("x".repeat(MODEL_LIST_MAX_BYTES - 1)), "x");
+    expect(await listModels(access)).toEqual({
+      ok: false,
+      error: { kind: "invalidResponse", provider: "P-key-flood", detail: `${PLACEHOLDER.repeat(55)}[API …` },
+    });
+  });
+
+  test("cuts the redacted text exactly as replacing every echo, then cutting, would", () => {
+    const naive = (text: string, key: string | undefined) => {
+      const replaced = key ? text.replaceAll(key, PLACEHOLDER) : text;
+      return replaced.length > 500 ? `${replaced.slice(0, 500)}…` : replaced;
+    };
+    const keys = [undefined, "", "a", "aa", "ab", KEY];
+    const pieces = ["a", "b", "aa", KEY, "x".repeat(37), "x".repeat(491)];
+    // [>]: Seeded LCG, so a failure replays.
+    let seed = 1;
+    const next = (n: number) => {
+      seed = (seed * 1_103_515_245 + 12_345) % 2 ** 31;
+      return seed % n;
+    };
+    for (let round = 0; round < 2_000; round++) {
+      let text = "";
+      const parts = next(80);
+      for (let i = 0; i < parts; i++) text += pieces[next(pieces.length)];
+      for (const key of keys) expect(cutRedacted(text, key)).toBe(naive(text, key));
+    }
+  });
+
+  test("cuts a long stream error event's message like any other provider detail", async () => {
+    const access = routed("key-long-error-event", () => sse([event({ error: { message: "x".repeat(2_000) } })]));
+    expect(await chat(access)).toEqual({
+      status: "failed",
+      error: {
+        kind: "cutOff",
+        provider: "P-key-long-error-event",
+        reason: "providerError",
+        cause: `${"x".repeat(500)}…`,
+      },
+    });
+  });
+
+  test.each([
+    ["no key", "none", undefined],
+    ["an empty key", "empty", ""],
+    ["a key the text does not hold", "other", "sk-other-999"],
+  ])("leaves the error as it was with %s", async (_, label, apiKey) => {
+    const access = routed(
+      `key-absent-${label}`,
+      () => Response.json({ error: { message: `echo of ${KEY}` } }, { status: 500 }),
+      apiKey,
+    );
+    const result = await listModels(access);
+    expect(result).toEqual({
+      ok: false,
+      error: { kind: "rejected", provider: `P-key-absent-${label}`, status: 500, detail: `echo of ${KEY}` },
+    });
+    if (apiKey) expect(JSON.stringify(result)).not.toContain(apiKey);
   });
 });

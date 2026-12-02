@@ -7,6 +7,7 @@
  * characters per token. A 429 is sent again after its rate limit wait (`rateLimit`).
  * Only module that knows the reasoning wire shapes: callers see the reasoning and the answer apart.
  * One network path for every request: `http`/`https` requests, with the provider's CA trust (see `tls`).
+ * Every error leaves through `redacted`: the request's API key replaced in the provider's text, then the display cut.
  */
 // [>]: VS Code patches these builtins in place (proxy, OS certificates), so the `node:` form carries the patch too.
 import * as http from "node:http";
@@ -64,6 +65,8 @@ export type ChatOutcome =
   | { status: "failed"; error: ProviderError };
 
 const DETAIL_LIMIT = 500;
+/** Stands for the request's API key wherever a provider echoes it in an error. Raw text, never translated. */
+const API_KEY_PLACEHOLDER = "[API key]";
 
 // Size caps on provider-controlled bodies, enforced while reading: everything lives in the shared extension host.
 // Generous on purpose: a real model list or reply stays far below them.
@@ -126,6 +129,11 @@ export function buildChatRequest(
 
 /** List model ids of provider. */
 export async function listModels(access: ProviderAccess, network: NetworkOptions = {}): Promise<ModelListing> {
+  const listing = await fetchModels(access, network);
+  return listing.ok ? listing : { ok: false, error: redacted(listing.error, access.apiKey) };
+}
+
+async function fetchModels(access: ProviderAccess, network: NetworkOptions): Promise<ModelListing> {
   const { provider } = access;
   const request: HttpRequest = {
     url: `${provider.baseUrl}/models`,
@@ -141,8 +149,7 @@ export async function listModels(access: ProviderAccess, network: NetworkOptions
   if (!read.complete) return { ok: false, error: { kind: "cutOff", provider: provider.name, reason: "listTooLarge" } };
   const body = read.text;
   const models = parseModelIds(body);
-  if (!models)
-    return { ok: false, error: { kind: "invalidResponse", provider: provider.name, detail: truncate(body) } };
+  if (!models) return { ok: false, error: { kind: "invalidResponse", provider: provider.name, detail: body } };
   return { ok: true, models };
 }
 
@@ -214,6 +221,7 @@ export async function streamChat(access: ProviderAccess, options: StreamChatOpti
   const splitter = new ReplySplitter(options.onReasoning, options.onContent);
   const outcome = await readReply(access, options, splitter);
   splitter.flush();
+  if (outcome.status === "failed") return { status: "failed", error: redacted(outcome.error, access.apiKey) };
   if (outcome.status === "done" && outcome.usage) {
     options.support.learnRatio(access.provider, options.model, charactersOf(options.messages), outcome.usage.prompt);
   }
@@ -246,7 +254,7 @@ async function readReply(
       if (signal.aborted) return { status: "stopped" };
       if (data === "[DONE]") return done();
       const chunk = parseChunk(data);
-      if (chunk.kind === "malformed") return cutOff("malformed", truncate(data));
+      if (chunk.kind === "malformed") return cutOff("malformed", data);
       if (chunk.kind === "error") return cutOff("providerError", chunk.message);
       if (chunk.usage) usage = chunk.usage;
       length += chunk.reasoning.length + chunk.content.length;
@@ -306,7 +314,7 @@ async function openStream(access: ProviderAccess, options: StreamChatOptions): P
   // text is shown only in these two cases; the resend's answer is otherwise what the user sees.
   const read = await readText(response.body, ERROR_BODY_MAX_BYTES);
   if (signal.aborted || support.usageField(provider, model) === "accepts") {
-    const detail = read.ok ? errorDetail(read.text) : "";
+    const detail = read.ok ? errorText(read.text) : "";
     return { ok: false, error: { kind: "rejected", provider: provider.name, status: response.status, detail } };
   }
   const resent = await exchangeWithinRateLimit(
@@ -557,7 +565,7 @@ async function classify(name: string, response: ProviderResponse, hintReadMs?: n
     if (redirected) {
       return {
         ok: false,
-        error: { kind: "redirected", provider: name, status, location: truncate(response.location ?? "") },
+        error: { kind: "redirected", provider: name, status, location: response.location ?? "" },
       };
     }
     return { ok: false, error: { kind: "invalidKey", provider: name, status } };
@@ -573,7 +581,7 @@ async function classify(name: string, response: ProviderResponse, hintReadMs?: n
   const cut = hintReadMs === undefined ? undefined : { ms: hintReadMs, cause: HINT_READ_CUT };
   const read = await readText(response.body, ERROR_BODY_MAX_BYTES, cut);
   const error: ProviderError = read.ok
-    ? { kind: "rejected", provider: name, status, detail: errorDetail(read.text) }
+    ? { kind: "rejected", provider: name, status, detail: errorText(read.text) }
     : { kind: "rejected", provider: name, status, detail: "", bodyReadError: read.cause };
   // [>]: The decoded message, not the raw JSON: an escaped line break (`\n`) would hide the reset after it. Only a
   // whole body: a cap may cut "1m30s" after "1m".
@@ -808,11 +816,6 @@ function parseModelIds(body: string): string[] | undefined {
   return ids.every((id) => id !== undefined) ? ids : undefined;
 }
 
-/** `error.message` of `{ error: { message } }` (OpenAI, Ollama), else raw body, truncated. */
-function errorDetail(body: string): string {
-  return truncate(errorText(body));
-}
-
 /** `error.message` of `{ error: { message } }` (OpenAI, Ollama), else raw body trimmed, whole. */
 function errorText(body: string): string {
   try {
@@ -839,6 +842,62 @@ function describeError(error: unknown): string {
     current = current instanceof Error ? current.cause : undefined;
   }
   return parts.join(": ");
+}
+
+/**
+ * `error` as the client returns it. Each exact echo of `apiKey`, the key of the request that failed, in a free-text
+ * field becomes `API_KEY_PLACEHOLDER`, in one left-to-right pass; then the provider text shown whole today is cut to
+ * `DETAIL_LIMIT`, so a key across the cut leaks no prefix. Structural fields stay: `provider` is what "Set API key"
+ * sends back to the host, even when it equals the key. No key, or an empty one, replaces nothing.
+ */
+function redacted(error: ProviderError, apiKey: string | undefined): ProviderError {
+  const hide = (text: string, key = apiKey) => (key ? text.replaceAll(key, API_KEY_PLACEHOLDER) : text);
+  const shown = (text: string) => cutRedacted(text, apiKey);
+  switch (error.kind) {
+    case "rejected":
+      return error.bodyReadError === undefined
+        ? { ...error, detail: shown(error.detail) }
+        : { ...error, detail: shown(error.detail), bodyReadError: hide(error.bodyReadError) };
+    case "redirected":
+      return { ...error, location: shown(error.location) };
+    case "invalidResponse":
+      // [>]: `responseOf` lowercases the encoding, so the key is matched lowercased too, that is ignoring case.
+      return error.encoding === undefined
+        ? { ...error, detail: shown(error.detail) }
+        : { ...error, detail: shown(error.detail), encoding: hide(error.encoding, apiKey?.toLowerCase()) };
+    case "cutOff": {
+      if (error.cause === undefined) return error;
+      const cut = error.reason === "malformed" || error.reason === "providerError";
+      return { ...error, cause: cut ? shown(error.cause) : hide(error.cause) };
+    }
+    case "unreachable":
+      return { ...error, cause: hide(error.cause) };
+    case "caFileInvalid":
+      return error.cause === undefined ? error : { ...error, cause: hide(error.cause) };
+    case "certificate":
+    case "invalidKey":
+    case "internal":
+      return error;
+  }
+}
+
+/**
+ * `truncate(text.replaceAll(apiKey, API_KEY_PLACEHOLDER))` without building the whole replaced text: an 8 MiB body
+ * full of a one-character key would grow ninefold only to keep `DETAIL_LIMIT` characters. Same left-to-right pass of
+ * exact matches on the original text; it stops once the output passes the limit, which is all `truncate` reads.
+ */
+export function cutRedacted(text: string, apiKey: string | undefined): string {
+  if (!apiKey) return truncate(text);
+  let out = "";
+  let from = 0;
+  while (out.length <= DETAIL_LIMIT) {
+    const at = text.indexOf(apiKey, from);
+    out += text.slice(from, Math.min(at === -1 ? text.length : at, from + DETAIL_LIMIT + 1 - out.length));
+    if (at === -1 || out.length > DETAIL_LIMIT) break;
+    out += API_KEY_PLACEHOLDER;
+    from = at + apiKey.length;
+  }
+  return truncate(out);
 }
 
 function truncate(text: string): string {
