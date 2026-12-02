@@ -1,7 +1,8 @@
 /**
  * @module rateLimit
  * The rate limit wait: how long a chat request answered by HTTP 429 waits before it is sent again, read from what the
- * provider says about its limit's reset, else a doubling backoff. Pure; the client sleeps and sends.
+ * provider says about its limit's reset (its `Retry-After` header, else its error message), else a doubling backoff.
+ * Pure; the client sleeps and sends.
  */
 
 /** HTTP status of a rate limit refusal (RFC 6585). */
@@ -77,32 +78,59 @@ function httpDate(value: string, now: number): number | undefined {
 }
 
 /**
- * When the provider says its limit resets, in epoch milliseconds, `undefined` when it says nothing readable. `now`:
- * when the response arrived, what a delay counts from. Read in order: the `Retry-After` header, seconds or an HTTP date
- * (RFC 9110 10.2.3) in any of its three forms, any other value being ignored; a reset time in the body with an explicit
- * UTC zone ("Limit resets at: 2026-12-02 10:24:49 UTC", as LiteLLM-style gateways word it), any date that does not
- * exist being ignored; a delay in the body ("Please try again in 6.5s", as OpenAI words it).
+ * When a `Retry-After` header (RFC 9110 10.2.3) says the limit resets, in epoch milliseconds: whole seconds counted
+ * from `now`, when the headers arrived, or an HTTP date in any of its three forms; `undefined` for any other value.
  */
-export function resetTime(retryAfter: string | undefined, body: string, now: number): number | undefined {
-  const header = retryAfter?.trim() ?? "";
-  if (/^\d+$/.test(header)) return now + Number(header) * 1000;
-  const date = httpDate(header, now);
-  if (date !== undefined) return date;
-  const stamp = /resets? at:?\s*(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(\.\d+)?\s*(?:UTC|Z)\b/i.exec(body);
+export function retryAfterReset(header: string | undefined, now: number): number | undefined {
+  const value = header?.trim() ?? "";
+  return /^\d+$/.test(value) ? now + Number(value) * 1000 : httpDate(value, now);
+}
+
+/** Milliseconds in each unit of a Go duration, the form OpenAI writes its delays in ("1m0s", "1h2m3.5s", "850ms"). */
+const DURATION_UNITS: Record<string, number> = {
+  h: 3_600_000,
+  m: 60_000,
+  s: 1_000,
+  ms: 1,
+  us: 1e-3,
+  µs: 1e-3,
+  ns: 1e-6,
+};
+/** One amount and its unit; `ms` before `m`, so "850ms" is not 850 minutes and an "s". */
+const DURATION_PART = /(\d+(?:\.\d+)?)\s*(ms|us|µs|ns|h|m|s)/gi;
+/** "try again in" and a whole duration, one part or several ("1h2m3.5s"); group 1 holds the duration. */
+const DELAY = new RegExp(`try again in\\s*((?:${DURATION_PART.source})+)\\b`, "i");
+
+/**
+ * When an error message says the limit resets, in epoch milliseconds, `undefined` when it says nothing readable. Read
+ * in order: a reset time with an explicit UTC zone and no offset after it ("Limit resets at: 2026-12-02 10:24:49 UTC",
+ * as LiteLLM-style gateways word it), any date that does not exist being ignored; a delay counted from `now`, when the
+ * response arrived ("Please try again in 6.5s" or "in 1m0s", as OpenAI words it).
+ */
+export function bodyReset(message: string, now: number): number | undefined {
+  // [!]: The zone must end there: "UTC+02:00" is another zone, and reading it as UTC would misplace the reset.
+  const stamp =
+    /resets? at:?\s*(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(\.\d+)?\s*(?:UTC|Z)(?!\w|\s*[+-]\d)/i.exec(
+      message,
+    );
   if (stamp) {
     const [year, month, day, hours, minutes, seconds] = stamp.slice(1, 7).map(Number) as UtcParts;
     const time = utcTime([year, month - 1, day, hours, minutes, seconds]);
     if (time !== undefined) return time + Math.round(Number(stamp[7] ?? 0) * 1000);
   }
-  const delay = /try again in\s*(\d+(?:\.\d+)?)\s*(ms|s)\b/i.exec(body);
-  if (delay) return now + Number(delay[1]) * (delay[2]!.toLowerCase() === "ms" ? 1 : 1000);
-  return undefined;
+  const delay = DELAY.exec(message);
+  if (!delay) return undefined;
+  let ms = 0;
+  for (const [, amount, unit] of delay[1]!.matchAll(DURATION_PART)) {
+    ms += Number(amount) * DURATION_UNITS[unit!.toLowerCase()]!;
+  }
+  return now + Math.round(ms);
 }
 
 /**
  * How long to wait before sending again after a 429 to one request: until the named reset plus a margin, at least the
- * margin, else the backoff after the `backoffs` waits the request has already taken without a named reset. `undefined` when the wait would
- * bring the request's waits, `waited` before it, over `RATE_LIMIT_MAX_WAIT_MS`: the limit lasts longer than is worth
+ * margin, else the backoff after the `backoffs` waits the request has already taken without a named reset. `undefined`
+ * when the wait would bring the request's waits, `waited` before it, over `RATE_LIMIT_MAX_WAIT_MS`: the limit lasts longer than is worth
  * holding the reply for, so the 429 is reported.
  */
 export function rateLimitWait(

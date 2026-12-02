@@ -20,7 +20,7 @@ import { REPLY_MAX_LENGTH, type ReasoningEffort, type ReportedUsage } from "./pr
 import { type CutOffReason, describeProviderError, type ErrorText, type ProviderError } from "./providerError";
 import type { ProviderSupport } from "./providerSupport";
 import type { Provider } from "./providers";
-import { RATE_LIMITED, rateLimitWait, resetTime, sleep } from "./rateLimit";
+import { bodyReset, RATE_LIMITED, rateLimitWait, retryAfterReset, sleep } from "./rateLimit";
 import { readSseData, SseEventTooLargeError } from "./sse";
 import { certificateErrorCode, providerTrust } from "./tls";
 
@@ -307,8 +307,10 @@ type RateLimitBudget = { backoffs: number; waited: number };
 
 /**
  * `exchange`, sent again unchanged after each HTTP 429 once the rate limit wait has run (`rateLimitWait`), within the
- * request's `budget`; else the last 429, classified. A Stop during a wait ends it at once and returns the 429, which
- * the caller reads as stopped. No reply text was delivered before a 429, so nothing is repeated.
+ * request's `budget`; else the last 429, classified. A usable `Retry-After` alone schedules the resend and the body
+ * is released unread; the body is read for its hint when the header gives none, and to report the 429. A Stop during
+ * a wait ends it at once and returns the 429, which the caller reads as stopped. No reply text was delivered before a
+ * 429, so nothing is repeated.
  */
 async function exchangeWithinRateLimit(
   access: ProviderAccess,
@@ -321,15 +323,27 @@ async function exchangeWithinRateLimit(
   for (;;) {
     const exchanged = await exchange(access, request, network, signal);
     if (!exchanged.ok || exchanged.response.status !== RATE_LIMITED) return exchanged;
-    const limited = await classify(access.provider.name, exchanged.response);
-    if (limited.ok || limited.error.kind !== "rejected") return limited;
+    const { response } = exchanged;
+    // [!]: The header needs no body: one that will not decode or stalls must not stop or delay a resend it names.
+    const named = retryAfterReset(response.retryAfter, response.receivedAt);
+    const limited = named === undefined ? await classify(access.provider.name, response) : undefined;
+    if (limited && (limited.ok || limited.error.kind !== "rejected")) return limited;
+    const reset = named ?? limited?.resetAt;
     const now = Date.now();
-    const delay = rateLimitWait(limited.resetAt, now, budget.backoffs, budget.waited);
-    if (delay === undefined || signal.aborted) return limited;
-    if (limited.resetAt === undefined) budget.backoffs++;
+    const delay = rateLimitWait(reset, now, budget.backoffs, budget.waited);
+    if (delay === undefined || signal.aborted) return limited ?? (await classify(access.provider.name, response));
+    if (!limited) release(response.body);
+    if (reset === undefined) budget.backoffs++;
     budget.waited += delay;
     options.onRateLimited?.(now + delay);
-    if (!(await (network.sleep ?? sleep)(delay, signal))) return limited;
+    if (!(await (network.sleep ?? sleep)(delay, signal))) {
+      return (
+        limited ?? {
+          ok: false,
+          error: { kind: "rejected", provider: access.provider.name, status: RATE_LIMITED, detail: "" },
+        }
+      );
+    }
   }
 }
 
@@ -453,7 +467,7 @@ const DECODERS = new Map<string, () => NodeJS.ReadWriteStream>([
   ["br", zlib.createBrotliDecompress],
 ]);
 
-/** `resetAt`: on a 429, when the provider says its limit resets (`resetTime`), in epoch milliseconds. */
+/** `resetAt`: on a 429, when its error message says the limit resets (`bodyReset`), in epoch milliseconds. */
 type Sent = { ok: true; response: ProviderResponse } | { ok: false; error: ProviderError; resetAt?: number };
 
 /**
@@ -517,10 +531,7 @@ async function classify(name: string, response: ProviderResponse): Promise<Sent>
     ? { kind: "rejected", provider: name, status, detail: errorDetail(read.text) }
     : { kind: "rejected", provider: name, status, detail: "", bodyReadError: read.cause };
   // [>]: The decoded message, not the raw JSON: an escaped line break (`\n`) would hide the reset after it.
-  const resetAt =
-    status === RATE_LIMITED
-      ? resetTime(response.retryAfter, read.ok ? errorText(read.text) : "", response.receivedAt)
-      : undefined;
+  const resetAt = status === RATE_LIMITED && read.ok ? bodyReset(errorText(read.text), response.receivedAt) : undefined;
   return resetAt === undefined ? { ok: false, error } : { ok: false, error, resetAt };
 }
 

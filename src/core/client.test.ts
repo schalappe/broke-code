@@ -1007,8 +1007,9 @@ describe("the rate limit wait", () => {
     return { outcome, waits, retryAts, content };
   }
 
-  test("waits as long as Retry-After says, then sends again and streams the reply", async () => {
-    const { access, sent } = scripted("limit-header", [limited({ "retry-after": "7" }), reply]);
+  test("waits as long as Retry-After says, over the body's hint, then sends again and streams the reply", async () => {
+    const hinted = limited({ "retry-after": "7" }, "Please try again in 60s.");
+    const { access, sent } = scripted("limit-header", [hinted, reply]);
     const before = Date.now();
     const { outcome, waits, retryAts, content } = await chat(access);
     expect(outcome).toEqual({ status: "done" });
@@ -1096,19 +1097,48 @@ describe("the rate limit wait", () => {
     expect(sent()).toBe(1);
   });
 
-  test("counts Retry-After seconds from the headers, not from the end of a slow body", async () => {
+  test("waits on Retry-After without decoding a body in an unsupported encoding", async () => {
+    const zstd = () =>
+      new Response("not zstd", { status: 429, headers: { "retry-after": "7", "content-encoding": "zstd" } });
+    const { access, sent } = scripted("limit-zstd", [zstd, reply]);
+    const { outcome, waits } = await chat(access);
+    expect(outcome).toEqual({ status: "done" });
+    expect(waits).toHaveLength(1);
+    expect(waits[0]).toBeGreaterThan(7_000);
+    expect(sent()).toBe(2);
+  });
+
+  test("waits on Retry-After without reading a body that stalls after the headers", async () => {
+    const stalled = () => {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('{"error":{"message":"Rate limit'));
+        },
+        pull: () => new Promise<void>(() => {}),
+      });
+      return new Response(body, { status: 429, headers: { "retry-after": "7" } });
+    };
+    const { access, sent } = scripted("limit-stalled", [stalled, reply]);
+    const { outcome, waits } = await chat(access);
+    expect(outcome).toEqual({ status: "done" });
+    expect(waits).toHaveLength(1);
+    expect(waits[0]).toBeGreaterThan(7_000);
+    expect(sent()).toBe(2);
+  });
+
+  test("counts a delay the body names from the headers, not from the end of a slow body", async () => {
     const encoder = new TextEncoder();
     const slow = () => {
       let pulls = 0;
       const body = new ReadableStream<Uint8Array>({
         async pull(controller) {
-          if (pulls++ === 0) return controller.enqueue(encoder.encode('{"error":{"message":"Rate limit"'));
+          if (pulls++ === 0) return controller.enqueue(encoder.encode('{"error":{"message":"Try again in 1s."'));
           await Bun.sleep(1_500);
           controller.enqueue(encoder.encode("}}"));
           controller.close();
         },
       });
-      return new Response(body, { status: 429, headers: { "retry-after": "1" } });
+      return new Response(body, { status: 429 });
     };
     const { access } = scripted("limit-slow", [slow, reply]);
     const { outcome, waits } = await chat(access);

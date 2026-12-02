@@ -73,9 +73,12 @@ This file specifies how broke-code talks to a provider: the HTTP contract, the s
   three RFC 9110 forms, IMF-fixdate, RFC 850, or asctime, a two-digit year read as the latest year whose full date is
   at most 50 years after the response; any other value,
   a date that does not exist such as 31 February, or a day name that does not match its date included, is ignored),
-  a reset time in the error body's `error.message` (else the raw body) with an explicit UTC zone ("Limit resets at:
-  2026-12-02 10:24:49 UTC", as LiteLLM-style gateways word it; a date that does not exist is ignored), and a delay
-  there ("Please try again in 6.5s", as OpenAI words it); a reset already past waits the second alone. Each 429 whose
+  a reset time in the error body's `error.message` (else the raw body) with an explicit UTC zone and no offset after
+  it ("Limit resets at: 2026-12-02 10:24:49 UTC", as LiteLLM-style gateways word it; a date that does not exist, or a
+  zone such as "UTC+02:00", is ignored), and a delay there as a Go duration ("Please try again in 6.5s", "in 1m0s",
+  or "in 850ms", as OpenAI words it); a reset already past waits the second alone. A usable header alone schedules
+  the resend: the body is then released unread, so one in an encoding broke-code cannot decode, or one that stalls,
+  neither stops nor delays the wait; the body is read when the header gives no reset, and to report the 429. Each 429 whose
   provider names no reset waits the next of 10, 20, 40, then 80 seconds; a 429 that names one does not advance them. One request waits at most 5 minutes,
   all its waits added, its resend without the usage field counted in: a wait that would pass that is not started, and the last 429 is reported as any rejection.
   Stop (in the chat) or Cancel (on the progress notification) ends a wait at once, as a stop, and sends nothing more.

@@ -1,34 +1,34 @@
 import { describe, expect, test } from "bun:test";
-import { RATE_LIMIT_MAX_WAIT_MS, rateLimitWait, resetTime, sleep } from "./rateLimit";
+import { bodyReset, RATE_LIMIT_MAX_WAIT_MS, rateLimitWait, retryAfterReset, sleep } from "./rateLimit";
 
 const now = Date.parse("2026-12-02T10:24:00Z");
 
-describe("resetTime", () => {
-  test("reads Retry-After in seconds", () => {
-    expect(resetTime("49", "", now)).toBe(now + 49_000);
-    expect(resetTime(" 0 ", "", now)).toBe(now);
+describe("retryAfterReset", () => {
+  test("reads whole seconds", () => {
+    expect(retryAfterReset("49", now)).toBe(now + 49_000);
+    expect(retryAfterReset(" 0 ", now)).toBe(now);
   });
 
-  test("reads Retry-After as an HTTP date in each of its three forms, in UTC", () => {
+  test("reads an HTTP date in each of its three forms, in UTC", () => {
     const reset = Date.parse("2026-12-02T10:24:49Z");
-    expect(resetTime("Wed, 02 Dec 2026 10:24:49 GMT", "", now)).toBe(reset);
-    expect(resetTime("Wednesday, 02-Dec-26 10:24:49 GMT", "", now)).toBe(reset);
-    expect(resetTime("Wed Dec  2 10:24:49 2026", "", now)).toBe(reset);
-    expect(resetTime("Sat Dec 12 10:24:49 2026", "", now)).toBe(Date.parse("2026-12-12T10:24:49Z"));
+    expect(retryAfterReset("Wed, 02 Dec 2026 10:24:49 GMT", now)).toBe(reset);
+    expect(retryAfterReset("Wednesday, 02-Dec-26 10:24:49 GMT", now)).toBe(reset);
+    expect(retryAfterReset("Wed Dec  2 10:24:49 2026", now)).toBe(reset);
+    expect(retryAfterReset("Sat Dec 12 10:24:49 2026", now)).toBe(Date.parse("2026-12-12T10:24:49Z"));
   });
 
   test("reads a two-digit year as the latest whose date is at most 50 years away, else the century before", () => {
-    expect(resetTime("Wednesday, 02-Dec-76 10:24:00 GMT", "", now)).toBe(Date.parse("2076-12-02T10:24:00Z"));
-    expect(resetTime("Thursday, 02-Dec-76 10:24:01 GMT", "", now)).toBe(Date.parse("1976-12-02T10:24:01Z"));
-    expect(resetTime("Friday, 02-Dec-77 10:24:49 GMT", "", now)).toBe(Date.parse("1977-12-02T10:24:49Z"));
+    expect(retryAfterReset("Wednesday, 02-Dec-76 10:24:00 GMT", now)).toBe(Date.parse("2076-12-02T10:24:00Z"));
+    expect(retryAfterReset("Thursday, 02-Dec-76 10:24:01 GMT", now)).toBe(Date.parse("1976-12-02T10:24:01Z"));
+    expect(retryAfterReset("Friday, 02-Dec-77 10:24:49 GMT", now)).toBe(Date.parse("1977-12-02T10:24:49Z"));
   });
 
   test("reads a two-digit year into the next century when the reset crosses it", () => {
     const lastSeconds = Date.parse("2099-12-31T23:59:30Z");
-    expect(resetTime("Friday, 01-Jan-00 00:00:00 GMT", "", lastSeconds)).toBe(lastSeconds + 30_000);
+    expect(retryAfterReset("Friday, 01-Jan-00 00:00:00 GMT", lastSeconds)).toBe(lastSeconds + 30_000);
   });
 
-  test("reads the body past a Retry-After shaped as an HTTP date that is not one", () => {
+  test("reads nothing from a value shaped as an HTTP date that is not one", () => {
     for (const header of [
       "Bogus, 02-Dec-2026 10:24:49 GMT",
       "Bogus, 02 Dec 2026 10:24:49 GMT",
@@ -44,47 +44,54 @@ describe("resetTime", () => {
       "Wed Dec 2 10:24:49 2026",
       "Wed Dec 32 10:24:49 2026",
     ]) {
-      expect(resetTime(header, "Please try again in 60s.", now)).toBe(now + 60_000);
+      expect(retryAfterReset(header, now)).toBeUndefined();
     }
   });
 
-  test("reads the body past a Retry-After that is neither whole seconds nor an HTTP date", () => {
+  test("reads nothing from a value that is neither whole seconds nor an HTTP date, or no value", () => {
     // [>]: `Date.parse` reads each of these as some date; none is a Retry-After value.
-    for (const header of ["6.5", "2026-12-02", "12/02/2026", "6.5 GMT"]) {
-      expect(resetTime(header, "Please try again in 60s.", now)).toBe(now + 60_000);
+    for (const header of ["6.5", "2026-12-02", "12/02/2026", "6.5 GMT", "soon", "", undefined]) {
+      expect(retryAfterReset(header, now)).toBeUndefined();
     }
   });
+});
 
-  test("reads the reset time a LiteLLM-style body names in UTC", () => {
-    const body =
+describe("bodyReset", () => {
+  test("reads the reset time a LiteLLM-style message names in UTC", () => {
+    const message =
       "Rate limit exceeded for model_per_key: 9ff6:qwen-latest. Limit type: tokens. Current limit: 20000000, " +
       "Remaining: 0. Limit resets at: 2026-12-02 10:24:49 UTC";
-    expect(resetTime(undefined, body, now)).toBe(Date.parse("2026-12-02T10:24:49Z"));
-    expect(resetTime(undefined, "limit resets at 2026-12-02T10:24:49.5Z", now)).toBe(
-      Date.parse("2026-12-02T10:24:49.5Z"),
-    );
+    expect(bodyReset(message, now)).toBe(Date.parse("2026-12-02T10:24:49Z"));
+    expect(bodyReset("limit resets at 2026-12-02T10:24:49.5Z", now)).toBe(Date.parse("2026-12-02T10:24:49.5Z"));
   });
 
-  test("reads the delay past a body reset time that does not exist", () => {
+  test("reads the delay past a reset time that does not exist", () => {
     for (const stamp of ["2026-02-31 10:24:49", "2026-13-01 10:24:49", "2026-12-02 24:00:00", "2026-12-02 10:60:00"]) {
-      const body = `Limit resets at: ${stamp} UTC. Please try again in 6.5s.`;
-      expect(resetTime(undefined, body, now)).toBe(now + 6_500);
+      expect(bodyReset(`Limit resets at: ${stamp} UTC. Please try again in 6.5s.`, now)).toBe(now + 6_500);
     }
   });
 
-  test("reads the delay an OpenAI-style body names", () => {
-    expect(resetTime(undefined, "Rate limit reached. Please try again in 6.5s.", now)).toBe(now + 6_500);
-    expect(resetTime(undefined, "Please try again in 120ms.", now)).toBe(now + 120);
+  test("reads the delay past a reset time with a UTC offset, another zone", () => {
+    for (const zone of ["UTC+02:00", "UTC -05", "Z+0200"]) {
+      expect(bodyReset(`Limit resets at: 2026-12-02 10:24:49 ${zone}. Please try again in 6.5s.`, now)).toBe(
+        now + 6_500,
+      );
+    }
   });
 
-  test("prefers the header to the body", () => {
-    expect(resetTime("3", "Please try again in 60s.", now)).toBe(now + 3_000);
+  test("reads the delay an OpenAI-style message names, in any Go duration", () => {
+    expect(bodyReset("Rate limit reached. Please try again in 6.5s.", now)).toBe(now + 6_500);
+    expect(bodyReset("Please try again in 120ms.", now)).toBe(now + 120);
+    expect(bodyReset("Please try again in 1m0s.", now)).toBe(now + 60_000);
+    expect(bodyReset("Please try again in 1h2m3.5s.", now)).toBe(now + 3_723_500);
+    expect(bodyReset("Please try again in 850µs.", now)).toBe(now + 1);
   });
 
-  test("reads nothing from a reset time without a zone, a header it cannot parse, or a body that says nothing", () => {
-    expect(resetTime(undefined, "Limit resets at: 2026-12-02 10:24:49", now)).toBeUndefined();
-    expect(resetTime("soon", "Rate limit exceeded", now)).toBeUndefined();
-    expect(resetTime(undefined, "", now)).toBeUndefined();
+  test("reads nothing from a reset time without a zone, a delay in words, or a message that says nothing", () => {
+    expect(bodyReset("Limit resets at: 2026-12-02 10:24:49", now)).toBeUndefined();
+    expect(bodyReset("Please try again in 1 minute.", now)).toBeUndefined();
+    expect(bodyReset("Rate limit exceeded", now)).toBeUndefined();
+    expect(bodyReset("", now)).toBeUndefined();
   });
 });
 
