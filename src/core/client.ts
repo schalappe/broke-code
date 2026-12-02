@@ -261,7 +261,7 @@ const FIELD_REFUSAL_STATUSES = new Set([400, 422]);
 async function openStream(access: ProviderAccess, options: StreamChatOptions): Promise<Sent> {
   const { model, messages, signal, support, reasoningEffort } = options;
   const { provider } = access;
-  const budget: RateLimitBudget = { attempts: 0, waited: 0 };
+  const budget: RateLimitBudget = { backoffs: 0, waited: 0 };
   const askUsage = support.usageField(provider, model) !== "refuses";
   const exchanged = await exchangeWithinRateLimit(
     access,
@@ -299,8 +299,11 @@ async function openStream(access: ProviderAccess, options: StreamChatOptions): P
   return sent;
 }
 
-/** The 429s one chat request has waited out so far, and their waits added, in milliseconds. */
-type RateLimitBudget = { attempts: number; waited: number };
+/**
+ * The waits one chat request has taken on 429s so far: `backoffs`, how many had no named reset and so took the
+ * backoff; `waited`, all of them added, in milliseconds.
+ */
+type RateLimitBudget = { backoffs: number; waited: number };
 
 /**
  * `exchange`, sent again unchanged after each HTTP 429 once the rate limit wait has run (`rateLimitWait`), within the
@@ -321,9 +324,9 @@ async function exchangeWithinRateLimit(
     const limited = await classify(access.provider.name, exchanged.response);
     if (limited.ok || limited.error.kind !== "rejected") return limited;
     const now = Date.now();
-    const delay = rateLimitWait(limited.resetAt, now, budget.attempts, budget.waited);
+    const delay = rateLimitWait(limited.resetAt, now, budget.backoffs, budget.waited);
     if (delay === undefined || signal.aborted) return limited;
-    budget.attempts++;
+    if (limited.resetAt === undefined) budget.backoffs++;
     budget.waited += delay;
     options.onRateLimited?.(now + delay);
     if (!(await (network.sleep ?? sleep)(delay, signal))) return limited;

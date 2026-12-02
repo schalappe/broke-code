@@ -17,9 +17,15 @@ describe("resetTime", () => {
     expect(resetTime("Sat Dec 12 10:24:49 2026", "", now)).toBe(Date.parse("2026-12-12T10:24:49Z"));
   });
 
-  test("reads a two-digit year within the next 50 years, else the century before", () => {
-    expect(resetTime("Wednesday, 02-Dec-76 10:24:49 GMT", "", now)).toBe(Date.parse("2076-12-02T10:24:49Z"));
+  test("reads a two-digit year as the latest whose date is at most 50 years away, else the century before", () => {
+    expect(resetTime("Wednesday, 02-Dec-76 10:24:00 GMT", "", now)).toBe(Date.parse("2076-12-02T10:24:00Z"));
+    expect(resetTime("Thursday, 02-Dec-76 10:24:01 GMT", "", now)).toBe(Date.parse("1976-12-02T10:24:01Z"));
     expect(resetTime("Friday, 02-Dec-77 10:24:49 GMT", "", now)).toBe(Date.parse("1977-12-02T10:24:49Z"));
+  });
+
+  test("reads a two-digit year into the next century when the reset crosses it", () => {
+    const lastSeconds = Date.parse("2099-12-31T23:59:30Z");
+    expect(resetTime("Friday, 01-Jan-00 00:00:00 GMT", "", lastSeconds)).toBe(lastSeconds + 30_000);
   });
 
   test("reads the body past a Retry-After shaped as an HTTP date that is not one", () => {
@@ -59,6 +65,13 @@ describe("resetTime", () => {
     );
   });
 
+  test("reads the delay past a body reset time that does not exist", () => {
+    for (const stamp of ["2026-02-31 10:24:49", "2026-13-01 10:24:49", "2026-12-02 24:00:00", "2026-12-02 10:60:00"]) {
+      const body = `Limit resets at: ${stamp} UTC. Please try again in 6.5s.`;
+      expect(resetTime(undefined, body, now)).toBe(now + 6_500);
+    }
+  });
+
   test("reads the delay an OpenAI-style body names", () => {
     expect(resetTime(undefined, "Rate limit reached. Please try again in 6.5s.", now)).toBe(now + 6_500);
     expect(resetTime(undefined, "Please try again in 120ms.", now)).toBe(now + 120);
@@ -85,7 +98,7 @@ describe("rateLimitWait", () => {
   });
 
   test("doubles from 10 seconds when no reset is named", () => {
-    expect([0, 1, 2, 3].map((attempt) => rateLimitWait(undefined, now, attempt, 0))).toEqual([
+    expect([0, 1, 2, 3].map((backoffs) => rateLimitWait(undefined, now, backoffs, 0))).toEqual([
       10_000, 20_000, 40_000, 80_000,
     ]);
   });

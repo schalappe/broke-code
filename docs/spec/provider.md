@@ -70,11 +70,13 @@ This file specifies how broke-code talks to a provider: the HTTP contract, the s
   answered, the resend without the usage field included; no reply text was delivered before a 429, so nothing shows
   twice. The wait runs until the reset the provider names, plus one second for clock skew, read in order from the
   `Retry-After` header (whole seconds, counted from when the headers arrived, or an HTTP date in UTC in any of its
-  three RFC 9110 forms, IMF-fixdate, RFC 850, or asctime, a two-digit year within the next 50 years; any other value,
+  three RFC 9110 forms, IMF-fixdate, RFC 850, or asctime, a two-digit year read as the latest year whose full date is
+  at most 50 years after the response; any other value,
   a date that does not exist such as 31 February, or a day name that does not match its date included, is ignored),
   a reset time in the error body's `error.message` (else the raw body) with an explicit UTC zone ("Limit resets at:
-  2026-12-02 10:24:49 UTC", as LiteLLM-style gateways word it), and a delay there ("Please try again in 6.5s", as
-  OpenAI words it); a reset already past waits the second alone. When the provider names none, the waits are 10, 20, 40, then 80 seconds. One request waits at most 5 minutes,
+  2026-12-02 10:24:49 UTC", as LiteLLM-style gateways word it; a date that does not exist is ignored), and a delay
+  there ("Please try again in 6.5s", as OpenAI words it); a reset already past waits the second alone. Each 429 whose
+  provider names no reset waits the next of 10, 20, 40, then 80 seconds; a 429 that names one does not advance them. One request waits at most 5 minutes,
   all its waits added, its resend without the usage field counted in: a wait that would pass that is not started, and the last 429 is reported as any rejection.
   Stop (in the chat) or Cancel (on the progress notification) ends a wait at once, as a stop, and sends nothing more.
   While a wait holds a chat reply, the reply's "Waiting for the reply…" reads "<provider> limits the request rate.

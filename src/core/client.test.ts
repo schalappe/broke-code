@@ -1049,6 +1049,17 @@ describe("the rate limit wait", () => {
     expect(sent()).toBe(4);
   });
 
+  test("doubles only the waits without a named reset, all of them in one 5-minute budget", async () => {
+    const hinted = limited({ "retry-after": "0" });
+    const answers = [hinted, hinted, hinted, hinted, hinted, limited(), hinted, limited(), limited(), limited()];
+    const { access, sent } = scripted("limit-mixed", answers);
+    const { outcome, waits } = await chat(access);
+    expect(outcome).toMatchObject({ status: "failed", error: { kind: "rejected", status: 429 } });
+    // [>]: 5 s on the hinted 429s, then 10, 1, 20, 40, 80 s; a last 160 s wait would bring the 156 s past 300 s.
+    expect(waits).toEqual([1_000, 1_000, 1_000, 1_000, 1_000, 10_000, 1_000, 20_000, 40_000, 80_000]);
+    expect(sent()).toBe(11);
+  });
+
   test("reports the 429 without waiting when the reset is more than 5 minutes away", async () => {
     const { access, sent } = scripted("limit-far", [limited({ "retry-after": "301" }), reply]);
     const { outcome, waits } = await chat(access);
