@@ -154,6 +154,16 @@ body,
   height: 100%;
 }
 
+/*
+ * VS Code's webview sets `scrollbar-color` on `html`, which every element inherits, and since Chromium 121 that turns
+ * off the 10px `::-webkit-scrollbar` the same default style declares: on macOS an overlay bar then lies over the right
+ * edge of a scroll box. `auto` brings the 10px bar back, in a lane of its own; an unlayered rule beats the webview's
+ * `@layer vscode-default`. The blocks with a thin bar of their own set their color again (see "Conversation").
+ */
+html {
+  scrollbar-color: auto;
+}
+
 body {
   margin: 0;
   padding: 0;
@@ -1509,6 +1519,24 @@ summary.step-row::after,
   transition: transform var(--bc-fast) var(--bc-ease);
 }
 
+/*
+ * A step row that opens keeps its chevron at the right end of its first line, out of the wrapping flow (see "Tool
+ * steps"), in room kept at the row's end: a status that wraps goes under it, and every row's chevron stays in one
+ * column. The room is the gap, the mark, and its margins, so the chevron sits where it did as the row's last item. A
+ * row without a chevron keeps its full width.
+ */
+summary.step-row {
+  --chevron-room: calc(var(--bc-space-3) + var(--bc-mark) + 2 * var(--bc-space-1));
+  padding-right: var(--chevron-room);
+}
+
+summary.step-row::after {
+  position: absolute;
+  top: calc((var(--bc-row) - var(--bc-mark)) / 2);
+  right: var(--bc-space-1);
+  margin: 0;
+}
+
 .reasoning[open] > summary::after,
 .step[open] > summary.step-row::after,
 .turn-fold[open] > summary::after {
@@ -1725,7 +1753,9 @@ div.step-row:has(.step-status.loading)::before {
   order: 1;
   font-family: var(--bc-mono);
   font-size: var(--bc-fs-mono);
-  flex: 1 0 100%;
+  /* A command block under a chevron spans the chevron's room too, as wide as before its result came. */
+  flex: 1 0 calc(100% + var(--chevron-room, 0px));
+  margin-right: calc(-1 * var(--chevron-room, 0px));
   box-sizing: border-box;
   max-height: 12em;
   margin-bottom: var(--bc-space-1);

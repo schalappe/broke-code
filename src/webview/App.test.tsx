@@ -606,6 +606,21 @@ describe("folded turn", () => {
     expect(rule).toContain("overflow-anchor: none;");
   });
 
+  test("a step row's chevron sits out of the wrapping flow, on the row's first line, in room kept for it", () => {
+    const css = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
+    const row = css.match(/\nsummary\.step-row \{([^}]*)\}/)?.[1] ?? "";
+    const chevron = css.match(/\nsummary\.step-row::after \{([^}]*)\}/)?.[1] ?? "";
+    expect(row).toContain("padding-right: var(--chevron-room);");
+    expect(chevron).toContain("position: absolute;");
+    expect(chevron).toContain("top: calc((var(--bc-row) - var(--bc-mark)) / 2);");
+  });
+
+  test("the panel undoes the webview's inherited scrollbar color, so its 10px scrollbar takes its own lane", () => {
+    const css = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
+    const rule = css.match(/\nhtml \{([^}]*)\}/)?.[1] ?? "";
+    expect(rule).toContain("scrollbar-color: auto;");
+  });
+
   test("a turn that folds while the conversation is pinned to the bottom keeps following it", async () => {
     await withPanel(stateWith(true, { entries: [user, call, ok, call, ok, streaming] }), async ({ host, show }) => {
       const { writes, scrolled } = stubScroll(host);
