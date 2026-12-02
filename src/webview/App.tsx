@@ -211,6 +211,7 @@ export function App({
               approval={state.approval}
               question={state.question}
               rateLimit={state.rateLimit}
+              language={language}
               undo={state.undo}
               changedFiles={state.changedFiles}
               // [>]: On a full context that halts, Retry, Continue, Edit, and "Implement in ... mode" would start a turn
@@ -577,15 +578,16 @@ function TextBlock({ text, children }: { text: ErrorText; children?: ReactNode }
 /**
  * In place of "Waiting for the reply…" while a 429 holds the request: who refused and when the request goes again, in
  * the live region, and the seconds left, outside it, so a screen reader hears the time once, not a count each second.
+ * The time is written for `language`, the panel's, not the webview runtime's.
  */
-function RateLimitNote({ wait }: { wait: RateLimitWait }) {
+function RateLimitNote({ wait, language }: { wait: RateLimitWait; language: string }) {
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
   }, []);
   const seconds = Math.max(0, Math.ceil((wait.retryAt - now) / 1000));
-  const time = new Date(wait.retryAt).toLocaleTimeString();
+  const time = new Date(wait.retryAt).toLocaleTimeString(language);
   return (
     <p className="loading">
       <span role="status">{l10n.t("{0} limits the request rate. Sending again at {1}.", wait.provider, time)}</span>
@@ -845,7 +847,7 @@ export function ConversationList({
 
 /**
  * `approval` and `question`: the request open, an approval or a question, shown on the last reply, the one in flight;
- * so are `rateLimit`, the rate limit wait holding its request, and `scriptSteps`, the steps the script in flight completed. `undo`: "Undo changes", shown under the
+ * so are `rateLimit`, the rate limit wait holding its request, its time written for `language`, and `scriptSteps`, the steps the script in flight completed. `undo`: "Undo changes", shown under the
  * reply it names, with "Changed files" (`changedFiles`), and the last undo's outcome under the reply it undid. Retry and Continue show under the last turn's
  * reply (`lastTurnActions`), enabled when `canAct` (Send would act). `implementIn`: Plan is on, and this is the mode
  * it leaves for, so the final answer (`hasFinalAnswer`) also offers "Implement in ... mode". `hidden`: History shows
@@ -861,6 +863,7 @@ function Conversation({
   approval,
   question,
   rateLimit,
+  language,
   undo,
   changedFiles,
   canAct,
@@ -877,6 +880,7 @@ function Conversation({
   approval?: PendingApproval;
   question?: PendingQuestion;
   rateLimit?: RateLimitWait;
+  language: string;
   undo: UndoState;
   changedFiles: ChangedFile[];
   canAct: boolean;
@@ -957,6 +961,7 @@ function Conversation({
         approval={index === entries.length - 1 ? approval : undefined}
         question={index === entries.length - 1 ? question : undefined}
         rateLimit={index === entries.length - 1 ? rateLimit : undefined}
+        language={language}
         undo={index === undo.reply && !replying ? undo : undefined}
         changedFiles={index === undo.reply && !replying && changedFiles.length > 0 ? changedFiles : undefined}
         undone={index === undo.outcome?.reply ? undo.outcome : undefined}
@@ -1099,7 +1104,8 @@ function Fold({ counts, children }: { counts: FoldCounts; children: ReactNode })
 /**
  * One entry of the conversation, with its neighbours: a tool step shows inside the reply that owns it (`owned`: its
  * tool group, `toolGroup`), given to that reply as `inner`, the steps its script made, and `step`, its own result.
- * `approval`, `question`, and `rateLimit`: the request open and the rate limit wait, given to the last entry only. `undo`, `changedFiles`, and `undone`: "Undo changes", "Changed files",
+ * `approval`, `question`, and `rateLimit`: the request open and the rate limit wait, given to the last entry only;
+ * `language`, for its time. `undo`, `changedFiles`, and `undone`: "Undo changes", "Changed files",
  * and the last undo's files, given to the reply they belong to. `turnActions`: Retry and Continue, given to the last turn's reply. `earlier`: a user
  * message a later one follows, which keeps only the outline of the latest one's block.
  */
@@ -1113,6 +1119,7 @@ function Entry({
   approval,
   question,
   rateLimit,
+  language,
   undo,
   changedFiles,
   undone,
@@ -1127,6 +1134,7 @@ function Entry({
   approval?: PendingApproval;
   question?: PendingQuestion;
   rateLimit?: RateLimitWait;
+  language: string;
   undo?: UndoState;
   changedFiles?: ChangedFile[];
   undone?: UndoOutcomeState;
@@ -1150,6 +1158,7 @@ function Entry({
             approval={approval}
             question={question}
             rateLimit={rateLimit}
+            language={language}
             undo={undo}
             changedFiles={changedFiles}
             undone={undone}
@@ -1164,6 +1173,7 @@ function Entry({
           approval={approval}
           question={question}
           rateLimit={rateLimit}
+          language={language}
           undo={undo}
           changedFiles={changedFiles}
           undone={undone}
@@ -1195,6 +1205,7 @@ function Reply({
   approval,
   question,
   rateLimit,
+  language,
   undo,
   changedFiles,
   undone,
@@ -1206,6 +1217,7 @@ function Reply({
   approval?: PendingApproval;
   question?: PendingQuestion;
   rateLimit?: RateLimitWait;
+  language: string;
   undo?: UndoState;
   changedFiles?: ChangedFile[];
   undone?: UndoOutcomeState;
@@ -1262,7 +1274,7 @@ function Reply({
       {entry.status === "streaming" && answer !== "" && !call && <span className="streaming-mark" aria-hidden="true" />}
       {entry.status === "waiting" &&
         (rateLimit ? (
-          <RateLimitNote wait={rateLimit} />
+          <RateLimitNote wait={rateLimit} language={language} />
         ) : (
           <p className="loading" role="status">
             {l10n.t("Waiting for the reply…")}

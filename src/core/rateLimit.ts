@@ -13,16 +13,21 @@ const BACKOFF_MS = 10_000;
 /** Added to a reset the provider names: its clock and this machine's may differ by a little. */
 const MARGIN_MS = 1_000;
 
+/** An HTTP date as IMF-fixdate ("Wed, 02 Dec 2026 10:24:49 GMT") or the obsolete RFC 850 form (RFC 9110 5.6.7). */
+const HTTP_DATE = /^[A-Za-z]{3,9}, \d{2}[ -][A-Za-z]{3}[ -]\d{2}(?:\d{2})? \d{2}:\d{2}:\d{2} GMT$/;
+
 /**
- * When the provider says its limit resets, in epoch milliseconds, `undefined` when it says nothing readable. Read in
- * order: the `Retry-After` header, seconds or an HTTP date (RFC 9110 10.2.3); a reset time in the body with an explicit
+ * When the provider says its limit resets, in epoch milliseconds, `undefined` when it says nothing readable. `now`:
+ * when the response arrived, what a delay counts from. Read in order: the `Retry-After` header, seconds or an HTTP date
+ * (RFC 9110 10.2.3), any other value being ignored; a reset time in the body with an explicit
  * UTC zone ("Limit resets at: 2026-12-02 10:24:49 UTC", as LiteLLM-style gateways word it); a delay in the body
  * ("Please try again in 6.5s", as OpenAI words it).
  */
 export function resetTime(retryAfter: string | undefined, body: string, now: number): number | undefined {
   const header = retryAfter?.trim() ?? "";
   if (/^\d+$/.test(header)) return now + Number(header) * 1000;
-  const date = header === "" ? Number.NaN : Date.parse(header);
+  // [!]: `Date.parse` reads far more than an HTTP date ("6.5" is a day in 2001) -> check the shape first.
+  const date = HTTP_DATE.test(header) ? Date.parse(header) : Number.NaN;
   if (!Number.isNaN(date)) return date;
   const stamp = /resets? at:?\s*(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2}(?:\.\d+)?)\s*(?:UTC|Z)\b/i.exec(body);
   if (stamp) {

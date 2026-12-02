@@ -11,6 +11,14 @@ describe("resetTime", () => {
 
   test("reads Retry-After as an HTTP date", () => {
     expect(resetTime("Wed, 02 Dec 2026 10:24:49 GMT", "", now)).toBe(Date.parse("2026-12-02T10:24:49Z"));
+    expect(resetTime("Wednesday, 02-Dec-26 10:24:49 GMT", "", now)).toBe(Date.parse("2026-12-02T10:24:49Z"));
+  });
+
+  test("reads the body past a Retry-After that is neither whole seconds nor an HTTP date", () => {
+    // [>]: `Date.parse` reads each of these as some date; none is a Retry-After value.
+    for (const header of ["6.5", "2026-12-02", "12/02/2026", "6.5 GMT"]) {
+      expect(resetTime(header, "Please try again in 60s.", now)).toBe(now + 60_000);
+    }
   });
 
   test("reads the reset time a LiteLLM-style body names in UTC", () => {

@@ -206,7 +206,7 @@ async function readReply(
 ): Promise<ChatOutcome> {
   const { signal } = options;
   const provider = access.provider.name;
-  const sent = await openWithinRateLimit(access, options);
+  const sent = await openStream(access, options);
   if (!sent.ok) return signal.aborted ? { status: "stopped" } : { status: "failed", error: sent.error };
 
   const body = sent.response.body;
@@ -247,26 +247,6 @@ async function readReply(
   return finished ? done() : cutOff("ended");
 }
 
-/**
- * `openStream`, sent again after each HTTP 429 once the rate limit wait has run (`rateLimitWait`): the request's waits
- * added stay within `RATE_LIMIT_MAX_WAIT_MS`, else the last 429 is returned. A Stop during a wait ends it at once and
- * returns the 429, which the caller reads as stopped. No reply text was delivered before a 429, so nothing is repeated.
- */
-async function openWithinRateLimit(access: ProviderAccess, options: StreamChatOptions): Promise<Sent> {
-  const wait = options.network?.sleep ?? sleep;
-  let waited = 0;
-  for (let attempt = 0; ; attempt++) {
-    const sent = await openStream(access, options);
-    if (sent.ok || sent.error.kind !== "rejected" || sent.error.status !== RATE_LIMITED) return sent;
-    const now = Date.now();
-    const delay = rateLimitWait(sent.resetAt, now, attempt, waited);
-    if (delay === undefined || options.signal.aborted) return sent;
-    waited += delay;
-    options.onRateLimited?.(now + delay);
-    if (!(await wait(delay, options.signal))) return sent;
-  }
-}
-
 /** Statuses a provider may answer the usage field with when it does not take it; nothing in them says which field. */
 const FIELD_REFUSAL_STATUSES = new Set([400, 422]);
 
@@ -275,17 +255,19 @@ const FIELD_REFUSAL_STATUSES = new Set([400, 422]);
  * model refuses it. A 400 or 422 to a request with the field, while the model has not accepted the field and the user
  * has not stopped, is sent once more without it; a started stream then marks the model `refuses`. A started stream to
  * a request with the field marks it `accepts`. Any other answer is sent once, and a second failure is reported as is.
+ * Each of the two requests waits out its own 429s (`exchangeWithinRateLimit`), so a wait resends the very body that
+ * was refused; the two share one wait budget.
  */
 async function openStream(access: ProviderAccess, options: StreamChatOptions): Promise<Sent> {
   const { model, messages, signal, support, reasoningEffort } = options;
   const { provider } = access;
-  const network = options.network ?? {};
+  const budget: RateLimitBudget = { attempts: 0, waited: 0 };
   const askUsage = support.usageField(provider, model) !== "refuses";
-  const exchanged = await exchange(
+  const exchanged = await exchangeWithinRateLimit(
     access,
     buildChatRequest(access, model, messages, askUsage, reasoningEffort),
-    network,
-    signal,
+    options,
+    budget,
   );
   if (!exchanged.ok) return exchanged;
   const { response } = exchanged;
@@ -306,9 +288,46 @@ async function openStream(access: ProviderAccess, options: StreamChatOptions): P
     const detail = read.ok ? errorDetail(read.text) : "";
     return { ok: false, error: { kind: "rejected", provider: provider.name, status: response.status, detail } };
   }
-  const resent = await send(access, buildChatRequest(access, model, messages, false, reasoningEffort), network, signal);
-  if (resent.ok) support.usageFieldRefused(provider, model);
-  return resent;
+  const resent = await exchangeWithinRateLimit(
+    access,
+    buildChatRequest(access, model, messages, false, reasoningEffort),
+    options,
+    budget,
+  );
+  const sent = resent.ok ? await classify(provider.name, resent.response) : resent;
+  if (sent.ok) support.usageFieldRefused(provider, model);
+  return sent;
+}
+
+/** The 429s one chat request has waited out so far, and their waits added, in milliseconds. */
+type RateLimitBudget = { attempts: number; waited: number };
+
+/**
+ * `exchange`, sent again unchanged after each HTTP 429 once the rate limit wait has run (`rateLimitWait`), within the
+ * request's `budget`; else the last 429, classified. A Stop during a wait ends it at once and returns the 429, which
+ * the caller reads as stopped. No reply text was delivered before a 429, so nothing is repeated.
+ */
+async function exchangeWithinRateLimit(
+  access: ProviderAccess,
+  request: HttpRequest,
+  options: StreamChatOptions,
+  budget: RateLimitBudget,
+): Promise<Sent> {
+  const { signal } = options;
+  const network = options.network ?? {};
+  for (;;) {
+    const exchanged = await exchange(access, request, network, signal);
+    if (!exchanged.ok || exchanged.response.status !== RATE_LIMITED) return exchanged;
+    const limited = await classify(access.provider.name, exchanged.response);
+    if (limited.ok || limited.error.kind !== "rejected") return limited;
+    const now = Date.now();
+    const delay = rateLimitWait(limited.resetAt, now, budget.attempts, budget.waited);
+    if (delay === undefined || signal.aborted) return limited;
+    budget.attempts++;
+    budget.waited += delay;
+    options.onRateLimited?.(now + delay);
+    if (!(await (network.sleep ?? sleep)(delay, signal))) return limited;
+  }
 }
 
 const THINK_OPEN = "<think>";
@@ -415,6 +434,8 @@ type ProviderResponse = {
   status: number;
   location: string | undefined;
   retryAfter: string | undefined;
+  /** When the headers arrived, in epoch milliseconds: what a `Retry-After` in seconds counts from. */
+  receivedAt: number;
   body: ReadableStream<Uint8Array>;
   unsupportedEncoding?: string;
 };
@@ -493,7 +514,7 @@ async function classify(name: string, response: ProviderResponse): Promise<Sent>
     ? { kind: "rejected", provider: name, status, detail: errorDetail(read.text) }
     : { kind: "rejected", provider: name, status, detail: "", bodyReadError: read.cause };
   const resetAt =
-    status === RATE_LIMITED ? resetTime(response.retryAfter, read.ok ? read.text : "", Date.now()) : undefined;
+    status === RATE_LIMITED ? resetTime(response.retryAfter, read.ok ? read.text : "", response.receivedAt) : undefined;
   return resetAt === undefined ? { ok: false, error } : { ok: false, error, resetAt };
 }
 
@@ -567,6 +588,7 @@ function responseOf(incoming: http.IncomingMessage, onChunk: () => void): Provid
     status: incoming.statusCode ?? 0,
     location: incoming.headers.location,
     retryAfter: incoming.headers["retry-after"],
+    receivedAt: Date.now(),
   };
   const encoding = incoming.headers["content-encoding"]?.trim().toLowerCase() || "identity";
   const decoder = DECODERS.get(encoding);

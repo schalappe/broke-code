@@ -969,15 +969,21 @@ describe("the rate limit wait", () => {
     () =>
       Response.json({ error: { message } }, { status: 429, headers });
 
-  /** `access` answered by `answers` in turn, the last one repeating; `sent()`: how many requests arrived. */
+  /**
+   * `access` answered by `answers` in turn, the last one repeating; `sent()`: how many requests arrived; `bodies`: the
+   * body of each, in order.
+   */
   function scripted(prefix: string, answers: Handler[]) {
-    let count = 0;
-    const access = routed(prefix, (request) => answers[Math.min(++count, answers.length) - 1]!(request));
-    return { access, sent: () => count };
+    const bodies: string[] = [];
+    const access = routed(prefix, (request) => {
+      bodies.push(received.get(prefix)?.body ?? "");
+      return answers[Math.min(bodies.length, answers.length) - 1]!(request);
+    });
+    return { access, bodies, sent: () => bodies.length };
   }
 
   /** Streams through `access` with a sleep that records each wait and returns at once, unless `signal` aborts. */
-  async function chat(access: ProviderAccess, signal = new AbortController().signal) {
+  async function chat(access: ProviderAccess, signal = new AbortController().signal, support = new ProviderSupport()) {
     const waits: number[] = [];
     const retryAts: number[] = [];
     let content = "";
@@ -985,7 +991,7 @@ describe("the rate limit wait", () => {
       model: "m",
       messages: [{ role: "user", content: "Hi" }],
       signal,
-      support: new ProviderSupport(),
+      support,
       onContent: (text) => {
         content += text;
       },
@@ -1069,6 +1075,49 @@ describe("the rate limit wait", () => {
     });
     expect(outcome).toEqual({ status: "stopped" });
     expect(sent()).toBe(1);
+  });
+
+  test("counts Retry-After seconds from the headers, not from the end of a slow body", async () => {
+    const encoder = new TextEncoder();
+    const slow = () => {
+      let pulls = 0;
+      const body = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          if (pulls++ === 0) return controller.enqueue(encoder.encode('{"error":{"message":"Rate limit"'));
+          await Bun.sleep(1_500);
+          controller.enqueue(encoder.encode("}}"));
+          controller.close();
+        },
+      });
+      return new Response(body, { status: 429, headers: { "retry-after": "1" } });
+    };
+    const { access } = scripted("limit-slow", [slow, reply]);
+    const { outcome, waits } = await chat(access);
+    expect(outcome).toEqual({ status: "done" });
+    // [>]: The reset passed while the body arrived -> the margin alone is left to wait.
+    expect(waits).toEqual([1_000]);
+  });
+
+  test("sends again the very body the 429 answered, after a refused usage field", async () => {
+    const refusal = () => Response.json({ error: { message: "unknown field" } }, { status: 400 });
+    const { access, bodies } = scripted("limit-usage", [refusal, limited({ "retry-after": "1" }), reply]);
+    const support = new ProviderSupport();
+    const { outcome, waits } = await chat(access, undefined, support);
+    expect(outcome).toEqual({ status: "done" });
+    expect(waits).toHaveLength(1);
+    expect(bodies.map((body) => "stream_options" in JSON.parse(body))).toEqual([true, false, false]);
+    expect(bodies[2]).toBe(bodies[1]!);
+    expect(support.usageField(access.provider, "m")).toBe("refuses");
+  });
+
+  test("shares one 5-minute budget between the request and its resend without the usage field", async () => {
+    const refusal = () => Response.json({ error: { message: "unknown field" } }, { status: 400 });
+    const { access, sent } = scripted("limit-usage-budget", [limited(), limited(), refusal, limited()]);
+    const { outcome, waits } = await chat(access);
+    expect(outcome).toMatchObject({ status: "failed", error: { kind: "rejected", status: 429 } });
+    // [>]: Two 429s and their waits, the 400, then two 429s waited out and a last one past the budget.
+    expect(waits).toEqual([10_000, 20_000, 40_000, 80_000]);
+    expect(sent()).toBe(6);
   });
 
   test("never waits on another status", async () => {

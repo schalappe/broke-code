@@ -322,13 +322,18 @@ describe("ChatController settings change during a reply", () => {
 describe("ChatController rate limit wait", () => {
   test("shows the wait while a 429 holds the reply, then streams it once the request goes through", async () => {
     const provider: Provider = { name: "Limited", baseUrl: `http://localhost:${server.port}/limited-0/v1` };
-    const seen: ChatState["rateLimit"][] = [];
-    const { controller, state } = await ready(provider, noMentions, (published) => seen.push(published.rateLimit));
+    const seen: { status: string | undefined; rateLimit: ChatState["rateLimit"] }[] = [];
+    const { controller, state } = await ready(provider, noMentions, (published) => {
+      const last = published.entries.at(-1);
+      seen.push({ status: last?.role === "assistant" ? last.status : undefined, rateLimit: published.rateLimit });
+    });
     const before = Date.now();
     await controller.send("Hi");
-    const wait = seen.find((shown) => shown !== undefined);
+    const wait = seen.find((shown) => shown.rateLimit !== undefined)?.rateLimit;
     expect(wait?.provider).toBe("Limited");
     expect(wait?.retryAt).toBeGreaterThanOrEqual(before + 1_000);
+    // [>]: The first text clears the wait, while the request is still open, not only once it ends.
+    expect(seen.find((shown) => shown.status === "streaming")).toEqual({ status: "streaming", rateLimit: undefined });
     expect(state().rateLimit).toBeUndefined();
     expect(state().entries.at(-1)).toMatchObject({ status: "done", content: "Hi" });
     expect(requests.get("limited-0")).toHaveLength(2);
