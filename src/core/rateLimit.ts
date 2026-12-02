@@ -101,11 +101,15 @@ const DURATION_UNITS = new Map([
 /** One amount and its unit; `ms` before `m`, so "850ms" is not 850 minutes and an "s". */
 const DURATION_PART = /(\d+(?:\.\d+)?)\s*(ms|us|µs|μs|ns|h|m|s)/gi;
 /**
- * "try again in" and a whole duration, one part or several ("1h2m3.5s"), with no word or decimal part after it, so
- * "1m.5s" or "1 minute" read as nothing rather than as one minute; group 1 holds the duration. Go's other forms ("0",
- * ".5s", "+6.5s") read as nothing too: no provider is known to write them, and a 429 with no reset backs off.
+ * "try again in" and a whole duration, one part or several ("1h2m3.5s"), where the sentence goes on or ends: closing
+ * punctuation if any ("6.5s.", "1m0s,"), then the end or a space and no number. So "1m.5s", "1m-30s", "1m 30 seconds",
+ * or "1 minute" read as nothing rather than as one minute; group 1 holds the duration. Go's other forms ("0", ".5s",
+ * "+6.5s") read as nothing too: no provider is known to write them, and a 429 with no reset backs off.
  */
-const DELAY = new RegExp(`try again in\\s*((?:${DURATION_PART.source})+)(?!\\.?\\w)`, "i");
+const DELAY = new RegExp(
+  `try again in\\s*((?:${DURATION_PART.source})+)(?=[.,;:!?)\\]"']*(?:$|\\s+(?![\\d.+-])))`,
+  "i",
+);
 
 /**
  * When an error message says the limit resets, in epoch milliseconds, `undefined` when it says nothing readable. Read
@@ -136,30 +140,31 @@ export function bodyReset(message: string, now: number): number | undefined {
 
 /**
  * How long to wait before sending again after a 429 to one request: until the named reset plus a margin, at least the
- * margin, else the backoff after the `backoffs` waits the request has already taken without a named reset. `undefined`
- * when the resend would come after `deadline`, 5 minutes after the request's first 429, or when the wait is not a
- * number (a reset no clock can reach): the limit lasts longer than is worth holding the reply for, so the 429 is
- * reported. A wait that would end past `deadline` is thus never started; the client checks `deadline` once more as the
- * resend leaves, since a timer may fire late.
+ * margin, else the backoff after the `backoffs` waits the request has already taken without a named reset; `reset` and
+ * `now` in epoch milliseconds. `undefined` when the wait is longer than `left`, the milliseconds left until the
+ * request's deadline, 5 minutes after its first 429, or when the wait is not a number (a reset no clock can reach): the
+ * limit lasts longer than is worth holding the reply for, so the 429 is reported. A wait that would end past the
+ * deadline is thus never started; the client checks the deadline once more as the resend leaves, since a timer may
+ * fire late.
  */
 export function rateLimitWait(
   reset: number | undefined,
   now: number,
   backoffs: number,
-  deadline: number,
+  left: number,
 ): number | undefined {
   const wait = reset === undefined ? BACKOFF_MS * 2 ** backoffs : Math.max(reset - now, 0) + MARGIN_MS;
   // [!]: Written as what must hold, so a NaN wait fails it instead of slipping past a "too long" comparison.
-  return Number.isFinite(wait) && now + wait <= deadline ? wait : undefined;
+  return Number.isFinite(wait) && wait <= left ? wait : undefined;
 }
 
 /**
- * How long a 429 body without a usable `Retry-After` may be read for its reset: until `deadline`. `undefined` once no
- * reset could still allow a resend, since even the margin alone would end past `deadline`; the body is then read only
- * to report the 429, as any error's. Inclusive, as `rateLimitWait` is: a resend at `deadline` itself is allowed.
+ * How long a 429 body without a usable `Retry-After` may be read for its reset: the `left` milliseconds until the
+ * request's deadline. `undefined` once no reset could still allow a resend, since even the margin alone would end past
+ * the deadline; the body is then read only to report the 429, as any error's. Inclusive, as `rateLimitWait` is: a
+ * resend at the deadline itself is allowed.
  */
-export function hintReadTime(deadline: number, now: number): number | undefined {
-  const left = deadline - now;
+export function hintReadTime(left: number): number | undefined {
   return left >= MARGIN_MS ? left : undefined;
 }
 

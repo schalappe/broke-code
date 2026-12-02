@@ -98,6 +98,23 @@ describe("bodyReset", () => {
     for (const delay of ["0", ".5s", "+6.5s", "1m.5s", "1.s", "1m5", "1 minute", "1sx", `${"9".repeat(400)}h`]) {
       expect(bodyReset(`Please try again in ${delay}.`, now)).toBeUndefined();
     }
+    for (const delay of ["1m-30s", "1m 30 seconds", "1m 30s", "1m +30s", "1m. 5s"]) {
+      expect(bodyReset(`Please try again in ${delay}.`, now)).toBeUndefined();
+    }
+  });
+
+  test("reads a delay that ends its sentence or clause, whatever closes it", () => {
+    for (const [message, ms] of [
+      ["Please try again in 6.5s.", 6_500],
+      ["Please try again in 1m0s, or upgrade.", 60_000],
+      ["Please try again in 1m0s; see the docs.", 60_000],
+      ["(Please try again in 20ms).", 20],
+      ["Please try again in 6.5s. Visit https://example.com", 6_500],
+      ["Please try again in 2s\nRequest id: 4", 2_000],
+      ["Please try again in 2s", 2_000],
+    ] as const) {
+      expect(bodyReset(message, now)).toBe(now + ms);
+    }
   });
 
   test("reads nothing from a reset time without a zone, a delay in words, or a message that says nothing", () => {
@@ -109,45 +126,45 @@ describe("bodyReset", () => {
 });
 
 describe("rateLimitWait", () => {
-  const deadline = now + RATE_LIMIT_MAX_WAIT_MS;
+  const left = RATE_LIMIT_MAX_WAIT_MS;
 
   test("waits until the named reset, plus a second for clock skew", () => {
-    expect(rateLimitWait(now + 49_000, now, 0, deadline)).toBe(50_000);
+    expect(rateLimitWait(now + 49_000, now, 0, left)).toBe(50_000);
   });
 
   test("waits the margin alone when the reset has passed", () => {
-    expect(rateLimitWait(now - 5_000, now, 0, deadline)).toBe(1_000);
+    expect(rateLimitWait(now - 5_000, now, 0, left)).toBe(1_000);
   });
 
   test("doubles from 10 seconds when no reset is named", () => {
-    expect([0, 1, 2, 3].map((backoffs) => rateLimitWait(undefined, now, backoffs, deadline))).toEqual([
+    expect([0, 1, 2, 3].map((backoffs) => rateLimitWait(undefined, now, backoffs, left))).toEqual([
       10_000, 20_000, 40_000, 80_000,
     ]);
   });
 
   test("gives up when the resend would come after the deadline", () => {
-    expect(rateLimitWait(now + RATE_LIMIT_MAX_WAIT_MS, now, 0, deadline)).toBeUndefined();
-    expect(rateLimitWait(now + RATE_LIMIT_MAX_WAIT_MS - 1_000, now, 0, deadline)).toBe(RATE_LIMIT_MAX_WAIT_MS);
-    expect(rateLimitWait(undefined, now, 4, now + 150_000)).toBeUndefined();
-    expect(rateLimitWait(undefined, now, 0, now + 9_999)).toBeUndefined();
+    expect(rateLimitWait(now + RATE_LIMIT_MAX_WAIT_MS, now, 0, left)).toBeUndefined();
+    expect(rateLimitWait(now + RATE_LIMIT_MAX_WAIT_MS - 1_000, now, 0, left)).toBe(RATE_LIMIT_MAX_WAIT_MS);
+    expect(rateLimitWait(undefined, now, 4, 150_000)).toBeUndefined();
+    expect(rateLimitWait(undefined, now, 0, 9_999)).toBeUndefined();
   });
 
   test("gives up on a reset that is not a number", () => {
     for (const reset of [Number.NaN, Number.POSITIVE_INFINITY]) {
-      expect(rateLimitWait(reset, now, 0, deadline)).toBeUndefined();
+      expect(rateLimitWait(reset, now, 0, left)).toBeUndefined();
     }
   });
 });
 
 describe("hintReadTime", () => {
   test("reads until the deadline while a reset could still allow a resend", () => {
-    expect(hintReadTime(now + 30_000, now)).toBe(30_000);
-    expect(hintReadTime(now + 1_001, now)).toBe(1_001);
-    expect(hintReadTime(now + 1_000, now)).toBe(1_000);
+    expect(hintReadTime(30_000)).toBe(30_000);
+    expect(hintReadTime(1_001)).toBe(1_001);
+    expect(hintReadTime(1_000)).toBe(1_000);
   });
 
   test("reads for no reset once even the margin would end past the deadline", () => {
-    for (const left of [999, 0, -5_000]) expect(hintReadTime(now + left, now)).toBeUndefined();
+    for (const left of [999, 0, -5_000]) expect(hintReadTime(left)).toBeUndefined();
   });
 });
 

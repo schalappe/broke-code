@@ -84,7 +84,18 @@ export type NetworkOptions = {
   sleep?: (ms: number, signal: AbortSignal) => Promise<boolean>;
   /** Replaces `Date.now` for when headers arrive and when a rate limit wait starts; moved on by a replaced `sleep`. */
   now?: () => number;
+  /** Replaces `steadyNow`, the clock of a request's rate limit deadline; moved on by a replaced `sleep`. */
+  steadyNow?: () => number;
 };
+
+/**
+ * Milliseconds on a clock that setting the Mac's clock back does not move, and that runs while the Mac sleeps: in the
+ * extension host, Node reads `performance.now` from libuv's `uv_hrtime`, `mach_continuous_time` on macOS. Measures a
+ * rate limit's 5 minutes, which `Date.now` would stretch by as much as the clock is set back.
+ */
+function steadyNow(): number {
+  return performance.now();
+}
 
 /**
  * Build streaming chat request. Body: `model`, `messages`, `stream: true`, `reasoning_effort` when one is picked, and,
@@ -310,7 +321,7 @@ async function openStream(access: ProviderAccess, options: StreamChatOptions): P
 }
 
 /**
- * A chat request held on rate limits: `deadline`, 5 minutes after its first 429, in epoch milliseconds; `refusal`, its
+ * A chat request held on rate limits: `deadline`, 5 minutes after its first 429, on the `steadyNow` clock; `refusal`, its
  * latest 429 waited out, reported in place of any resend that would leave after `deadline`.
  */
 type RateLimitHold = { deadline: number; refusal: Sent };
@@ -342,19 +353,21 @@ async function exchangeWithinRateLimit(
   const { signal } = options;
   const network = options.network ?? {};
   const now = network.now ?? Date.now;
+  const steady = network.steadyNow ?? steadyNow;
   const name = access.provider.name;
   for (;;) {
     const exchanged = await exchange(access, request, network, signal, budget.hold);
     if (!exchanged.ok || exchanged.response.status !== RATE_LIMITED) return exchanged;
     const { response } = exchanged;
-    const deadline = budget.hold?.deadline ?? response.receivedAt + RATE_LIMIT_MAX_WAIT_MS;
+    // [>]: The deadline is on the steady clock, a reset on the wall clock -> a wait is their two spans compared.
+    const deadline = budget.hold?.deadline ?? steady() + RATE_LIMIT_MAX_WAIT_MS;
     // [!]: The header needs no body: one that will not decode or stalls must not stop or delay a resend it names.
     const named = retryAfterReset(response.retryAfter, response.receivedAt);
-    const readFor = named === undefined ? hintReadTime(deadline, now()) : undefined;
+    const readFor = named === undefined ? hintReadTime(deadline - steady()) : undefined;
     const limited = readFor === undefined ? undefined : await classify(name, response, readFor);
     const reset = named ?? (limited?.ok === false ? limited.resetAt : undefined);
     const waitFrom = now();
-    const delay = rateLimitWait(reset, waitFrom, budget.backoffs, deadline);
+    const delay = rateLimitWait(reset, waitFrom, budget.backoffs, deadline - steady());
     if (delay === undefined || signal.aborted) return limited ?? (await classify(name, response));
     if (!limited) release(response.body);
     if (reset === undefined) budget.backoffs++;
@@ -521,7 +534,7 @@ async function exchange(
   if (!trust.ok) return trust;
   // [!]: Checked here, the last step every resend passes before it leaves, after the CA loads: a wait's timer that
   // fires late (a Mac asleep) or a slow usage-field refusal must not send past the deadline.
-  if (hold && (network.now ?? Date.now)() > hold.deadline) return hold.refusal;
+  if (hold && (network.steadyNow ?? steadyNow)() > hold.deadline) return hold.refusal;
   try {
     return { ok: true, response: await transmit(request, trust.ca, network, signal) };
   } catch (error) {

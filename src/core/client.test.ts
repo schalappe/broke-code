@@ -991,13 +991,21 @@ describe("the rate limit wait", () => {
     return { access, bodies, sent: () => bodies.length };
   }
 
-  /** A clock that each fake wait moves on at once; `advance` moves it as a slow provider would. */
+  /**
+   * A wall clock and a steady clock that each fake wait moves on at once; `advance` moves both as a slow provider
+   * would, `setBack` the wall clock alone as a user setting the Mac's clock back would.
+   */
   function fakeClock() {
     let offset = 0;
+    let setBackBy = 0;
     return {
-      now: () => Date.now() + offset,
+      now: () => Date.now() + offset - setBackBy,
+      steadyNow: () => performance.now() + offset,
       advance: (ms: number) => {
         offset += ms;
+      },
+      setBack: (ms: number) => {
+        setBackBy += ms;
       },
     };
   }
@@ -1037,6 +1045,7 @@ describe("the rate limit wait", () => {
       onRateLimited: (at) => retryAts.push(at),
       network: {
         now: clock.now,
+        steadyNow: clock.steadyNow,
         sleep: async (ms, waitSignal) => {
           waits.push(ms);
           clock.advance(ms + oversleep);
@@ -1118,6 +1127,20 @@ describe("the rate limit wait", () => {
     const { outcome, waits } = await chat(access);
     expect(outcome).toMatchObject({ status: "failed", error: { kind: "rejected", status: 429 } });
     // [>]: A fifth wait, 160 s, would bring the 150 s waited so far past 300 s.
+    expect(waits).toEqual([10_000, 20_000, 40_000, 80_000]);
+    expect(sent()).toBe(5);
+  });
+
+  test("keeps every resend within 5 minutes of the first 429 when the Mac's clock is set back", async () => {
+    const clock = fakeClock();
+    const setBack = () => {
+      clock.setBack(120_000);
+      return limited()();
+    };
+    const { access, sent } = scripted("limit-set-back", [limited(), setBack, limited()]);
+    const { outcome, waits } = await chat(access, { clock });
+    expect(outcome).toMatchObject({ status: "failed", error: { kind: "rejected", status: 429 } });
+    // [>]: The 2 minutes the clock went back do not buy a fifth, 160 s wait past the 150 s waited.
     expect(waits).toEqual([10_000, 20_000, 40_000, 80_000]);
     expect(sent()).toBe(5);
   });

@@ -77,7 +77,8 @@ This file specifies how broke-code talks to a provider: the HTTP contract, the s
   it ("Limit resets at: 2026-12-02 10:24:49 UTC", as LiteLLM-style gateways word it; a date that does not exist, or a
   zone such as "UTC+02:00", is ignored), and a delay there after "try again in", one or more amounts each followed
   by its unit, `h`, `m`, `s`, `ms`, `us` (or `µs`, or `μs`), or `ns`, as OpenAI writes Go durations ("Please try
-  again in 6.5s", "in 1m0s", or "in 850ms"; anything else, such as "in 1 minute", ".5s", or "1m.5s", is ignored); a
+  again in 6.5s", "in 1m0s", or "in 850ms"), ending the text or followed by closing punctuation, or a space, and no
+  number (anything else, such as "in 1 minute", ".5s", "1m.5s", "1m-30s", or "1m 30 seconds", is ignored); a
   reset already past waits the second alone. A usable header alone schedules the resend: the body is then released
   unread, so one in an encoding broke-code cannot decode, or one that stalls, neither stops nor delays the wait.
   Without one, the body is read for its reset, and only a whole body gives one: a body cut at its size cap, in an
@@ -88,6 +89,8 @@ This file specifies how broke-code talks to a provider: the HTTP contract, the s
   its first 429, whatever the waits, the time 429s take to arrive, and its resend without the usage field add up to:
   a wait that would end later is not started, nor is one whose length is not a number, and a resend that would still
   leave later (a wait that ended late because the Mac slept, or a usage-field refusal that arrived late) is not sent.
+  The 5 minutes are measured on a steady clock that runs while the Mac sleeps and that setting the Mac's clock back
+  does not stretch.
   The last 429 is then reported as any rejection, or as the encoding error when its body is in one broke-code cannot
   decode; a 429 whose body was released unread for its `Retry-After` is reported without detail.
   Stop (in the chat) or Cancel (on the progress notification) ends a wait at once, as a stop, and sends nothing more.
