@@ -6,7 +6,8 @@ broke-code is a VS Code extension that runs a coding agent against LLM services 
 
 Some services speak the OpenAI chat API but reject the `tools` request field. Agent extensions that rely on that field
 fail against them. In broke-code, the model writes each tool call in the text of its reply, and the extension reads and
-runs it. broke-code never sends `tools`, even to a service that supports them.
+runs it. By default broke-code never sends `tools`, even to a service that supports them. A provider that does take
+them can opt in to native tool calls (see "Native tool calls" below).
 
 broke-code is a chat agent that reads and changes your workspace. Pick a model and ask a question or a change, with
 files and folders attached. The model reads files, lists folders, searches the workspace, creates or edits files, and
@@ -58,8 +59,8 @@ Palette, or click its button in the chat panel. It offers two choices.
   service's version path, such as `/v1`. You can leave the key empty.
 
 The command adds the provider to your user settings and its key to the editor's secret storage, then the chat selects
-the provider. Press Escape at any step to change nothing. To edit or remove a provider, or to set its `caFile`, edit
-the settings.
+the provider. Press Escape at any step to change nothing. To edit or remove a provider, or to set its `caFile` or
+`toolCalls`, edit the settings.
 
 You can also list your providers by hand under `brokeCode.providers` in your **user** settings (`settings.json`). Each
 entry has a unique `name` and a `baseUrl`, the API root.
@@ -87,6 +88,25 @@ broke-code remembers your pick for each model of each provider, in this workspac
 
 The model decides what an effort changes, and some ignore it. If the provider answers with an error, pick Default
 again.
+
+## Native tool calls
+
+By default the model writes each tool call in the text of its reply. If a provider supports the `tools` field of the
+OpenAI chat API, you can switch it to native tool calls. Add `"toolCalls": "native"` to its entry:
+
+```json
+{ "name": "Work", "baseUrl": "https://llm.example.com/v1", "toolCalls": "native" }
+```
+
+The agent's requests to that provider then list the tools in `tools`, and the model calls them through
+`tool_calls`. Everything else works the same: approvals, modes, the step limit, skills, and Code Mode. One call runs
+per reply, and any other calls in that reply are dropped. While the model writes a call, the chat does not show it.
+`/compact`, commit messages, and **Edit selection** never send `tools`.
+
+The server has to be set up for it: vLLM, for example, needs a tool parser and a chat template that match the model.
+If the provider refuses the field, every request fails with its error. Remove the field, or set it to `"body"`, to
+go back. Body tool calls are the measured path (see `docs/eval.md`); native calls are not measured on the internal
+service's models yet.
 
 ## Corporate or self-signed certificates
 

@@ -93,7 +93,7 @@ export function benchCommandEnv(paths: BenchCommandPaths, benchEnv: NodeJS.Proce
  * Ollama). `maxToolSteps`: the turn's step limit, small so a looping model fails fast, unless the scenario sets its
  * own. `withoutAskUser`: `ask_user` is not offered, for the baseline that shows what the tool changes; absent, it is.
  * `codeMode`: `run_script` is offered, its scripts run by `benchScriptEnv`; absent, it is not, and the run is the one
- * before Code Mode.
+ * before Code Mode. `native`: the provider uses native tool calls (ADR 0009); absent, body tool calls.
  */
 export type RunTarget = {
   baseUrl: string;
@@ -102,6 +102,7 @@ export type RunTarget = {
   maxToolSteps: number;
   withoutAskUser?: true;
   codeMode?: true;
+  native?: true;
 };
 
 /**
@@ -190,7 +191,12 @@ export async function playScenario(scenario: Scenario, target: RunTarget, tmpRoo
       ...(scriptEnv ? { codeMode: { scriptEnv: async () => scriptEnv } } : {}),
     });
 
-    controller.setProviders({ providers: [{ name: "bench", baseUrl: target.baseUrl }], skipped: [] });
+    const provider = {
+      name: "bench",
+      baseUrl: target.baseUrl,
+      ...(target.native ? { nativeToolCalls: true as const } : {}),
+    };
+    controller.setProviders({ providers: [provider], skipped: [] });
     // [>]: `setProviders` starts a listing it does not return; this one supersedes it and can be awaited.
     await controller.loadModels();
     const models = controller.snapshot.models;

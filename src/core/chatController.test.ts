@@ -55,6 +55,7 @@ import { stepLimitRefusal } from "./script";
 import { LOAD_SKILL_TOOL, readSkills, type SkillDiscovery } from "./skills";
 import { composeSummaryPrompt, composeSystemPrompt, type InstructionFile, type Skill } from "./systemPrompt";
 import { createTlsFixture, removeTlsFixture } from "./tlsFixture";
+import { toolDefinitions } from "./toolCalls";
 import { workspaceToolRunner } from "./toolRunner";
 import { READ_TOOLS, runReadTool, type ToolResult } from "./tools";
 import { vllmOpening, vllmReasoningRest } from "./vllmFixture";
@@ -79,7 +80,15 @@ const reasoningOnly = [event({ content: "<think>Plan, never closed" })];
  * `usage`: the counts a reply reports last, an open one included (it then never ends after them); `hang` streams "Partial " and never ends; `fail` answers HTTP 500.
  */
 type ScriptedReply =
-  | { content: string; reasoning?: string; open?: true; usage?: { prompt_tokens: number; completion_tokens: number } }
+  | {
+      content: string;
+      reasoning?: string;
+      open?: true;
+      usage?: { prompt_tokens: number; completion_tokens: number };
+      /** Native calls (ADR 0009), streamed after the content, one chunk each; `finish`: the last chunk's reason. */
+      toolCalls?: { id?: string; name: string; arguments: string }[];
+      finish?: string;
+    }
   | "hang"
   | "fail";
 /** Replies still to send, by path prefix, one per request. */
@@ -96,14 +105,19 @@ function scriptedResponse(reply: ScriptedReply | undefined): Response {
   }
   const reasoning = reply.reasoning ? [event({ content: "", reasoning: reply.reasoning })] : [];
   const usage = reply.usage ? [`data: ${JSON.stringify({ choices: [], usage: reply.usage })}\n\n`] : [];
+  const calls = (reply.toolCalls ?? []).map(
+    ({ id, name, arguments: args }, index) =>
+      `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index, ...(id ? { id } : {}), type: "function", function: { name, arguments: args } }] } }] })}\n\n`,
+  );
+  const finish = reply.finish
+    ? [`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: reply.finish }] })}\n\n`]
+    : [];
+  const events = [...reasoning, event({ content: reply.content }), ...calls, ...finish, ...usage].join("");
   if (reply.open) {
-    const events = [...reasoning, event({ content: reply.content }), ...usage].join("");
     const body = new ReadableStream({ start: (controller) => controller.enqueue(encoder.encode(events)) });
     return new Response(body, { headers });
   }
-  return new Response(`${[...reasoning, event({ content: reply.content }), ...usage].join("")}data: [DONE]\n\n`, {
-    headers,
-  });
+  return new Response(`${events}data: [DONE]\n\n`, { headers });
 }
 
 /** Body of each chat request, by path prefix. */
@@ -1981,6 +1995,7 @@ describe("ChatController agent turn", () => {
     skills: SkillReader = noSkills,
     settingMode?: () => SettingMode,
     mentions: MentionReader = noMentions,
+    native = false,
   ) {
     const prefix = `script-${scriptCount++}`;
     scripts.set(prefix, [...script]);
@@ -1999,8 +2014,9 @@ describe("ChatController agent turn", () => {
       settingMode,
     });
     const state = () => controller.snapshot;
+    const baseUrl = `http://localhost:${server.port}/${prefix}/v1`;
     controller.setProviders({
-      providers: [{ name: "Agent", baseUrl: `http://localhost:${server.port}/${prefix}/v1` }],
+      providers: [{ name: "Agent", baseUrl, ...(native ? { nativeToolCalls: true as const } : {}) }],
       skipped: [],
     });
     await until(state, (s) => s.model === "m");
@@ -2010,7 +2026,7 @@ describe("ChatController agent turn", () => {
       const text = files.files.get(`${state().conversationId}.json`);
       return text === undefined ? undefined : (JSON.parse(text) as ConversationRecord);
     };
-    return { controller, state, sent, saved, files };
+    return { controller, state, sent, saved, files, baseUrl };
   }
 
   async function settledSave(saved: () => ConversationRecord | undefined, entries: number): Promise<void> {
@@ -4847,6 +4863,153 @@ describe("ChatController agent turn", () => {
     });
   });
 
+  describe("native tool calls (ADR 0009)", () => {
+    const native = (script: ScriptedReply[], runner: ToolRunner = okRunner().runner) =>
+      scripted(script, runner, undefined, undefined, noSkills, undefined, noMentions, true);
+    const nativeSystem = { role: "system", content: composeSystemPrompt(READ_TOOLS, [], [], undefined, true) };
+    const readArgs = JSON.stringify({ path: "README.md" });
+
+    test("sends the tools, runs the call, and sends the call and its result back in the native shape", async () => {
+      const { runner, calls } = okRunner();
+      const { controller, state, sent, saved } = await native(
+        [
+          {
+            content: "I will read it.",
+            toolCalls: [{ id: "c1", name: "read_file", arguments: readArgs }],
+            finish: "tool_calls",
+          },
+          { content: "It is a demo." },
+        ],
+        runner,
+      );
+      await controller.send("what is this?");
+
+      expect(calls).toEqual([{ name: "read_file", args: { path: "README.md" } }]);
+      const bodies = sent() as unknown as { messages: unknown[]; tools: { function: { name: string } }[] }[];
+      expect(bodies[0]!.tools.map((tool) => tool.function.name)).toEqual(READ_TOOLS.map((tool) => tool.name));
+      expect(bodies[1]!.messages).toEqual([
+        nativeSystem,
+        { role: "user", content: "what is this?" },
+        {
+          role: "assistant",
+          content: "I will read it.",
+          tool_calls: [{ id: "c1", type: "function", function: { name: "read_file", arguments: readArgs } }],
+        },
+        { role: "tool", tool_call_id: "c1", content: "read README.md" },
+      ]);
+      const reply = { content: "I will read it.", toolCall: { id: "c1", name: "read_file", arguments: readArgs } };
+      expect(state().entries[1]).toMatchObject({ ...reply, call: { name: "read_file", start: 15, end: 15 } });
+      await settledSave(saved, 4);
+      expect(saved()!.entries[1]).toMatchObject(reply);
+    });
+
+    test("runs only the first call of a reply, and the history holds that one", async () => {
+      const { runner, calls } = okRunner();
+      const { controller, sent } = await native(
+        [
+          {
+            content: "",
+            toolCalls: [
+              { id: "c1", name: "read_file", arguments: readArgs },
+              { id: "c2", name: "read_file", arguments: JSON.stringify({ path: "b.md" }) },
+            ],
+          },
+          { content: "Done." },
+        ],
+        runner,
+      );
+      await controller.send("read");
+      expect(calls).toEqual([{ name: "read_file", args: { path: "README.md" } }]);
+      const messages = (sent()[1] as unknown as { messages: { tool_calls?: unknown[] }[] }).messages;
+      expect(messages[2]!.tool_calls).toHaveLength(1);
+      expect(messages).toHaveLength(4);
+    });
+
+    test("never parses the answer for body calls, nor cuts the stream on one", async () => {
+      const quoted = `A body call looks like this:\n${readCall("a.ts")}\n${readCall("b.ts")}`;
+      const { controller, state } = await native([{ content: quoted }]);
+      await controller.send("explain the format");
+      expect(state().entries[1]).toMatchObject({ content: quoted, status: "done" });
+      expect(state().entries).toHaveLength(2);
+    });
+
+    test("a call that cannot be read is a malformed step answering the call, and runs nothing", async () => {
+      const { runner, calls } = okRunner();
+      const { controller, state, sent } = await native(
+        [
+          { content: "", toolCalls: [{ id: "c1", name: "read_file", arguments: '{"path": true}' }] },
+          { content: "Sorry." },
+        ],
+        runner,
+      );
+      await controller.send("read");
+      expect(calls).toEqual([]);
+      expect(state().entries[2]).toMatchObject({ role: "tool", name: "read_file", status: "malformed" });
+      const messages = (sent()[1] as unknown as { messages: { role: string; content: string }[] }).messages;
+      expect(messages[3]).toMatchObject({ role: "tool", tool_call_id: "c1" });
+      expect(messages[3]!.content).toStartWith("Error: The path argument of your read_file call is not a string.");
+    });
+
+    test("a call cut off at the output limit never runs", async () => {
+      const { runner, calls } = okRunner();
+      const { controller, state } = await native(
+        [
+          { content: "", toolCalls: [{ id: "c1", name: "read_file", arguments: readArgs }], finish: "length" },
+          { content: "Done." },
+        ],
+        runner,
+      );
+      await controller.send("read");
+      expect(calls).toEqual([]);
+      expect(state().entries[2]).toMatchObject({ status: "malformed", text: expect.stringContaining("cut off") });
+    });
+
+    test("an empty reply with no call is malformed and goes back as a user message", async () => {
+      const { controller, state, sent } = await native([{ content: "" }, { content: "Here." }]);
+      await controller.send("hi");
+      expect(state().entries[2]).toMatchObject({ role: "tool", name: "unknown", status: "malformed" });
+      const messages = (sent()[1] as unknown as { messages: { role: string; content: string }[] }).messages;
+      expect(messages.slice(2)).toEqual([
+        { role: "assistant", content: "" },
+        { role: "user", content: expect.stringContaining('<tool_result tool="unknown" status="error">') },
+      ]);
+    });
+
+    test("the header counts the selected provider's protocol, not the last send's", async () => {
+      const { controller, state, baseUrl } = await native([{ content: "ok" }]);
+      await controller.send("hi");
+      const definitions = JSON.stringify(toolDefinitions(READ_TOOLS)).length;
+      expect(state().context.used).toBe(Math.ceil((nativeSystem.content.length + definitions + 4) / 4));
+      controller.setProviders({
+        providers: [
+          { name: "Agent", baseUrl, nativeToolCalls: true },
+          { name: "Body", baseUrl },
+        ],
+        skipped: [],
+      });
+      controller.selectProvider("Body");
+      await until(state, (s) => s.provider === "Body" && s.model === "m");
+      expect(state().context.used).toBe(Math.ceil((SYSTEM.content.length + 4) / 4));
+      controller.selectProvider("Agent");
+      await until(state, (s) => s.provider === "Agent" && s.model === "m");
+      expect(state().context.used).toBe(Math.ceil((nativeSystem.content.length + definitions + 4) / 4));
+    });
+
+    test("the summary request carries no tools and sends native calls as body text", async () => {
+      const { controller, sent } = await native([
+        { content: "", toolCalls: [{ id: "c1", name: "read_file", arguments: readArgs }] },
+        { content: "Read." },
+        { content: "Summary." },
+      ]);
+      await controller.send("read");
+      await controller.compact();
+      const body = sent()[2] as unknown as { messages: { role: string; content: string }[]; tools?: unknown };
+      expect(body.tools).toBeUndefined();
+      expect(body.messages[2]).toEqual({ role: "assistant", content: readCall("README.md") });
+      expect(body.messages[3]!.content).toStartWith('<tool_result tool="read_file" status="ok">');
+    });
+  });
+
   test("a later message resends the earlier steps as tool results", async () => {
     const { controller, sent } = await scripted([{ content: readCall("a.ts") }, { content: "A." }, { content: "B." }]);
     await controller.send("first");
@@ -7565,6 +7728,7 @@ describe("ChatController run_script", () => {
       codeMode?: CodeModePort | null;
       beforeWrite?: () => Promise<void>;
       steps?: number;
+      native?: boolean;
     } = {},
   ) {
     const prefix = `script-turn-${scriptTurnCount++}`;
@@ -7609,8 +7773,9 @@ describe("ChatController run_script", () => {
       ...(codeMode ? { codeMode } : {}),
     });
     const state = () => controller.snapshot;
+    const baseUrl = `http://localhost:${server.port}/${prefix}/v1`;
     controller.setProviders({
-      providers: [{ name: "Agent", baseUrl: `http://localhost:${server.port}/${prefix}/v1` }],
+      providers: [{ name: "Agent", baseUrl, ...(options.native ? { nativeToolCalls: true as const } : {}) }],
       skipped: [],
     });
     await until(state, (s) => s.model === "m");
@@ -7626,6 +7791,76 @@ describe("ChatController run_script", () => {
     "}",
     'console.log("renamed 2 files");',
   ].join("\n");
+
+  test("with native tool calls, offers run_script as a tool and answers its call with the script's output", async () => {
+    writeFileSync(join(dir, "a.txt"), "old_name()\n");
+    writeFileSync(join(dir, "b.txt"), "x = old_name\n");
+    const call = { id: "s1", name: "run_script", arguments: JSON.stringify({ code: renameScript }) };
+    const { controller, state, sent } = await scriptTurn([{ content: "", toolCalls: [call] }, { content: "Done." }], {
+      native: true,
+    });
+    await controller.send("rename old_name");
+
+    expect(text("a.txt")).toBe("new_name()\n");
+    expect(text("b.txt")).toBe("x = new_name\n");
+    const bodies = sent() as unknown as { messages: unknown[]; tools: { function: { name: string } }[] }[];
+    expect(bodies[0]!.tools.map((tool) => tool.function.name)).toContain("run_script");
+    expect(bodies[1]!.messages.slice(2)).toEqual([
+      {
+        role: "assistant",
+        content: "",
+        tool_calls: [{ id: "s1", type: "function", function: { name: call.name, arguments: call.arguments } }],
+      },
+      { role: "tool", tool_call_id: "s1", content: "renamed 2 files" },
+    ]);
+    expect(state().entries.filter((entry) => entry.role === "tool" && entry.fromScript)).toHaveLength(4);
+  });
+
+  test("with native tool calls, a call with no text waits on its approval as a reply in flight", async () => {
+    writeFileSync(join(dir, "a.txt"), "old\n");
+    const call = { id: "w1", name: "write_file", arguments: JSON.stringify({ path: "a.txt", content: "new" }) };
+    const { controller, state, states } = await scriptTurn([{ content: "", toolCalls: [call] }, { content: "Done." }], {
+      native: true,
+      ask: true,
+    });
+    const turn = controller.send("change a.txt");
+    await until(state, (s) => s.approval !== undefined);
+    expect(state().entries[1]).toMatchObject({ status: "streaming", call: { name: "write_file" } });
+    controller.approve(state().approval!.id);
+    await turn;
+    expect(text("a.txt")).toBe("new\n");
+    expect(
+      states.some(
+        (s) => s.approval !== undefined && s.entries[1]?.role === "assistant" && s.entries[1].status === "waiting",
+      ),
+    ).toBe(false);
+  });
+
+  test("with native tool calls in Plan, a call to a blocked tool gets the Plan step and runs nothing", async () => {
+    writeFileSync(join(dir, "a.txt"), "old\n");
+    const call = { id: "w1", name: "write_file", arguments: JSON.stringify({ path: "a.txt", content: "new" }) };
+    const { controller, state, sent } = await scriptTurn([{ content: "", toolCalls: [call] }, { content: "Plan." }], {
+      native: true,
+      plan: true,
+    });
+    await controller.send("change a.txt");
+
+    expect(text("a.txt")).toBe("old\n");
+    expect(state().entries[2]).toEqual({
+      role: "tool",
+      name: "write_file",
+      args: {},
+      status: "error",
+      text: "write_file is not available in Plan mode.",
+    });
+    const tools = (sent()[0] as unknown as { tools: { function: { name: string } }[] }).tools;
+    expect(tools.map((tool) => tool.function.name)).not.toContain("write_file");
+    expect((sent()[1] as unknown as { messages: unknown[] }).messages.at(-1)).toEqual({
+      role: "tool",
+      tool_call_id: "w1",
+      content: "Error: write_file is not available in Plan mode.",
+    });
+  });
 
   test("records the script's calls as steps before its own, and sends the model the script's output only", async () => {
     writeFileSync(join(dir, "a.txt"), "old_name()\n");

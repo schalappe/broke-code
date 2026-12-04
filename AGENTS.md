@@ -4,8 +4,9 @@
 
 broke-code is a VS Code extension that runs a coding agent against LLM services without native tool calling. The
 author's employer runs an internal OpenAI-compatible service that rejects the `tools` request field. The model
-therefore writes each tool call in the text of its reply, and the extension parses and runs the call (ADR 0001). The
-extension ships on Open VSX and the Visual Studio Marketplace. v1 supports macOS only.
+therefore writes each tool call in the text of its reply, and the extension parses and runs the call (ADR 0001). A
+provider may opt in to native tool calls instead (ADR 0009). The extension ships on Open VSX and the Visual Studio
+Marketplace. v1 supports macOS only.
 
 Most changes touch `src/core/chatController.ts`, `src/core/protocol.ts`, `src/webview/App.tsx`, and
 `l10n/bundle.l10n.fr.json`. Read `GLOSSARY.md` for the domain terms and use them in code and docs. Read the ADRs in
@@ -72,7 +73,8 @@ actionlint                                    # run after editing a file in .git
   change `protocol.ts` first, then the host handler in `src/extension/chatView.ts`, then the webview.
 - English messages are the keys of `l10n.t`. When you add or change a UI string, add its French translation to
   `l10n/bundle.l10n.fr.json`, or `src/l10n.test.ts` fails. Keep `package.nls.json` and `package.nls.fr.json` in step.
-- Never send `tools` or read `tool_calls`, even to a provider that supports them (ADR 0001).
+- Send `tools` and read `tool_calls` only in an agent turn's request to a provider set to `"toolCalls": "native"`
+  (ADR 0009). Body tool calls stay the default, and never fall back from one protocol to the other (ADR 0001).
 - Change a tool call parsing rule only with evidence from the eval. Record the measurement in `docs/eval.md` and the
   decision in ADR 0001.
 - Providers and the other `brokeCode.*` settings are read from the user value only. A workspace `settings.json` must
@@ -117,7 +119,7 @@ actionlint                                    # run after editing a file in .git
   so credit it in `README.md` when you reuse its code or styles.
 - Never commit an API key or a private key. `src/core/tlsFixture.ts` generates the test certificates at test time.
 - Out of scope for v1, by maintainer decision: Windows and Linux, inline completion, multi-agent modes, MCP, code
-  indexing and embeddings, a browser tool, git checkpoints, native or hybrid tool calling, skill directories other
+  indexing and embeddings, a browser tool, git checkpoints, hybrid tool calling (native and body calls in one reply), skill directories other
   than `.agents`, `/clear`, `/help`, and publishing from `develop`. Ask, Auto-edit, Full access, and Plan are settings
   of one agent, not multi-agent modes.
 

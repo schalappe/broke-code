@@ -1,21 +1,24 @@
 # broke-code
 
 A VS Code chat extension that runs a coding agent against LLM services without native tool calling. The model
-writes its tool calls in the text of its reply, and the extension reads and runs them.
+writes its tool calls in the text of its reply, and the extension reads and runs them. A provider may opt in to
+native tool calls instead.
 
 ## Agent loop
 
 **Native tool call**:
-A tool call carried by the API's dedicated tool fields, outside the reply text. broke-code never uses it.
-_Avoid_: function calling, tool mode
+A tool call carried by the API's dedicated tool fields (`tools` in the request, `tool_calls` in the reply), outside
+the reply text. broke-code uses it only with a provider whose entry sets `"toolCalls": "native"` (ADR 0009); the
+loop after the call is read is the same as for a body tool call.
+_Avoid_: function calling, tool mode, agentic mode
 
 **Body tool call**:
 A tool call the model writes inside the text of its reply, in the format the harness prescribes.
 _Avoid_: simulated tool call, text tool call, fake agentic mode
 
 **Harness**:
-The loop that sends the prompt, reads body tool calls from the reply, runs the tools, and feeds the results
-back to the model.
+The loop that sends the prompt, reads the tool call from the reply (a body tool call, or a native tool call for a
+native provider), runs the tools, and feeds the results back to the model.
 _Avoid_: agent mode, simulated agentic mode, runner
 
 **Agent turn**:

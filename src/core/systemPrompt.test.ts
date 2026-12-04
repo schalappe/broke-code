@@ -225,3 +225,30 @@ describe("composeSummaryPrompt", () => {
     expect(composeSummaryPrompt([])).not.toContain("tool call");
   });
 });
+
+describe("composeSystemPrompt for a native request (ADR 0009)", () => {
+  const tools = [...TOOLS, RUN_COMMAND_TOOL];
+  const prompt = composeSystemPrompt(tools, [{ label: "AGENTS.md", text: "Use bun." }], [], undefined, true);
+
+  test("has no call format and no tool list, which the request's tools field carries", () => {
+    expect(prompt).not.toContain("# Tool calls");
+    expect(prompt).not.toContain("# Tools");
+    expect(prompt).not.toContain("<read_file>");
+    expect(prompt).not.toContain("code fence");
+  });
+
+  test("keeps the role, the format-free rules, the tool rules, and the instruction files", () => {
+    expect(prompt).toStartWith("You are a coding agent working in the user's workspace.");
+    expect(prompt).toContain("- Call at most one tool per reply.");
+    expect(prompt).toContain("- run_command runs the command with the user's shell");
+    expect(prompt).toEndWith("# Instructions from AGENTS.md\n\nUse bun.");
+  });
+
+  test("keeps the Plan paragraph in Plan mode", () => {
+    expect(composeSystemPrompt(TOOLS, [], [], "plan", true)).toContain("# Plan mode");
+  });
+
+  test("a body request's prompt is unchanged by the default", () => {
+    expect(composeSystemPrompt(tools, [], [], undefined, false)).toBe(composeSystemPrompt(tools, [], []));
+  });
+});

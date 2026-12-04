@@ -13,6 +13,9 @@
  * `--code-mode` offers `run_script` in every run (Code Mode, phase 1: the extension does not offer it). Before any run
  * the bench runs a trivial script under the exact sandbox and environment of a run's scripts (`benchScriptProblem`), and
  * exits 1 naming the cause when it cannot.
+ *
+ * `--native` plays every run with native tool calls (ADR 0009): the requests carry `tools`, the replies' `tool_calls`
+ * are read. Without it, body tool calls (ADR 0001).
  */
 
 import { rmSync } from "node:fs";
@@ -53,7 +56,8 @@ const MAX_TOOL_STEPS = 10;
  * Lines file each run's `dumpLine` is appended to, for reading failed replies and writes. `baseUrl`: `--base-url`,
  * an `http` or `https` URL, trailing slashes dropped, else the local Ollama. `withoutAskUser`: `--no-ask-user`, under
  * which `scenarios` judge `ask` on the workspace alone (`withoutAskUser` of `scenarios.ts`). `codeMode`: set by
- * `--code-mode`, every run offers `run_script`; absent without it. Throws on an unknown scenario, a base URL that is not one, and on any other flag.
+ * `--code-mode`, every run offers `run_script`; absent without it. `native`: set by `--native`, every run uses native
+ * tool calls; absent without it. Throws on an unknown scenario, a base URL that is not one, and on any other flag.
  */
 export function parseBenchArgs(args: string[]): {
   models: string[];
@@ -63,6 +67,7 @@ export function parseBenchArgs(args: string[]): {
   baseUrl: string;
   withoutAskUser: boolean;
   codeMode?: true;
+  native?: true;
 } {
   const { values } = parseArgs({
     args,
@@ -74,6 +79,7 @@ export function parseBenchArgs(args: string[]): {
       "base-url": { type: "string" },
       "no-ask-user": { type: "boolean" },
       "code-mode": { type: "boolean" },
+      native: { type: "boolean" },
     },
     strict: true,
     allowPositionals: false,
@@ -97,7 +103,11 @@ export function parseBenchArgs(args: string[]): {
   }
   const models = [...new Set(values.model ?? BENCH_MODELS)];
   const parsed = { models, scenarios, runs, dump: values.dump, baseUrl, withoutAskUser: noAskUser };
-  return values["code-mode"] === true ? { ...parsed, codeMode: true } : parsed;
+  return {
+    ...parsed,
+    ...(values["code-mode"] === true ? { codeMode: true as const } : {}),
+    ...(values.native === true ? { native: true as const } : {}),
+  };
 }
 
 /**
@@ -195,16 +205,17 @@ export function dumpLine(run: {
 
 /**
  * The target each run of `model` plays on, from the parsed command line: the bench's step limit, `ask_user` left
- * out under `--no-ask-user`, and `run_script` offered under `--code-mode`.
+ * out under `--no-ask-user`, `run_script` offered under `--code-mode`, and native tool calls under `--native`.
  */
 export function benchTarget(
-  options: { baseUrl: string; withoutAskUser: boolean; codeMode?: boolean },
+  options: { baseUrl: string; withoutAskUser: boolean; codeMode?: boolean; native?: boolean },
   model: string,
   apiKey: string | undefined,
 ): RunTarget {
   const target: RunTarget = { baseUrl: options.baseUrl, apiKey, model, maxToolSteps: MAX_TOOL_STEPS };
   if (options.withoutAskUser) target.withoutAskUser = true;
   if (options.codeMode) target.codeMode = true;
+  if (options.native) target.native = true;
   return target;
 }
 
@@ -217,10 +228,12 @@ export function startLine(options: {
   runs: number;
   withoutAskUser: boolean;
   codeMode?: boolean;
+  native?: boolean;
 }): string {
   const askUser = options.withoutAskUser ? ", ask_user not offered" : "";
   const codeMode = options.codeMode ? ", code mode (run_script offered)" : "";
-  return `broke-code eval: ${options.baseUrl}, ${options.runs} runs per scenario, step limit ${MAX_TOOL_STEPS}${askUser}${codeMode}.`;
+  const native = options.native ? ", native tool calls" : "";
+  return `broke-code eval: ${options.baseUrl}, ${options.runs} runs per scenario, step limit ${MAX_TOOL_STEPS}${askUser}${codeMode}${native}.`;
 }
 
 async function main(): Promise<number> {

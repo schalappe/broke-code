@@ -113,13 +113,33 @@ export const MIN_RATIO = 2;
  * reports (`ReportedUsage`) arrive only with the reply, after the request was sized; they only teach the ratio of the
  * next requests (ADR 0006).
  */
-export function estimateTokens(messages: readonly { content: string }[], ratio: number): number {
-  return tokensOfCharacters(charactersOf(messages), ratio);
+export function estimateTokens(
+  messages: readonly { content: string; toolCall?: { name: string; arguments: string } }[],
+  ratio: number,
+  tools?: readonly unknown[],
+): number {
+  return tokensOfCharacters(charactersOf(messages) + toolsCharacters(tools), ratio);
 }
 
-/** What the estimate counts of `messages`: the UTF-16 code units of their contents, no roles, no template tokens. */
-export function charactersOf(messages: readonly { content: string }[]): number {
-  return messages.reduce((total, message) => total + message.content.length, 0);
+/**
+ * What the estimate counts of `messages`: the UTF-16 code units of their contents and of a native call's name and
+ * arguments (ADR 0009), no roles, no ids, no template tokens.
+ */
+export function charactersOf(
+  messages: readonly { content: string; toolCall?: { name: string; arguments: string } }[],
+): number {
+  return messages.reduce(
+    (total, message) =>
+      total +
+      message.content.length +
+      (message.toolCall ? message.toolCall.name.length + message.toolCall.arguments.length : 0),
+    0,
+  );
+}
+
+/** What the estimate counts of a native request's tool definitions (ADR 0009): their JSON text; 0 for none. */
+export function toolsCharacters(tools: readonly unknown[] | undefined): number {
+  return tools && tools.length > 0 ? JSON.stringify(tools).length : 0;
 }
 
 /**

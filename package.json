@@ -267,6 +267,19 @@
               "caFile": {
                 "type": "string",
                 "markdownDescription": "%config.providers.caFile.description%"
+              },
+              "toolCalls": {
+                "type": "string",
+                "enum": [
+                  "body",
+                  "native"
+                ],
+                "default": "body",
+                "markdownDescription": "%config.providers.toolCalls.description%",
+                "markdownEnumDescriptions": [
+                  "%config.providers.toolCalls.body.description%",
+                  "%config.providers.toolCalls.native.description%"
+                ]
               }
             }
           }

@@ -52,6 +52,19 @@ const RULES = [
   "- Never wrap a tool call in a code fence or inline code: it would not run.",
 ].join("\n");
 
+/**
+ * The rules of a native request (ADR 0009): the request's `tools` field carries the tools and the call shape, so only
+ * the rules that hold whatever the format stay.
+ */
+const NATIVE_RULES = [
+  "# Rules",
+  "",
+  "- Call at most one tool per reply.",
+  "- After the call, wait for its result. It comes in the next message.",
+  "- When the task is done, answer without a tool call.",
+  "- Paths are relative to the workspace folder.",
+].join("\n");
+
 /** Rules shown only when their tool is listed. */
 const TOOL_RULES: Record<string, string> = {
   edit_file:
@@ -86,13 +99,16 @@ export function offeredTools(tools: readonly ToolSpec[], skills: readonly Skill[
  * `write_file`, `edit_file`, `run_command`, `ask_user`, and `load_skill` follow the general rules when those tools are
  * listed; `run_script` has none, its description carries its guidance alone. Without a listed skill or a file, it ends
  * after the tools. In Plan mode (`mode` `plan`) the role says the agent reads files, and the Plan paragraph follows it; without a mode, or in Ask or Auto-edit, the prompt is the same,
- * byte for byte. `tools` are listed as given: `offeredTools` leaves out those of the mode.
+ * byte for byte. `tools` are listed as given: `offeredTools` leaves out those of the mode. With `native` (ADR 0009),
+ * no call format and no tool list, which the request's `tools` field carries, and the general rules are those that do
+ * not describe the body format; the rest is the same.
  */
 export function composeSystemPrompt(
   tools: readonly ToolSpec[],
   instructions: readonly InstructionFile[],
   skills: readonly Skill[],
   mode?: Mode,
+  native = false,
 ): string {
   const toolList = [
     "# Tools",
@@ -100,11 +116,13 @@ export function composeSystemPrompt(
   ];
   const files = instructionSections(instructions);
   const rules = [
-    RULES,
+    native ? NATIVE_RULES : RULES,
     ...tools.flatMap((tool) => (Object.hasOwn(TOOL_RULES, tool.name) ? [TOOL_RULES[tool.name]] : [])),
   ];
   const role = mode === "plan" ? [PLAN_ROLE, PLAN] : [ROLE];
-  return [...role, FORMAT, rules.join("\n"), ...toolList, ...skillSection(skills), ...files].join("\n\n");
+  const format = native ? [] : [FORMAT];
+  const listed = native ? [] : toolList;
+  return [...role, ...format, rules.join("\n"), ...listed, ...skillSection(skills), ...files].join("\n\n");
 }
 
 const SUMMARY_ROLE = "You summarize a conversation between a user and a coding agent working in the user's workspace.";

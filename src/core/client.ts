@@ -1,7 +1,8 @@
 /**
  * @module client
  * Provider HTTP client: `GET {baseUrl}/models`, streaming `POST {baseUrl}/chat/completions`.
- * Never sends `tools`, never reads `tool_calls` (ADR 0001). Failures returned as typed values, never thrown.
+ * Sends `tools` and reads `tool_calls` only for a request given tool definitions, a provider's native mode (ADR 0009);
+ * otherwise never (ADR 0001). Failures returned as typed values, never thrown.
  * Asks for usage (`stream_options`) and reads the counts a reply reports; a model that refuses the field gets one
  * resend without it, remembered in `ProviderSupport`, which a completed reply's prompt tokens also teach the model's
  * characters per token. A 429 is sent again after its rate limit wait (`rateLimit`).
@@ -15,9 +16,9 @@ import * as https from "node:https";
 import type { LookupFunction } from "node:net";
 import { pipeline, Readable, Transform } from "node:stream";
 import * as zlib from "node:zlib";
-import { charactersOf } from "./limits";
+import { charactersOf, toolsCharacters } from "./limits";
 import type { Translator } from "./modelList";
-import { REPLY_MAX_LENGTH, type ReasoningEffort, type ReportedUsage } from "./protocol";
+import { type NativeToolCall, REPLY_MAX_LENGTH, type ReasoningEffort, type ReportedUsage } from "./protocol";
 import { type CutOffReason, describeProviderError, type ErrorText, type ProviderError } from "./providerError";
 import type { ProviderSupport } from "./providerSupport";
 import type { Provider } from "./providers";
@@ -32,6 +33,7 @@ import {
 } from "./rateLimit";
 import { readSseData, SseEventTooLargeError } from "./sse";
 import { certificateErrorCode, providerTrust } from "./tls";
+import type { ToolDefinition } from "./toolCalls";
 
 export type ProviderAccess = {
   provider: Provider;
@@ -51,16 +53,28 @@ export type ChatModel = {
   reasoningEffort?: ReasoningEffort;
 };
 
-/** `system`: the system prompt, sent first. Tool results go back as `user` messages, never as the `tool` role (ADR 0001). */
-export type ChatMessage = { role: "system" | "user" | "assistant"; content: string };
+/**
+ * `system`: the system prompt, sent first. A body tool call's result goes back as a `user` message (ADR 0001). In a
+ * native request (ADR 0009), an `assistant` message may carry its one `toolCall`, and a `tool` message answers it by
+ * `toolCallId`.
+ */
+export type ChatMessage =
+  | { role: "system" | "user"; content: string }
+  | { role: "assistant"; content: string; toolCall?: NativeToolCall }
+  | { role: "tool"; content: string; toolCallId: string };
 
 export type HttpRequest = { url: string; method: "GET" | "POST"; headers: Record<string, string>; body?: string };
 
 export type ModelListing = { ok: true; models: string[] } | { ok: false; error: ProviderError };
 
-/** `usage`: the counts the reply reported, when it reported valid ones. */
+/**
+ * `usage`: the counts the reply reported, when it reported valid ones. `toolCall`: for a native request, the native call
+ * of the lowest index the reply made, with an `id`; absent when it made none, and the others never reported, since one
+ * call runs per reply (ADR 0009). `truncated`: the reply ended on its output limit (`finish_reason: "length"`), so its
+ * call may be cut.
+ */
 export type ChatOutcome =
-  | { status: "done"; usage?: ReportedUsage }
+  | { status: "done"; usage?: ReportedUsage; toolCall?: NativeToolCall; truncated?: true }
   | { status: "stopped" }
   | { status: "failed"; error: ProviderError };
 
@@ -101,9 +115,10 @@ function steadyNow(): number {
 }
 
 /**
- * Build streaming chat request. Body: `model`, `messages`, `stream: true`, `reasoning_effort` when one is picked, and,
- * when `askUsage`, `stream_options: { include_usage: true }`, which asks the provider to end the stream with the
- * reply's token counts. No `tools` key, ever.
+ * Build streaming chat request. Body: `model`, `messages`, `tools` when `tools` holds any (a native request, ADR
+ * 0009), `stream: true`, `reasoning_effort` when one is picked, and, when `askUsage`, `stream_options: {
+ * include_usage: true }`, which asks the provider to end the stream with the reply's token counts. Without tools, no
+ * `tools` key and no message holds a tool call (ADR 0001).
  */
 export function buildChatRequest(
   access: ProviderAccess,
@@ -111,10 +126,12 @@ export function buildChatRequest(
   messages: ChatMessage[],
   askUsage: boolean,
   reasoningEffort?: ReasoningEffort,
+  tools?: readonly ToolDefinition[],
 ): HttpRequest {
   const body = {
     model,
-    messages: messages.map(({ role, content }) => ({ role, content })),
+    messages: messages.map(wireMessage),
+    ...(tools && tools.length > 0 ? { tools } : {}),
     stream: true,
     ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
     ...(askUsage ? { stream_options: { include_usage: true } } : {}),
@@ -124,6 +141,18 @@ export function buildChatRequest(
     method: "POST",
     headers: { ...authorization(access.apiKey), "Content-Type": "application/json", Accept: "text/event-stream" },
     body: JSON.stringify(body),
+  };
+}
+
+/** `message` as the chat completions API takes it: a native call as `tool_calls`, a result as `tool_call_id`. */
+function wireMessage(message: ChatMessage): Record<string, unknown> {
+  if (message.role === "tool") return { role: "tool", tool_call_id: message.toolCallId, content: message.content };
+  if (message.role !== "assistant" || !message.toolCall) return { role: message.role, content: message.content };
+  const { id, name, arguments: args } = message.toolCall;
+  return {
+    role: "assistant",
+    content: message.content,
+    tool_calls: [{ id, type: "function", function: { name, arguments: args } }],
   };
 }
 
@@ -156,6 +185,8 @@ async function fetchModels(access: ProviderAccess, network: NetworkOptions): Pro
 export type StreamChatOptions = {
   model: string;
   messages: ChatMessage[];
+  /** The tools of a native request (ADR 0009), sent as `tools`; absent or empty, a body request. */
+  tools?: readonly ToolDefinition[];
   /**
    * Sent as `reasoning_effort`; absent sends no field. A provider that rejects it answers with an error the user sees,
    * never retried without it: the user picked it, and Default is one click away.
@@ -223,7 +254,8 @@ export async function streamChat(access: ProviderAccess, options: StreamChatOpti
   splitter.flush();
   if (outcome.status === "failed") return { status: "failed", error: redacted(outcome.error, access.apiKey) };
   if (outcome.status === "done" && outcome.usage) {
-    options.support.learnRatio(access.provider, options.model, charactersOf(options.messages), outcome.usage.prompt);
+    const characters = charactersOf(options.messages) + toolsCharacters(options.tools);
+    options.support.learnRatio(access.provider, options.model, characters, outcome.usage.prompt);
   }
   return outcome;
 }
@@ -245,23 +277,38 @@ async function readReply(
   });
 
   let finished = false;
+  let truncated = false;
   let length = 0;
   let usage: ReportedUsage | undefined;
-  const done = (): ChatOutcome => (usage === undefined ? { status: "done" } : { status: "done", usage });
+  // [!]: Only a request that sent tools reads `tool_calls`: a body request ignores the field, malformed or not.
+  const native = options.tools !== undefined && options.tools.length > 0;
+  const calls = new ToolCallAssembly();
+  const done = (): ChatOutcome => {
+    const toolCall = calls.first();
+    return {
+      status: "done",
+      ...(usage === undefined ? {} : { usage }),
+      ...(toolCall ? { toolCall } : {}),
+      ...(truncated ? { truncated: true as const } : {}),
+    };
+  };
   try {
     for await (const data of readSseData(body)) {
       // [!]: Check before each event: buffered events (even `[DONE]`) must not override a Stop.
       if (signal.aborted) return { status: "stopped" };
       if (data === "[DONE]") return done();
-      const chunk = parseChunk(data);
+      const chunk = parseChunk(data, native);
       if (chunk.kind === "malformed") return cutOff("malformed", data);
       if (chunk.kind === "error") return cutOff("providerError", chunk.message);
       if (chunk.usage) usage = chunk.usage;
-      length += chunk.reasoning.length + chunk.content.length;
+      // [!]: Charged before anything is kept, so pieces never grow the buffer past the cap.
+      length += chunk.reasoning.length + chunk.content.length + piecesCost(chunk.toolCalls);
       if (length > REPLY_MAX_LENGTH) return cutOff("tooLarge");
+      if (!calls.add(chunk.toolCalls)) return cutOff("malformed", data);
       if (chunk.reasoning) options.onReasoning(chunk.reasoning);
       if (chunk.content) splitter.push(chunk.content);
-      if (chunk.finished) finished = true;
+      if (chunk.finishReason !== "") finished = true;
+      if (chunk.finishReason === "length") truncated = true;
     }
   } catch (error) {
     if (signal.aborted) return { status: "stopped" };
@@ -288,13 +335,13 @@ const FIELD_REFUSAL_STATUSES = new Set([400, 422]);
  * was refused; the two share one deadline, set at the first 429, which the resend without the field respects too.
  */
 async function openStream(access: ProviderAccess, options: StreamChatOptions): Promise<Sent> {
-  const { model, messages, signal, support, reasoningEffort } = options;
+  const { model, messages, signal, support, reasoningEffort, tools } = options;
   const { provider } = access;
   const budget: RateLimitBudget = { backoffs: 0 };
   const askUsage = support.usageField(provider, model) !== "refuses";
   const exchanged = await exchangeWithinRateLimit(
     access,
-    buildChatRequest(access, model, messages, askUsage, reasoningEffort),
+    buildChatRequest(access, model, messages, askUsage, reasoningEffort, tools),
     options,
     budget,
   );
@@ -319,7 +366,7 @@ async function openStream(access: ProviderAccess, options: StreamChatOptions): P
   }
   const resent = await exchangeWithinRateLimit(
     access,
-    buildChatRequest(access, model, messages, false, reasoningEffort),
+    buildChatRequest(access, model, messages, false, reasoningEffort, tools),
     options,
     budget,
   );
@@ -745,19 +792,99 @@ function authorization(apiKey: string | undefined): Record<string, string> {
   return apiKey ? { Authorization: `Bearer ${apiKey}` } : {};
 }
 
+/**
+ * One piece of a native call: `index` says which call it continues, absent when the server sent none; `arguments` is
+ * appended to the call's.
+ */
+type ToolCallDelta = { index?: number; id?: string; name?: string; arguments: string };
+
+/** What each piece costs toward the reply's size cap beyond its text, so empty pieces cannot grow the calls unbounded. */
+const PIECE_OVERHEAD = 32;
+
+/** The characters `deltas` count toward the reply's size cap: their id, name, and arguments, plus an overhead each. */
+function piecesCost(deltas: readonly ToolCallDelta[]): number {
+  return deltas.reduce(
+    (total, delta) =>
+      total + PIECE_OVERHEAD + (delta.id?.length ?? 0) + (delta.name?.length ?? 0) + delta.arguments.length,
+    0,
+  );
+}
+
+/**
+ * The native calls of one reply, put together from their streamed pieces by `index`, `arguments` appended in order.
+ * A piece with no `index` starts a new call when it names one (a server that sends each call whole), else continues
+ * the call last added to. A piece whose `id` or `name` differs from the one its call already has is a conflict: the
+ * stream is malformed rather than a call run on pieces of two.
+ */
+class ToolCallAssembly {
+  private readonly calls = new Map<number, { id?: string; name: string; arguments: string }>();
+  private latest: number | undefined;
+  private lowest = Number.POSITIVE_INFINITY;
+  private highest = -1;
+
+  /** Add the pieces of one chunk; false on a conflict. */
+  add(deltas: readonly ToolCallDelta[]): boolean {
+    for (const delta of deltas) {
+      const index = delta.index ?? (delta.name || this.latest === undefined ? this.nextIndex() : this.latest);
+      // [!]: No index after the highest one is a safe integer: refused, never a collision with an earlier call.
+      if (index === undefined) return false;
+      const call = this.calls.get(index) ?? { name: "", arguments: "" };
+      if (delta.id) {
+        if (call.id !== undefined && call.id !== delta.id) return false;
+        call.id = delta.id;
+      }
+      if (delta.name) {
+        if (call.name !== "" && call.name !== delta.name) return false;
+        call.name = delta.name;
+      }
+      call.arguments += delta.arguments;
+      this.calls.set(index, call);
+      this.latest = index;
+      this.lowest = Math.min(this.lowest, index);
+      this.highest = Math.max(this.highest, index);
+    }
+    return true;
+  }
+
+  /** The call of the lowest index, with an id: one made here when the provider sent none, so its result can name it. */
+  first(): NativeToolCall | undefined {
+    const call = this.calls.get(this.lowest);
+    if (!call) return undefined;
+    return {
+      id: call.id ?? `call_${crypto.randomUUID().replaceAll("-", "")}`,
+      name: call.name,
+      arguments: call.arguments,
+    };
+  }
+
+  /** The index after the highest one so far, `undefined` when it is past the safe integers. */
+  private nextIndex(): number | undefined {
+    return this.highest < Number.MAX_SAFE_INTEGER ? this.highest + 1 : undefined;
+  }
+}
+
 type Chunk =
-  | { kind: "delta"; reasoning: string; content: string; finished: boolean; usage?: ReportedUsage }
+  | {
+      kind: "delta";
+      reasoning: string;
+      content: string;
+      toolCalls: ToolCallDelta[];
+      /** `choice.finish_reason`, `""` while the reply goes on. */
+      finishReason: string;
+      usage?: ReportedUsage;
+    }
   | { kind: "error"; message: string }
   | { kind: "malformed" };
 
 /**
  * Validate fields read from chunk. Absent or `null` fields fine (role-only, reasoning-only, usage-only,
  * empty `choices`); present with wrong type -> malformed, never silently dropped.
- * `reasoning` = `delta.reasoning` then `delta.reasoning_content`; a server sends one or the other.
+ * `reasoning` = `delta.reasoning` then `delta.reasoning_content`; a server sends one or the other. `toolCalls`: the
+ * pieces of `delta.tool_calls` (see `parseToolCallDeltas`) when `native`; a body request never reads the field.
  * `usage` is the exception: read from any chunk, with or without choices, and ignored when it is not two counts, since
  * it is advisory and must never cut a reply off (see `reportedUsage`).
  */
-function parseChunk(data: string): Chunk {
+function parseChunk(data: string, native: boolean): Chunk {
   let value: unknown;
   try {
     value = JSON.parse(data);
@@ -769,7 +896,14 @@ function parseChunk(data: string): Chunk {
     return { kind: "error", message: errorMessage(value.error) ?? JSON.stringify(value.error) };
 
   const usage = reportedUsage(value.usage);
-  const empty: Chunk = { kind: "delta", reasoning: "", content: "", finished: false, ...(usage ? { usage } : {}) };
+  const empty: Chunk = {
+    kind: "delta",
+    reasoning: "",
+    content: "",
+    toolCalls: [],
+    finishReason: "",
+    ...(usage ? { usage } : {}),
+  };
   if (isAbsent(value.choices)) return empty;
   if (!Array.isArray(value.choices)) return { kind: "malformed" };
   const choice: unknown = value.choices[0];
@@ -783,7 +917,42 @@ function parseChunk(data: string): Chunk {
   );
   if (!fields.every((field) => typeof field === "string")) return { kind: "malformed" };
   const [content, reasoning, reasoningContent, finishReason] = fields as string[];
-  return { ...empty, reasoning: reasoning! + reasoningContent!, content: content!, finished: finishReason !== "" };
+  const toolCalls = native ? parseToolCallDeltas(delta.tool_calls) : [];
+  if (!toolCalls) return { kind: "malformed" };
+  return {
+    ...empty,
+    reasoning: reasoning! + reasoningContent!,
+    content: content!,
+    toolCalls,
+    finishReason: finishReason!,
+  };
+}
+
+/**
+ * The pieces of a chunk's `delta.tool_calls`, `undefined` when malformed. Absent or `null` is none. Each piece is an
+ * object whose `index`, when present, is a non-negative safe integer; its `id`, `function.name`, and
+ * `function.arguments`, when present, are strings.
+ */
+function parseToolCallDeltas(raw: unknown): ToolCallDelta[] | undefined {
+  if (isAbsent(raw)) return [];
+  if (!Array.isArray(raw)) return undefined;
+  const deltas: ToolCallDelta[] = [];
+  for (const piece of raw) {
+    if (!isRecord(piece)) return undefined;
+    const index = isAbsent(piece.index) ? undefined : piece.index;
+    if (index !== undefined && !isCount(index)) return undefined;
+    const fn = isAbsent(piece.function) ? {} : piece.function;
+    if (!isRecord(fn)) return undefined;
+    const [id, name, args] = [piece.id, fn.name, fn.arguments].map((field) => (isAbsent(field) ? "" : field));
+    if (typeof id !== "string" || typeof name !== "string" || typeof args !== "string") return undefined;
+    deltas.push({
+      ...(index === undefined ? {} : { index }),
+      ...(id ? { id } : {}),
+      ...(name ? { name } : {}),
+      arguments: args,
+    });
+  }
+  return deltas;
 }
 
 /** `prompt_tokens` and `completion_tokens` of a chunk's `usage` when both are non-negative safe integers. */

@@ -9,6 +9,7 @@ import type { LineRange, MentionResult, MentionStatus } from "./mentions";
 import type {
   ChatEntry,
   HaltReason,
+  NativeToolCall,
   ReplyCall,
   ReplyStatus,
   StepApproval,
@@ -256,6 +257,8 @@ function parseEntry(raw: unknown): StoredEntry | undefined {
     const malformedCall =
       raw.malformedCall === undefined ? undefined : parseTextRange(raw.malformedCall, raw.content.length);
     if (raw.malformedCall !== undefined && !malformedCall) return undefined;
+    const toolCall = raw.toolCall === undefined ? undefined : parseNativeToolCall(raw.toolCall);
+    if (raw.toolCall !== undefined && !toolCall) return undefined;
     const halted = raw.status === "halted";
     if (halted !== HALT_REASONS.includes(raw.haltReason as HaltReason)) return undefined;
     if (!halted && raw.haltReason !== undefined) return undefined;
@@ -271,6 +274,7 @@ function parseEntry(raw: unknown): StoredEntry | undefined {
       ...(error ? { error } : {}),
       ...(call ? { call } : {}),
       ...(malformedCall ? { malformedCall } : {}),
+      ...(toolCall ? { toolCall } : {}),
       ...(halted ? { haltReason: raw.haltReason as HaltReason } : {}),
       ...(raw.summary === true ? { summary: true } : {}),
     };
@@ -312,6 +316,14 @@ function parseCall(raw: unknown, length: number): ReplyCall | undefined {
   if (!isObject(raw) || !isString(raw.name) || !isStringRecord(raw.args)) return undefined;
   const range = parseTextRange(raw, length);
   return range && { name: raw.name, args: { ...raw.args }, ...range };
+}
+
+/** A native call as recorded (ADR 0009): three strings, the id not empty. */
+function parseNativeToolCall(raw: unknown): NativeToolCall | undefined {
+  if (!isObject(raw) || !isString(raw.id) || raw.id === "" || !isString(raw.name) || !isString(raw.arguments)) {
+    return undefined;
+  }
+  return { id: raw.id, name: raw.name, arguments: raw.arguments };
 }
 
 /** A range inside an answer of `length` code units: `start` up to `end`, neither outside it. */
