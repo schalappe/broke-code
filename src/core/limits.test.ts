@@ -119,6 +119,14 @@ describe("estimateTokens", () => {
   test("is exact in tenths: 69 characters at 2.3 are 30 tokens", () => {
     expect(estimateTokens([message("a".repeat(69))], 2.3)).toBe(30);
   });
+
+  test("counts a native call's name and arguments, and the JSON text of the tool definitions (ADR 0009)", () => {
+    const call = { content: "", toolCall: { name: "abcd", arguments: "e".repeat(12) } };
+    expect(estimateTokens([call], 4)).toBe(4);
+    const tools = [{ name: "x" }];
+    expect(estimateTokens([], 4, tools)).toBe(Math.ceil(JSON.stringify(tools).length / 4));
+    expect(estimateTokens([message("abcd")], 4, [])).toBe(1);
+  });
 });
 
 describe("largestFittingCharacters", () => {

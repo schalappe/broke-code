@@ -152,7 +152,9 @@ This file describes `bun run eval`: what it runs, its sandbox, its scenarios, it
   started with `--max-model-len 32768` (#58), its key read from `BENCH_API_KEY`, never a flag; `--no-ask-user` leaves
   `ask_user` out of every run's tools and system prompt and judges `ask` on the workspace alone, the baseline that
   shows what the tool changes (its start line then says `ask_user not offered`); `--code-mode` offers `run_script` in
-  every run (below; its start line then says `code mode (run_script offered)`); `--dump <file>` appends each run's entries (tool steps with their call's arguments), verdict,
+  every run (below; its start line then says `code mode (run_script offered)`); `--native` plays every run with native
+  tool calls (ADR 0009): the requests carry `tools` and the replies' `tool_calls` are read (its start line then says
+  `native tool calls`), so the two protocols compare on the same scenarios; no native run is measured yet; `--dump <file>` appends each run's entries (tool steps with their call's arguments), verdict,
   `planned` (each change handed to the applier, in call order: tool, path, `before` (`null` for a new file), `after`,
   and the applier's status), and `changes` (each entry that differs from the fixture after the run, with its text,
   `{ symlink }`, or `{ special }`, `null` when removed) as JSON Lines, to read the

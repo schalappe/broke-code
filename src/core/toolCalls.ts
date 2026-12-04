@@ -39,7 +39,8 @@ const CLOSING_TAG = /<\/([a-z][a-z0-9_]*)>/g;
 const ARG_OPENING_TAG = /<([a-z][a-z0-9_]*)>/y;
 const WHITESPACE = /\s*/y;
 const EXCERPT_LENGTH = 40;
-const EMPTY_REPLY = "Your reply was empty. Call a tool, or write your answer to the user.";
+/** The malformed-call message of an empty answer: no final answer, and no call either. */
+export const EMPTY_REPLY = "Your reply was empty. Call a tool, or write your answer to the user.";
 
 /** The shape of any call, with placeholder names: for the system prompt and when the tool is unknown. */
 export const GENERIC_CALL_SHAPE = "<tool_name>\n<argument_name>value</argument_name>\n</tool_name>";
@@ -210,8 +211,7 @@ export function replyCut(answer: string, tools: readonly ToolSpec[], from: numbe
  */
 export function describeTool(tool: ToolSpec): string {
   const shape = [`<${tool.name}>`, ...tool.args.map((arg) => `<${arg.name}>…</${arg.name}>`), `</${tool.name}>`];
-  const args = tool.args.map((arg) => `- ${arg.name} (${arg.required ? "required" : "optional"}): ${arg.description}`);
-  return [...shape, ...args].join("\n");
+  return [...shape, describeArgs(tool)].filter((line) => line !== "").join("\n");
 }
 
 /**
@@ -371,4 +371,125 @@ function malformed(problem: string, tool: ToolSpec, start: number, end: number):
 function excerpt(text: string): string {
   const line = text.split("\n")[0]!.trimEnd();
   return line.length > EXCERPT_LENGTH ? `${line.slice(0, EXCERPT_LENGTH)}…` : line;
+}
+
+/**
+ * A tool as a native request declares it in `tools` (ADR 0009): a function whose parameters are an object of string
+ * properties, one per argument with its description, the required ones listed, no other property.
+ */
+export type ToolDefinition = {
+  type: "function";
+  function: {
+    name: string;
+    description: string;
+    parameters: {
+      type: "object";
+      properties: Record<string, { type: "string"; description: string }>;
+      required: string[];
+      additionalProperties: false;
+    };
+  };
+};
+
+/** The `tools` of a native request offering `tools`, in their order. */
+export function toolDefinitions(tools: readonly ToolSpec[]): ToolDefinition[] {
+  return tools.map((tool) => ({
+    type: "function",
+    function: {
+      name: tool.name,
+      description: tool.description,
+      parameters: {
+        type: "object",
+        properties: Object.fromEntries(
+          tool.args.map((arg) => [arg.name, { type: "string" as const, description: arg.description }]),
+        ),
+        required: tool.args.filter((arg) => arg.required).map((arg) => arg.name),
+        additionalProperties: false,
+      },
+    },
+  }));
+}
+
+/**
+ * A native call read against `tools` (ADR 0009): its tool and argument values, or a message for the model. `name`:
+ * the call's tool name, or `unknown` when it names none.
+ */
+export type ReadNativeCall =
+  | { kind: "call"; name: string; args: Record<string, string> }
+  | { kind: "malformed"; name: string; message: string };
+
+/**
+ * Read the native call `name(argumentsText)` against `tools`. The arguments are a JSON object, or empty text for none.
+ * A string value is taken as is; a safe integer only for a `oneLine` argument (a model may send `start_line` as a
+ * number), as its decimal text. Any other value is refused: `write_file`'s content `false` must never become text.
+ * Malformed: a name that is no tool of `tools`, arguments that are no JSON object, a value of another type, an
+ * unknown argument, or a missing required one.
+ */
+export function readNativeCall(name: string, argumentsText: string, tools: readonly ToolSpec[]): ReadNativeCall {
+  const tool = tools.find((tool) => tool.name === name);
+  if (!tool) {
+    const known = tools.map((tool) => tool.name).join(", ");
+    const named = name === "" ? "Your tool call names no tool." : `${name} is not a known tool.`;
+    return { kind: "malformed", name: toolTagName(name), message: `${named} The known tools are: ${known}.` };
+  }
+  const problem = (text: string): ReadNativeCall => ({
+    kind: "malformed",
+    name,
+    message: `${text}\nThe arguments of ${name}, as a JSON object of strings:\n${describeArgs(tool)}`,
+  });
+  let value: unknown;
+  try {
+    value = argumentsText.trim() === "" ? {} : JSON.parse(argumentsText);
+  } catch {
+    return problem(`The arguments of your ${name} call are not valid JSON.`);
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return problem(`The arguments of your ${name} call are not a JSON object.`);
+  }
+  const args: Record<string, string> = {};
+  for (const [key, raw] of Object.entries(value)) {
+    const arg = tool.args.find((arg) => arg.name === key);
+    if (!arg) return problem(`${name} has no argument ${key}.`);
+    if (typeof raw === "string") args[key] = raw;
+    else if (arg.oneLine && Number.isSafeInteger(raw)) args[key] = String(raw);
+    else return problem(`The ${key} argument of your ${name} call is not a string.`);
+  }
+  const missing = tool.args.filter((arg) => arg.required && !Object.hasOwn(args, arg.name)).map((arg) => arg.name);
+  if (missing.length > 0) {
+    return problem(`${name} is missing the required argument${missing.length > 1 ? "s" : ""} ${missing.join(", ")}.`);
+  }
+  return { kind: "call", name, args };
+}
+
+/**
+ * `name` when it fits the body tag pattern (`[a-z][a-z0-9_]*`), else `unknown`: a native call may name anything, and a
+ * step's name goes inside a quoted `tool` attribute and a body call's tag (ADR 0009).
+ */
+export function toolTagName(name: string): string {
+  return /^[a-z][a-z0-9_]*$/.test(name) ? name : "unknown";
+}
+
+/**
+ * Whether `name` is a function name the chat completions API takes (`[a-zA-Z0-9_-]`, 1 to 64 characters): a native
+ * call is replayed in the history only under such a name, or a strict server would refuse the next request.
+ */
+export function isWireToolName(name: string): boolean {
+  return /^[a-zA-Z0-9_-]{1,64}$/.test(name);
+}
+
+/** Each argument of `tool`, with whether it is required and its description, one per line. */
+function describeArgs(tool: ToolSpec): string {
+  return tool.args
+    .map((arg) => `- ${arg.name} (${arg.required ? "required" : "optional"}): ${arg.description}`)
+    .join("\n");
+}
+
+/**
+ * The body call block of a native call, for a request that carries no `tools` (ADR 0009): one child tag per argument,
+ * in the order given. The model reads it as its own call, never the parser.
+ */
+export function bodyCallBlock(name: string, args: Readonly<Record<string, string>>): string {
+  return [`<${name}>`, ...Object.entries(args).map(([arg, value]) => `<${arg}>${value}</${arg}>`), `</${name}>`].join(
+    "\n",
+  );
 }

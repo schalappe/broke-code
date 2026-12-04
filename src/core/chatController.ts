@@ -52,6 +52,7 @@ import {
   isReplying,
   MAX_QUEUED_MESSAGES,
   type Mode,
+  type NativeToolCall,
   type ReasoningEffort,
   type ReplyStatus,
   type ReportedUsage,
@@ -77,7 +78,17 @@ import {
   PLAN_BLOCKED_TOOLS,
   type Skill,
 } from "./systemPrompt";
-import { type ParsedReply, parseToolCall, replyCut, type ToolSpec } from "./toolCalls";
+import {
+  EMPTY_REPLY,
+  type ParsedReply,
+  parseToolCall,
+  readNativeCall,
+  replyCut,
+  type ToolDefinition,
+  type ToolSpec,
+  toolDefinitions,
+  toolTagName,
+} from "./toolCalls";
 import { stopped, type ToolCall, type ToolResult } from "./tools";
 import { realWorkspaceRoots, type WorkspaceRoot } from "./workspaceFiles";
 
@@ -435,10 +446,13 @@ export class ChatController {
   /** Plan is on in this workspace: restored from the workspace memento, winning over the setting while on. */
   private plan: boolean;
   /**
-   * System prompt the usage display counts, for every conversation shown: the last one a send composed, since the
-   * instruction files are the workspace's, not a conversation's; before the first send, the one without them.
+   * What the last send composed its prompt from, which the usage display counts for every conversation shown, since
+   * the instruction files and skills are the workspace's, not a conversation's; before the first send, the tools
+   * without them. The display composes it for the selected provider's protocol (`requestShape`), not the last send's.
    */
-  private systemPrompt: string;
+  private promptParts: PromptParts;
+  /** The last `requestShape`, kept while its parts and protocol hold: the display asks for it at each delta. */
+  private shape: (RequestShape & { parts: PromptParts; native: boolean }) | undefined;
   /** Instruction files the usage display's summary request counts: the last ones a send or `/compact` read. */
   private instructionFiles: readonly InstructionFile[] = [];
 
@@ -474,7 +488,7 @@ export class ChatController {
     this.codeMode = ports.codeMode;
     this.plan = this.workspaceState.get<unknown>(PLAN_KEY) === true;
     // [>]: Instruction files and skills are read only at a send, never just to refresh the display.
-    this.systemPrompt = composeSystemPrompt(offeredTools(this.tools.tools, []), [], []);
+    this.promptParts = { tools: offeredTools(this.tools.tools, []), instructions: [], skills: [], mode: undefined };
     this.conversation = this.freshConversation();
     this.state = {
       providers: [],
@@ -1074,8 +1088,10 @@ export class ChatController {
         scriptEnv,
         blocked: this.scriptBlocked(mode),
       };
-      const system = composeSystemPrompt(tools, instructions, discovery.skills, mode);
-      this.systemPrompt = system;
+      // [!]: Read once per send, like the tools: a native provider's requests carry them as `tools` (ADR 0009).
+      const native = provider.nativeToolCalls === true;
+      this.promptParts = { tools, instructions, skills: discovery.skills, mode };
+      const { system, definitions } = this.requestShape(native);
       this.instructionFiles = instructions;
       // [>]: The display counts the instruction files and skills now, not at the first reply delta.
       this.emit();
@@ -1085,9 +1101,9 @@ export class ChatController {
       for (;;) {
         // [!]: Read at each request, never once per turn: a reply that taught a lower ratio sizes the next request.
         const ratio = this.providerSupport.ratio(provider, model);
-        const { messages } = this.requestMessages(conversation, { system, contextSize, ratio });
+        const { messages } = this.requestMessages(conversation, { system, contextSize, ratio, tools: definitions });
         // [>]: Never a provider error: no request goes. The reply that would have carried it ends halted.
-        if (fillsContext(estimateTokens(messages, ratio), contextSize)) {
+        if (fillsContext(estimateTokens(messages, ratio, definitions), contextSize)) {
           if (!autoCompact || compacted) return settle("halted", "contextFull");
           const summary = this.summaryMessages(conversation.entries, instructions);
           if (fillsContext(estimateTokens(summary, ratio), contextSize)) return settle("halted", "contextFull");
@@ -1098,7 +1114,7 @@ export class ChatController {
           run.reply = summaryEntry;
           conversation.entries.push(run.reply);
           this.emit();
-          const ended = await this.stream(access, model, summary, [], conversation, run.reply, signal);
+          const ended = await this.stream(access, model, summary, undefined, conversation, run.reply, signal);
           if (!ended) return settle("stopped");
           if (ended.status === "failed") run.reply.error = ended.error;
           if (ended.status !== "done") return settle(ended.status);
@@ -1114,13 +1130,22 @@ export class ChatController {
           continue;
         }
         compacted = false;
-        const outcome = await this.stream(access, model, messages, tools, conversation, run.reply, signal);
+        const streamed: StreamedTools = native ? { native: definitions! } : { body: tools };
+        const outcome = await this.stream(access, model, messages, streamed, conversation, run.reply, signal);
         if (!outcome) return settle("stopped");
         if (outcome.status === "failed") run.reply.error = outcome.error;
         if (outcome.status !== "done") return settle(outcome.status);
 
-        // [!]: The parser reads the answer only, never the reasoning.
-        const parsed = parseToolCall(run.reply.content, tools);
+        // [!]: The parser reads the answer only, never the reasoning. A native reply's calls are never in its answer.
+        let parsed: ReplyReading;
+        if (native) {
+          // [>]: One call per reply: the others are dropped here, before the record, the chat, or the history.
+          const call = outcome.toolCall;
+          if (call) run.reply.toolCall = call;
+          parsed = readNativeReply(run.reply.content, call, outcome.truncated === true, tools, mode);
+        } else {
+          parsed = readBodyReply(run.reply.content, tools, mode);
+        }
         if (parsed.kind === "none") return settle("done");
         // [!]: Taken before the call runs, so a script's calls count after the script's own step, against what is
         // left. Never refused here: the turn halts below as soon as the count reaches its limit.
@@ -1134,6 +1159,8 @@ export class ChatController {
           // [>]: The reply stays `streaming` while its call runs, so the turn reads as in flight and a crash meanwhile
           // brings it back stopped.
           run.reply.call = { name, args, start, end };
+          // [>]: A native call with no text streamed none of its own: the reply is in flight from here on all the same.
+          run.reply.status = "streaming";
           // [>]: A tool that asks runs only once its approval is accepted (`askApproval`), never as its call shows. A
           // script runs at once; each call it makes that asks waits on its own approval.
           this.state.callRunning = !tools.find((tool) => tool.name === name)?.asks;
@@ -1155,8 +1182,8 @@ export class ChatController {
           if (!ran) return settle("stopped");
           step = ran.step;
           malformedInARow = 0;
-        } else if (mode === "plan" && planBlocked(run.reply.content, parsed)) {
-          const name = malformedToolName(run.reply.content, parsed);
+        } else if (parsed.kind === "blocked") {
+          const { name } = parsed;
           // [>]: An ordinary tool step, like a rejection: it counts toward the step limit and resets the malformed
           // count. Nothing is planned and no approval opens. What follows the block is dropped, as after a call.
           run.reply.content = run.reply.content.slice(0, parsed.end);
@@ -1167,13 +1194,7 @@ export class ChatController {
           // as true on the next request.
           if (parsed.forged) run.reply.content = run.reply.content.slice(0, parsed.start);
           else if (parsed.end > parsed.start) run.reply.malformedCall = { start: parsed.start, end: parsed.end };
-          step = {
-            role: "tool",
-            name: malformedToolName(run.reply.content, parsed),
-            args: {},
-            status: "malformed",
-            text: parsed.message,
-          };
+          step = { role: "tool", name: parsed.name, args: {}, status: "malformed", text: parsed.message };
           malformedInARow += 1;
         }
         conversation.entries.push(step);
@@ -1375,7 +1396,7 @@ export class ChatController {
     access: ProviderAccess,
     model: string,
     messages: ChatMessage[],
-    tools: readonly ToolSpec[],
+    tools: StreamedTools | undefined,
     conversation: Conversation,
     reply: ChatEntry & { role: "assistant" },
     signal: AbortSignal,
@@ -1399,8 +1420,8 @@ export class ChatController {
           scanned = 0;
         }
       }
-      if (field === "content") {
-        const found = replyCut(reply.content, tools, scanned);
+      if (field === "content" && tools && "body" in tools) {
+        const found = replyCut(reply.content, tools.body, scanned);
         scanned = found.scanned;
         if (found.cut !== undefined) {
           reply.content = reply.content.slice(0, found.cut);
@@ -1415,6 +1436,7 @@ export class ChatController {
         model,
         messages,
         reasoningEffort: this.state.reasoningEffort,
+        ...(tools && "native" in tools ? { tools: tools.native } : {}),
         signal: AbortSignal.any([signal, cut.signal]),
         support: this.providerSupport,
         onContent: delta("content"),
@@ -1486,7 +1508,7 @@ export class ChatController {
       const ratio = this.providerSupport.ratio(provider, model);
       if (fillsContext(estimateTokens(messages, ratio), contextSize)) return settle("halted", "contextFull");
       // [!]: No tools: the answer is never parsed for a call, so a call-shaped block in it runs nothing.
-      const outcome = await this.stream(access, model, messages, [], conversation, reply, signal);
+      const outcome = await this.stream(access, model, messages, undefined, conversation, reply, signal);
       if (!outcome) return settle("stopped");
       if (outcome.status === "failed") reply.error = outcome.error;
       return settle(outcome.status);
@@ -2179,6 +2201,20 @@ export class ChatController {
     return { messages: [{ role: "system", content: budget.system }, ...history.messages], leftOut: history.leftOut };
   }
 
+  /**
+   * The system prompt and, for a native provider, the `tools` of a request built from `promptParts` (ADR 0009);
+   * composed again only when the parts or the protocol changed.
+   */
+  private requestShape(native: boolean): RequestShape {
+    const kept = this.shape;
+    if (kept && kept.parts === this.promptParts && kept.native === native) return kept;
+    const { tools, instructions, skills, mode } = this.promptParts;
+    const system = composeSystemPrompt(tools, instructions, skills, mode, native);
+    const definitions = native ? toolDefinitions(tools) : undefined;
+    this.shape = { system, definitions, parts: this.promptParts, native };
+    return this.shape;
+  }
+
   /** Characters per token of `model` of `provider` (`ProviderSupport.ratio`); 4 without both. */
   private ratioOf(provider: Provider | undefined, model: string | undefined): number {
     return provider && model ? this.providerSupport.ratio(provider, model) : DEFAULT_RATIO;
@@ -2222,9 +2258,10 @@ export class ChatController {
   private contextUsage(provider: Provider | undefined, model: string | undefined): ContextUsage {
     const context = contextOf(this.limits, model);
     const ratio = this.ratioOf(provider, model);
-    const budget = { system: this.systemPrompt, contextSize: context.size, ratio };
+    const { system, definitions } = this.requestShape(provider?.nativeToolCalls === true);
+    const budget = { system, contextSize: context.size, ratio, tools: definitions };
     const { messages, leftOut } = this.requestMessages(this.conversation, budget);
-    const used = estimateTokens(messages, ratio);
+    const used = estimateTokens(messages, ratio, definitions);
     const full = fillsContext(used, context.size) ? this.fullContextOutcome(context.size, ratio) : undefined;
     return {
       used,
@@ -2314,20 +2351,78 @@ function loadedSkillRoots(entries: readonly ChatEntry[], discovered: readonly Sk
 }
 
 /**
+ * What a reply's request offered as tools, which decides how its reply is read (ADR 0009): `body`, the tools whose body
+ * calls the stream's cut scans for (`replyCut`); `native`, the definitions the request carries as `tools`. Absent for
+ * a request that offers none, the summary's.
+ */
+type StreamedTools = { body: readonly ToolSpec[] } | { native: readonly ToolDefinition[] };
+
+/** What a turn composes its requests' prompt from: the tools it offers, the instruction files, the skills, the mode. */
+type PromptParts = {
+  tools: readonly ToolSpec[];
+  instructions: readonly InstructionFile[];
+  skills: readonly Skill[];
+  mode: Mode | undefined;
+};
+
+/** A request's system prompt, and its `tools` when native. */
+type RequestShape = { system: string; definitions: readonly ToolDefinition[] | undefined };
+
+/**
+ * What a turn does with a reply: `none`, its final answer; `call`, the call to run, its block at `start`-`end` of the
+ * answer (empty at the end for a native call); `blocked`, a call to a tool Plan leaves out, its block ending at `end`;
+ * `malformed`, a message for the model, `name` the step's tool name. `forged`: as in `ParsedReply`.
+ */
+type ReplyReading =
+  | { kind: "none" }
+  | { kind: "call"; name: string; args: Record<string, string>; start: number; end: number }
+  | { kind: "blocked"; name: string; end: number }
+  | { kind: "malformed"; name: string; message: string; start: number; end: number; forged?: true };
+
+/** A body reply's `answer` read against `tools` (ADR 0001). */
+function readBodyReply(answer: string, tools: readonly ToolSpec[], mode: Mode | undefined): ReplyReading {
+  const parsed = parseToolCall(answer, tools);
+  if (parsed.kind !== "malformed") return parsed;
+  // [!]: A forged result is no call: never named after the `<tool_result>` tag it may open with.
+  const name = parsed.forged ? "unknown" : malformedToolName(answer, parsed);
+  if (mode === "plan" && PLAN_BLOCKED_TOOLS.includes(name)) return { kind: "blocked", name, end: parsed.end };
+  return { ...parsed, name };
+}
+
+/**
+ * A native reply read against `tools` (ADR 0009): its answer and its first call. A call is checked before the empty
+ * answer rule, a cut-off reply's call never runs, and a Plan-blocked tool gets the Plan step before any other check.
+ */
+function readNativeReply(
+  answer: string,
+  call: NativeToolCall | undefined,
+  truncated: boolean,
+  tools: readonly ToolSpec[],
+  mode: Mode | undefined,
+): ReplyReading {
+  const end = answer.length;
+  if (!call) {
+    if (answer.trim() !== "") return { kind: "none" };
+    return { kind: "malformed", name: "unknown", message: EMPTY_REPLY, start: 0, end: 0 };
+  }
+  const name = toolTagName(call.name);
+  if (truncated) {
+    const message = `Your ${name} call was cut off at your output limit, so it did not run. Make it smaller, such as a write split into edits.`;
+    return { kind: "malformed", name, message, start: end, end };
+  }
+  if (mode === "plan" && PLAN_BLOCKED_TOOLS.includes(call.name)) return { kind: "blocked", name, end };
+  const read = readNativeCall(call.name, call.arguments, tools);
+  if (read.kind === "call") return { ...read, start: end, end };
+  return { kind: "malformed", name, message: read.message, start: end, end };
+}
+
+/**
  * The tag name a malformed block of `answer` opens with, a known tool or not, or `unknown` when none can be read.
  * [!]: The name matches the parser's tag pattern (`[a-z][a-z0-9_]*`), so it is safe inside the quoted `tool`
  * attribute; any other text gives `unknown`.
  */
 function malformedToolName(answer: string, parsed: ParsedReply & { kind: "malformed" }): string {
   return /^<([a-z][a-z0-9_]*)>/.exec(answer.slice(parsed.start))?.[1] ?? "unknown";
-}
-
-/**
- * Whether a malformed block of a Plan turn's `answer` is a call to a tool Plan leaves out. The parser reads against the
- * offered tools, so such a closed block is "not a known tool"; a block of a tool Plan offers never names one of these.
- */
-function planBlocked(answer: string, parsed: ParsedReply & { kind: "malformed" }): boolean {
-  return PLAN_BLOCKED_TOOLS.includes(malformedToolName(answer, parsed));
 }
 
 /**

@@ -17,6 +17,8 @@ import {
 } from "./history";
 import { estimateTokens, fillsContext } from "./limits";
 import type { ChatEntry, ReplyStatus, ToolStepStatus } from "./protocol";
+import { toolDefinitions } from "./toolCalls";
+import { READ_TOOLS } from "./tools";
 
 const user = (content: string): ChatEntry => ({ role: "user", content, mentions: [] });
 const answer = (content: string): ChatEntry => ({ role: "assistant", reasoning: "Plan.", content, status: "done" });
@@ -1033,6 +1035,180 @@ describe("innerStepTrace", () => {
         "run_script",
         "error",
       ),
+    });
+  });
+});
+
+describe("native tool calls (ADR 0009)", () => {
+  const definitions = toolDefinitions(READ_TOOLS);
+  const native = { ...roomy, tools: definitions };
+  const args = '{"path":"a.ts"}';
+  /** A reply to a native request: `content`, then its call `id`, read as `read_file` of a.ts unless `read` is false. */
+  const called = (
+    id: string,
+    { content = "", status = "done", read = true, name = "read_file", raw = args } = {},
+  ): ChatEntry => ({
+    role: "assistant",
+    reasoning: "",
+    content,
+    status: status as ReplyStatus,
+    toolCall: { id, name, arguments: raw },
+    ...(read ? { call: { name, args: { path: "a.ts" }, start: content.length, end: content.length } } : {}),
+  });
+  const pair = (id: string, content = ""): ChatMessage => ({
+    role: "assistant",
+    content,
+    toolCall: { id, name: "read_file", arguments: args },
+  });
+
+  test("a native request sends a call with its reply, and its step as a tool message naming the call", () => {
+    const entries = [user("go"), called("c1", { content: "Reading." }), step("text of a"), answer("Done.")];
+    expect(toHistory(entries, typed, native).messages).toEqual([
+      { role: "user", content: "go" },
+      pair("c1", "Reading."),
+      { role: "tool", content: "text of a", toolCallId: "c1" },
+      { role: "assistant", content: "Done." },
+    ]);
+  });
+
+  test("a failed or malformed step goes with Error: before it, and an undone one with its line", () => {
+    const failed = toHistory([user("go"), called("c1"), step("not found", "read_file", "error")], typed, native);
+    expect(failed.messages.at(-1)).toEqual({ role: "tool", content: "Error: not found", toolCallId: "c1" });
+    const undone = toHistory([user("go"), called("c1"), undoneStep("wrote a.ts", "write_file")], typed, native);
+    expect(undone.messages.at(-1)!.content).toBe("wrote a.ts\nThe user undid this change afterwards.");
+  });
+
+  test("a repeated id is renamed alike on the call and its result", () => {
+    const entries = [user("a"), called("x"), step("one"), answer("A."), user("b"), called("x"), step("two")];
+    const messages = toHistory(entries, typed, native).messages;
+    expect(messages.filter((message) => message.role === "tool")).toEqual([
+      { role: "tool", content: "one", toolCallId: "x" },
+      { role: "tool", content: "two", toolCallId: "x_2" },
+    ]);
+    expect(messages[5]).toEqual(pair("x_2"));
+  });
+
+  test("a call with no step after it gets a result saying none was recorded, never stored", () => {
+    const entries = [user("go"), called("c1", { status: "stopped" }), user("go on")];
+    expect(toHistory(entries, typed, native).messages).toEqual([
+      { role: "user", content: "go" },
+      pair("c1"),
+      {
+        role: "tool",
+        content:
+          "Error: read_file: no result was recorded for this call, which may have run all the same. Check the current state before you repeat it.",
+        toolCallId: "c1",
+      },
+      { role: "user", content: "go on" },
+    ]);
+    expect(entries).toHaveLength(3);
+  });
+
+  test("a script stopped before its own step gets the stopped script's result, its calls listed", () => {
+    const script = called("s1", { name: "run_script", raw: '{"code":"x"}', read: false, status: "stopped" });
+    const entries = [user("go"), script, inner("read_file", { path: "a.ts" })];
+    const last = toHistory(entries, typed, native).messages.at(-1)!;
+    expect(last).toEqual({
+      role: "tool",
+      content:
+        "Error: run_script: the script was stopped before it finished, after these tool calls:\nread_file a.ts: ok",
+      toolCallId: "s1",
+    });
+  });
+
+  test("a script's group goes as one tool message, its inner steps never sent", () => {
+    const script = called("s1", { name: "run_script", raw: '{"code":"x"}', read: false });
+    const entries = [
+      user("go"),
+      script,
+      inner("edit_file", { path: "a.ts", undone: true }),
+      step("printed", "run_script"),
+      answer("Done."),
+    ];
+    const messages = toHistory(entries, typed, native).messages;
+    expect(messages[2]).toEqual({
+      role: "tool",
+      content: "printed\nThe user undid this change afterwards: edit_file a.ts",
+      toolCallId: "s1",
+    });
+    expect(messages).toHaveLength(4);
+  });
+
+  test("arguments that are no JSON object go as {}", () => {
+    const entries = [user("go"), called("c1", { raw: '{"path":', read: false }), step("bad", "read_file", "malformed")];
+    expect(toHistory(entries, typed, native).messages[1]).toEqual({
+      role: "assistant",
+      content: "",
+      toolCall: { id: "c1", name: "read_file", arguments: "{}" },
+    });
+  });
+
+  test("a call whose name the API would refuse goes as its content alone, its step as a user message", () => {
+    for (const name of ["", "read file", "x".repeat(65)]) {
+      const reply = called("c1", { name, content: "Hm.", raw: "{}", read: false });
+      const entries = [user("go"), reply, step("no tool", "unknown", "malformed")];
+      expect(toHistory(entries, typed, native).messages.slice(1)).toEqual([
+        { role: "assistant", content: "Hm." },
+        { role: "user", content: wrapped("no tool", "unknown", "error") },
+      ]);
+    }
+  });
+
+  test("a body request writes a call that names no tool inside an unknown tag", () => {
+    const nameless = called("c1", { name: "", raw: "{}", read: false });
+    const entries = [user("go"), nameless, step("no tool", "unknown", "malformed")];
+    expect(toHistory(entries, typed, roomy).messages[1]).toEqual({
+      role: "assistant",
+      content: "<unknown>\n{}\n</unknown>",
+    });
+  });
+
+  test("a body request sends a native call as a body call block and its step as a tool result", () => {
+    const entries = [user("go"), called("c1", { content: "Reading." }), step("text of a"), answer("Done.")];
+    expect(toHistory(entries, typed, roomy).messages).toEqual([
+      { role: "user", content: "go" },
+      { role: "assistant", content: "Reading.\n\n<read_file>\n<path>a.ts</path>\n</read_file>" },
+      { role: "user", content: wrapped("text of a") },
+      { role: "assistant", content: "Done." },
+    ]);
+    expect(summaryHistory(entries, typed).messages[1]).toEqual({
+      role: "assistant",
+      content: "Reading.\n\n<read_file>\n<path>a.ts</path>\n</read_file>",
+    });
+  });
+
+  test("a body reply earlier in the conversation goes as body text in a native request", () => {
+    const body = answer("<read_file>\n<path>a.ts</path>\n</read_file>");
+    const entries = [user("go"), body, step("text of a")];
+    expect(toHistory(entries, typed, native).messages).toEqual(toHistory(entries, typed, roomy).messages);
+  });
+
+  test("the tool definitions count toward the size, and a left-out result keeps its role and id", () => {
+    const entries: ChatEntry[] = [
+      user("go"),
+      ...[0, 1, 2, 3, 4].flatMap((index) => [called(`c${index}`), step(lines(100))]),
+    ];
+    const toolsSize = JSON.stringify(definitions).length;
+    const whole = toHistory(entries, typed, native);
+    const characters = whole.messages.reduce(
+      (total, message) =>
+        total +
+        message.content.length +
+        (message.role === "assistant" && message.toolCall
+          ? message.toolCall.name.length + message.toolCall.arguments.length
+          : 0),
+      SYSTEM.length + toolsSize,
+    );
+    // [>]: A context the history fits without the tools, but not with them.
+    const contextSize = Math.ceil(((characters - toolsSize / 2) / 4) * (8 / 7));
+    const cut = toHistory(entries, typed, { ...native, contextSize });
+    expect(toHistory(entries, typed, { ...roomy, contextSize }).leftOut).toBe(0);
+    // [>]: Five steps, the last three always whole: the block is capped at the two that may go.
+    expect(cut.leftOut).toBe(2);
+    expect(cut.messages[2]).toEqual({
+      role: "tool",
+      content: "[result left out to save context: 100 lines]",
+      toolCallId: "c0",
     });
   });
 });

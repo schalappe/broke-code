@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { brotliCompressSync, deflateSync, gzipSync } from "node:zlib";
 import {
   buildChatRequest,
+  type ChatMessage,
   type ChatOutcome,
   cutRedacted,
   lateReasoning,
@@ -15,6 +16,8 @@ import { REPLY_MAX_LENGTH } from "./protocol";
 import type { ProviderError } from "./providerError";
 import { ProviderSupport } from "./providerSupport";
 import { RATE_LIMIT_MAX_WAIT_MS } from "./rateLimit";
+import { toolDefinitions } from "./toolCalls";
+import { READ_TOOLS } from "./tools";
 import { vllmOpening, vllmPlainStream, vllmReasoningRest } from "./vllmFixture";
 
 type Handler = (request: Request) => Response | Promise<Response>;
@@ -2086,5 +2089,203 @@ describe("the API key in provider errors", () => {
       error: { kind: "rejected", provider: `P-key-absent-${label}`, status: 500, detail: `echo of ${KEY}` },
     });
     if (apiKey) expect(JSON.stringify(result)).not.toContain(apiKey);
+  });
+});
+
+describe("native tool calls (ADR 0009)", () => {
+  const access: ProviderAccess = {
+    provider: { name: "Work", baseUrl: "http://localhost:11434/v1" },
+    apiKey: undefined,
+  };
+  const tools = toolDefinitions(READ_TOOLS);
+  const call = (pieces: Record<string, unknown>[], finish?: string) =>
+    `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: pieces }, ...(finish ? { finish_reason: finish } : {}) }] })}\n\n`;
+
+  test("a request given tools carries them, and its messages carry a call and its result", () => {
+    const messages: ChatMessage[] = [
+      { role: "user", content: "Hi" },
+      { role: "assistant", content: "", toolCall: { id: "c1", name: "read_file", arguments: '{"path":"a"}' } },
+      { role: "tool", content: "text of a", toolCallId: "c1" },
+    ];
+    const body = JSON.parse(String(buildChatRequest(access, "m", messages, false, undefined, tools).body));
+    expect(body.tools).toEqual(tools);
+    expect(body.messages).toEqual([
+      { role: "user", content: "Hi" },
+      {
+        role: "assistant",
+        content: "",
+        tool_calls: [{ id: "c1", type: "function", function: { name: "read_file", arguments: '{"path":"a"}' } }],
+      },
+      { role: "tool", tool_call_id: "c1", content: "text of a" },
+    ]);
+  });
+
+  test("an empty tool list sends no tools key", () => {
+    const body = JSON.parse(
+      String(buildChatRequest(access, "m", [{ role: "user", content: "Hi" }], false, undefined, []).body),
+    );
+    expect("tools" in body).toBe(false);
+  });
+
+  async function stream(prefix: string, chunks: string[]) {
+    const routedAccess = routed(prefix, () => sse(chunks));
+    const content: string[] = [];
+    const outcome = await streamChat(routedAccess, {
+      model: "m",
+      messages: [{ role: "user", content: "Hi" }],
+      tools,
+      signal: new AbortController().signal,
+      support: new ProviderSupport(),
+      onContent: (text) => content.push(text),
+      onReasoning: () => {},
+    });
+    return { outcome, content: content.join(""), body: JSON.parse(received.get(prefix)!.body) };
+  }
+
+  test("puts the call of the lowest index together from pieces by index, whatever chunk they come in", async () => {
+    const { outcome, content, body } = await stream("native-interleaved", [
+      delta("Reading."),
+      call([{ index: 1, id: "b", type: "function", function: { name: "search", arguments: '{"pattern"' } }]),
+      call([
+        { index: 0, id: "a", type: "function", function: { name: "read_file", arguments: '{"pa' } },
+        { index: 1, function: { arguments: ':"y"}' } },
+      ]),
+      call([{ index: 0, function: { arguments: 'th":"x"}' } }], "tool_calls"),
+      "data: [DONE]\n\n",
+    ]);
+    expect(body.tools).toEqual(tools);
+    expect(content).toBe("Reading.");
+    expect(outcome).toEqual({ status: "done", toolCall: { id: "a", name: "read_file", arguments: '{"path":"x"}' } });
+  });
+
+  test("gives a call sent without an id one of its own", async () => {
+    const { outcome } = await stream("native-no-id", [
+      call([{ index: 0, type: "function", function: { name: "read_file", arguments: '{"path":"x"}' } }], "tool_calls"),
+      "data: [DONE]\n\n",
+    ]);
+    const toolCall = outcome.status === "done" ? outcome.toolCall : undefined;
+    expect(toolCall?.id).toMatch(/^call_[0-9a-f]{32}$/);
+    expect(toolCall).toMatchObject({ name: "read_file", arguments: '{"path":"x"}' });
+  });
+
+  test("without an index, a piece that names a call starts one, and one that does not continues the last", async () => {
+    const { outcome } = await stream("native-no-index", [
+      call([{ id: "a", function: { name: "read_file", arguments: '{"path":' } }]),
+      call([{ function: { arguments: '"x"}' } }]),
+      call([{ id: "b", function: { name: "search", arguments: '{"pattern":"y"}' } }], "tool_calls"),
+      "data: [DONE]\n\n",
+    ]);
+    expect(outcome).toEqual({ status: "done", toolCall: { id: "a", name: "read_file", arguments: '{"path":"x"}' } });
+  });
+
+  test("an indexless call after one at the last safe integer cuts the reply off, never joining another call", async () => {
+    const { outcome } = await stream("native-index-limit", [
+      call([{ index: Number.MAX_SAFE_INTEGER, id: "a", function: { name: "read_file", arguments: "{}" } }]),
+      call([{ id: "b", function: { name: "search", arguments: "{}" } }]),
+      "data: [DONE]\n\n",
+    ]);
+    expect(outcome).toMatchObject({ status: "failed", error: { kind: "cutOff", reason: "malformed" } });
+  });
+
+  test("a piece whose name or id conflicts with its call's cuts the reply off as malformed", async () => {
+    for (const piece of [
+      { index: 0, function: { name: "write_file", arguments: "" } },
+      { index: 0, id: "z", function: { arguments: "" } },
+    ]) {
+      const { outcome } = await stream(`native-conflict-${piece.id ?? "name"}`, [
+        call([{ index: 0, id: "a", function: { name: "read_file", arguments: "{}" } }]),
+        call([piece]),
+        "data: [DONE]\n\n",
+      ]);
+      expect(outcome).toMatchObject({ status: "failed", error: { kind: "cutOff", reason: "malformed" } });
+    }
+  });
+
+  test("a body request ignores tool_calls, even malformed ones, and keeps its answer", async () => {
+    const prefix = "body-ignores-tool-calls";
+    const bodyAccess = routed(prefix, () =>
+      sse([
+        delta("Answer"),
+        `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: "not an array" } }] })}\n\n`,
+        call([{ index: 0, id: "a", function: { name: "read_file", arguments: "{}" } }], "stop"),
+        "data: [DONE]\n\n",
+      ]),
+    );
+    const parts: string[] = [];
+    const outcome = await streamChat(bodyAccess, {
+      model: "m",
+      messages: [{ role: "user", content: "Hi" }],
+      signal: new AbortController().signal,
+      support: new ProviderSupport(),
+      onContent: (text) => parts.push(text),
+      onReasoning: () => {},
+    });
+    expect(outcome).toEqual({ status: "done" });
+    expect(parts.join("")).toBe("Answer");
+  });
+
+  test("each piece costs toward the size cap, empty ones included", async () => {
+    const empties = Array.from({ length: 64 }, (_, index) => ({ index, function: { arguments: "" } }));
+    const chunks = Array.from({ length: Math.ceil(REPLY_MAX_LENGTH / (64 * 32)) + 1 }, () => call(empties));
+    const { outcome } = await stream("native-empty-pieces", [...chunks, "data: [DONE]\n\n"]);
+    expect(outcome).toMatchObject({ status: "failed", error: { kind: "cutOff", reason: "tooLarge" } });
+  });
+
+  test("marks a reply that ended on its output limit as truncated", async () => {
+    const { outcome } = await stream("native-length", [
+      call(
+        [{ index: 0, id: "a", function: { name: "write_file", arguments: '{"path":"x","content":"abc' } }],
+        "length",
+      ),
+      "data: [DONE]\n\n",
+    ]);
+    expect(outcome).toMatchObject({ status: "done", truncated: true });
+  });
+
+  test("counts call arguments toward the reply's size cap", async () => {
+    const piece = "x".repeat(1024 * 1024);
+    const pieces = Array.from({ length: Math.ceil(REPLY_MAX_LENGTH / piece.length) + 1 }, () =>
+      call([{ index: 0, function: { arguments: piece } }]),
+    );
+    const { outcome } = await stream("native-too-large", [
+      call([{ index: 0, id: "a", function: { name: "write_file", arguments: "" } }]),
+      ...pieces,
+      "data: [DONE]\n\n",
+    ]);
+    expect(outcome).toMatchObject({ status: "failed", error: { kind: "cutOff", reason: "tooLarge" } });
+  });
+
+  test("a tool_calls field that is not an array of pieces cuts the reply off as malformed", async () => {
+    const { outcome } = await stream("native-malformed", [
+      `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: { index: 0 } } }] })}\n\n`,
+      "data: [DONE]\n\n",
+    ]);
+    expect(outcome).toMatchObject({ status: "failed", error: { kind: "cutOff", reason: "malformed" } });
+  });
+
+  test("a resend without the usage field keeps the tools", async () => {
+    let asked = 0;
+    const prefix = "native-usage-refused";
+    routes.set(prefix, () =>
+      ++asked === 1
+        ? Response.json({ error: { message: "unknown field" } }, { status: 400 })
+        : sse([delta("ok", "stop"), "data: [DONE]\n\n"]),
+    );
+    const outcome = await streamChat(
+      { provider: { name: "R", baseUrl: `http://localhost:${server.port}/${prefix}/v1` }, apiKey: undefined },
+      {
+        model: "m",
+        messages: [{ role: "user", content: "Hi" }],
+        tools,
+        signal: new AbortController().signal,
+        support: new ProviderSupport(),
+        onContent: () => {},
+        onReasoning: () => {},
+      },
+    );
+    expect(outcome).toEqual({ status: "done" });
+    const body = JSON.parse(received.get(prefix)!.body);
+    expect(body).not.toHaveProperty("stream_options");
+    expect(body.tools).toEqual(tools);
   });
 });

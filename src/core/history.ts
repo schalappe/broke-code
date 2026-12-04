@@ -6,8 +6,9 @@
  */
 
 import type { ChatMessage } from "./client";
-import { fillsContext, tokensOfCharacters } from "./limits";
-import type { ChatEntry } from "./protocol";
+import { charactersOf, fillsContext, tokensOfCharacters, toolsCharacters } from "./limits";
+import type { ChatEntry, NativeToolCall } from "./protocol";
+import { bodyCallBlock, isWireToolName, type ToolDefinition, toolTagName } from "./toolCalls";
 
 /** Tool steps at the end of the conversation whose results always go whole, whatever turn they belong to. */
 export const KEPT_RECENT_STEPS = 3;
@@ -20,9 +21,15 @@ export const LEFT_OUT_BLOCK = 4;
 
 /**
  * What a request is measured against: the system prompt it is sent with, the model's context size in tokens, and the
- * model's characters per token (`ProviderSupport.ratio`).
+ * model's characters per token (`ProviderSupport.ratio`). `tools`: the definitions of a native request (ADR 0009),
+ * which make its history native and count toward its size; absent or empty, a body request.
  */
-export type HistoryBudget = { system: string; contextSize: number; ratio: number };
+export type HistoryBudget = {
+  system: string;
+  contextSize: number;
+  ratio: number;
+  tools?: readonly ToolDefinition[];
+};
 
 /** The history of a request, without its system message; `leftOut`: tool results replaced by a one-line notice. */
 export type History = { messages: ChatMessage[]; leftOut: number };
@@ -91,7 +98,8 @@ function isSentSummary(entry: ChatEntry): boolean {
  * `entries` as sent to the model, from `historyStart`: user messages as `userText` gives them (the text composed at
  * send time), assistant answers verbatim, their call blocks included (stopped and cut-off partials too), and each tool
  * step as a `user` message holding a `<tool_result>` tag, never the `tool` role, which needs native tool calling (ADR
- * 0001); an undone step's result ends with `UNDONE_LINE`. A script's group (`toolGroup`) goes as one step: the steps
+ * 0001); a native request (`budget.tools`, ADR 0009) sends a native call and its result in the native shape instead
+ * (see `sentMessages`); an undone step's result ends with `UNDONE_LINE`. A script's group (`toolGroup`) goes as one step: the steps
  * its calls made (`fromScript`) are never sent themselves; its `run_script` result goes with one `SCRIPT_UNDONE_LEAD`
  * line per inner write since undone, in order, inside its wrapper; a script with no step of its own (stopped, or cut
  * by a reload) goes as one `run_script` error result the history writes (`stoppedScript`): it was stopped, then
@@ -123,17 +131,17 @@ function isSentSummary(entry: ChatEntry): boolean {
 export function toHistory(
   entries: readonly ChatEntry[],
   userText: (entry: ChatEntry & { role: "user" }) => string,
-  { system, contextSize, ratio }: HistoryBudget,
+  { system, contextSize, ratio, tools }: HistoryBudget,
 ): History {
-  const { messages, steps } = sentMessages(entries, userText);
+  const { messages, steps } = sentMessages(entries, userText, tools !== undefined && tools.length > 0);
   const whole = joined(messages);
-  let characters = whole.reduce((total, message) => total + message.content.length, system.length);
+  let characters = charactersOf(whole) + system.length + toolsCharacters(tools);
   const fits = () => !fillsContext(tokensOfCharacters(characters, ratio), contextSize);
   if (fits()) return { messages: whole, leftOut: 0 };
 
   let leftOut = 0;
   for (const { at, part, step, whole: keep } of steps.slice(0, Math.max(0, steps.length - KEPT_RECENT_STEPS))) {
-    const content = keep ? undefined : leftOutResult(step);
+    const content = keep ? undefined : leftOutResult(step, messages[at]!.role === "tool");
     if (content === undefined) continue;
     const parts = messages[at]!.parts;
     characters -= parts[part]!.length - content.length;
@@ -148,16 +156,17 @@ export function toHistory(
 /**
  * The history of the summary request (`/compact`): the history `toHistory` sends, with every tool result it may leave
  * out left out, the last `KEPT_RECENT_STEPS` included, whatever the size, then `SUMMARY_REQUEST` as the last user
- * message, joined to the history's last message when that one is a user message. The caller checks the size.
+ * message, joined to the history's last message when that one is a user message. The caller checks the size. The
+ * request carries no `tools`, so native replies go as body text (ADR 0009).
  */
 export function summaryHistory(
   entries: readonly ChatEntry[],
   userText: (entry: ChatEntry & { role: "user" }) => string,
 ): History {
-  const { messages, steps } = sentMessages(entries, userText);
+  const { messages, steps } = sentMessages(entries, userText, false);
   let leftOut = 0;
   for (const { at, part, step, whole: keep } of steps) {
-    const content = keep ? undefined : leftOutResult(step);
+    const content = keep ? undefined : leftOutResult(step, false);
     if (content === undefined) continue;
     messages[at]!.parts[part] = content;
     leftOut++;
@@ -166,8 +175,11 @@ export function summaryHistory(
   return { messages: joined(messages), leftOut };
 }
 
-/** A message being built: the texts it joins, so a tool result can be left out without touching the text joined to it. */
-type SentMessage = { role: ChatMessage["role"]; parts: string[] };
+/**
+ * A message being built: the texts it joins, so a tool result can be left out without touching the text joined to it;
+ * `toolCall`, an assistant message's native call; `toolCallId`, the call a `tool` message answers.
+ */
+type SentMessage = { role: ChatMessage["role"]; parts: string[]; toolCall?: NativeToolCall; toolCallId?: string };
 
 /**
  * Where a tool step's text sits among the messages being built: `step`, the step as sent (a script's group as its
@@ -176,29 +188,45 @@ type SentMessage = { role: ChatMessage["role"]; parts: string[] };
  */
 type SentStep = { at: number; part: number; step: ToolStep; whole: boolean };
 
-/** The messages sent for `entries` from `historyStart`, not yet joined, and where each tool step sits among them. */
+/**
+ * The messages sent for `entries` from `historyStart`, not yet joined, and where each tool step sits among them.
+ * `native`: the request carries `tools` (ADR 0009): a reply's native call that names a tool goes as its call, and the
+ * step answering it as a `tool` message; otherwise every native call goes as body text.
+ */
 function sentMessages(
   entries: readonly ChatEntry[],
   userText: (entry: ChatEntry & { role: "user" }) => string,
+  native: boolean,
 ): { messages: SentMessage[]; steps: SentStep[] } {
   const start = historyStart(entries);
   const messages: SentMessage[] = [];
   const steps: SentStep[] = [];
+  const ids = new CallIds();
+  /** The id of the native call just sent, which the next tool step answers. */
+  let answering: string | undefined;
+  /** The step `step`, holding `text`, as a `tool` message answering the native call just sent, else as a user message. */
+  const pushStep = (step: ToolStep, text: string, whole: boolean) => {
+    const at =
+      answering === undefined
+        ? push(messages, "user", toolResultMessage(step, text))
+        : pushResult(messages, answering, nativeResult(step, text));
+    answering = undefined;
+    steps.push({ ...at, step, whole });
+  };
   for (let index = start; index < entries.length; index++) {
     const entry = entries[index]!;
     if (entry.role === "user") {
       push(messages, "user", userText(entry));
     } else if (entry.role === "tool") {
       if (!entry.fromScript) {
-        steps.push({ ...push(messages, "user", toolResultMessage(entry, entry.text)), step: entry, whole: false });
+        pushStep(entry, entry.text, false);
         continue;
       }
       // [>]: The calls a script made are never sent: the model reads the script's own step, its output, only.
       const group = toolGroup(entries, index - 1);
       const undone = scriptUndoneLines(group.inner);
       const own = group.result ?? stoppedScript(group.inner);
-      const text = undone === "" ? own.text : `${own.text}\n${undone}`;
-      steps.push({ ...push(messages, "user", toolResultMessage(own, text)), step: own, whole: undone !== "" });
+      pushStep(own, undone === "" ? own.text : `${own.text}\n${undone}`, undone !== "");
       index = group.end - 1;
     } else if (entry.summary) {
       // [>]: Only the starting summary is sent; any other one (failed, stopped, halted, empty) changes nothing.
@@ -209,8 +237,24 @@ function sentMessages(
       // it is working on, word for word, instead of reading the same files again and overflowing anew.
       const quoted = quotedMessage(entries, index);
       if (quoted) push(messages, "user", userText(quoted));
-    } else if (entry.content !== "" || entries[index + 1]?.role === "tool") {
-      push(messages, "assistant", entry.content);
+    } else if (native && entry.toolCall && isWireToolName(entry.toolCall.name)) {
+      const call = {
+        ...entry.toolCall,
+        id: ids.unique(entry.toolCall.id),
+        arguments: jsonObject(entry.toolCall.arguments),
+      };
+      messages.push({ role: "assistant", parts: [entry.content], toolCall: call });
+      answering = call.id;
+      // [!]: The API refuses a call with no answer. Its effect may have landed all the same (Stop after Run, a crash
+      // after a write), so the result says nothing is known rather than that nothing ran. Written here only, never stored.
+      if (entries[index + 1]?.role !== "tool" && entry.status !== "streaming") {
+        const missing = call.name === "run_script" ? stoppedScript([]) : unrecorded(call.name);
+        pushStep(missing, missing.text, false);
+      }
+    } else if (entry.content !== "" || (entry.toolCall && !native) || entries[index + 1]?.role === "tool") {
+      // [>]: A native request never replays a call the API would refuse by its name: the content goes alone, and the
+      // malformed step after it as a user message.
+      push(messages, "assistant", entry.toolCall && !native ? withBodyCall(entry) : entry.content);
       // [!]: A script stopped before any call completed leaves no step at all, yet its call still needs a result.
       if (entry.call?.name === "run_script" && entry.status !== "streaming" && entries[index + 1]?.role !== "tool") {
         const own = stoppedScript([]);
@@ -229,9 +273,64 @@ function push(messages: SentMessage[], role: ChatMessage["role"], text: string):
   return { at: messages.length - 1, part: 0 };
 }
 
-/** The messages as sent: each one's texts joined by a blank line. */
+/** Add `text` as a `tool` message answering the call `id`; never joined. Returns where the text sits. */
+function pushResult(messages: SentMessage[], id: string, text: string): { at: number; part: number } {
+  messages.push({ role: "tool", parts: [text], toolCallId: id });
+  return { at: messages.length - 1, part: 0 };
+}
+
+/** The messages as sent: each one's texts joined by a blank line, a native call and a result's call id kept. */
 function joined(messages: readonly SentMessage[]): ChatMessage[] {
-  return messages.map(({ role, parts }) => ({ role, content: parts.join("\n\n") }));
+  return messages.map(({ role, parts, toolCall, toolCallId }): ChatMessage => {
+    const content = parts.join("\n\n");
+    if (role === "tool") return { role, content, toolCallId: toolCallId! };
+    if (role === "assistant") return toolCall ? { role, content, toolCall } : { role, content };
+    return { role, content };
+  });
+}
+
+/**
+ * The call ids of one request, each unique: a server may find a result's call by searching the request for its id,
+ * so an id two providers or two replies reused would tie a result to the wrong call. A repeated id gets `_2`, `_3`,
+ * and so on, the same in every request built from the same entries.
+ */
+class CallIds {
+  private readonly seen = new Set<string>();
+
+  unique(id: string): string {
+    let candidate = id;
+    for (let n = 2; this.seen.has(candidate); n++) candidate = `${id}_${n}`;
+    this.seen.add(candidate);
+    return candidate;
+  }
+}
+
+/** `text` when it is a JSON object, else `{}`: servers parse a call's arguments to render the chat template. */
+function jsonObject(text: string): string {
+  try {
+    const value: unknown = JSON.parse(text);
+    if (typeof value === "object" && value !== null && !Array.isArray(value)) return text;
+  } catch {
+    // [>]: Not JSON: the call was malformed, and its step says why.
+  }
+  return "{}";
+}
+
+/**
+ * A reply's answer with its native call written as a body call block after it, for a request that carries no `tools`
+ * (ADR 0009): the read arguments when the call was read, else its raw arguments inside the tool's tag.
+ */
+function withBodyCall(entry: ChatEntry & { role: "assistant" }): string {
+  const { name, arguments: raw } = entry.toolCall!;
+  const tag = toolTagName(name);
+  const block = entry.call ? bodyCallBlock(entry.call.name, entry.call.args) : `<${tag}>\n${raw}\n</${tag}>`;
+  return entry.content === "" ? block : `${entry.content}\n\n${block}`;
+}
+
+/** The result the history writes for a native call with no step after it, other than a script's. */
+function unrecorded(name: string): ToolStep {
+  const text = `${name}: no result was recorded for this call, which may have run all the same. Check the current state before you repeat it.`;
+  return { role: "tool", name, args: {}, status: "error", text };
 }
 
 /**
@@ -323,10 +422,11 @@ const NEVER_LEFT_OUT: readonly string[] = ["load_skill", "ask_user"];
  * model could not get them back), an undone step (a left-out line would tell the model the change stands), or a
  * result short enough.
  */
-function leftOutResult(step: ToolStep): string | undefined {
+function leftOutResult(step: ToolStep, native: boolean): string | undefined {
   if (NEVER_LEFT_OUT.includes(step.name) || step.undone) return undefined;
   const line = leftOutLine(resultLineCount(step.text));
-  return line.length >= step.text.length ? undefined : toolResultMessage(step, line);
+  if (line.length >= step.text.length) return undefined;
+  return native ? nativeResult(step, line) : toolResultMessage(step, line);
 }
 
 /** Lines of a tool result as its step row counts them: a trailing line break dropped, then split; 0 when empty. */
@@ -439,6 +539,18 @@ const UNDONE_LINE = "The user undid this change afterwards.";
  */
 function toolResultMessage(step: ToolStep, text: string): string {
   const status = step.status === "malformed" ? "error" : step.status;
-  const result = step.undone ? `${text}\n${UNDONE_LINE}` : text;
-  return `<tool_result tool="${step.name}" status="${status}">\n${result}\n</tool_result>`;
+  return `<tool_result tool="${step.name}" status="${status}">\n${withUndone(step, text)}\n</tool_result>`;
+}
+
+/**
+ * A tool step as the model reads it in a `tool` message (ADR 0009), which has no status field: `text`, then
+ * `UNDONE_LINE` when the step is undone, with `Error: ` before it when the step failed or was malformed.
+ */
+function nativeResult(step: ToolStep, text: string): string {
+  const result = withUndone(step, text);
+  return step.status === "ok" ? result : `Error: ${result}`;
+}
+
+function withUndone(step: ToolStep, text: string): string {
+  return step.undone ? `${text}\n${UNDONE_LINE}` : text;
 }
