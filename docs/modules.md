@@ -10,11 +10,11 @@ This file says which file holds which responsibility. Update it when a module ga
 - `DESIGN.md`: the design rules of the chat panel, written from `src/webview/styles.css`: the token layer, the two
   fonts, spacing and radii, the high-contrast rule, the look of each state, motion, and the keyboard and focus rules.
   Read it before changing the panel's markup or styles.
-- `src/core/`: modules that import nothing from `vscode`: settings parsing (`providers.ts`; `readCandidate`, how the
+- `src/core/`: modules that import nothing from `vscode`: settings parsing (`providers.ts`: each provider's `nativeToolCalls` from `"toolCalls": "native"`; `readCandidate`, how the
   parser reads a new entry appended to the setting, the one rule of what may be added), the "Add provider" flow
   (`addProvider.ts`: the Ollama preset, the input boxes' validation, the key then the setting, over ports the host
   fills), the API key shape check, the provider
-  HTTP client (`client.ts`: the request body with the reasoning effort and the usage field, its one resend without it after a 400 or 422, the
+  HTTP client (`client.ts`: the request body with the reasoning effort and the usage field, a native request's `tools` and its messages' `tool_calls` and `tool` results, the reply's native calls put together by index (ADR 0009), its one resend without it after a 400 or 422, the
   rate limit wait's sleeps and sends after a 429, the reply's reported usage in its outcome, and the API key echoed in an error replaced by `[API key]` before the 500-character display cut, once where every error leaves; `collectReply`, one reply read whole for the commit message and "Edit
   selection"), the rate limit wait's rules (`rateLimit.ts`: the reset a 429 names, the backoff, the 5-minute deadline, how long a 429 body is read for its reset), the
   provider support memory (`providerSupport.ts`: `ProviderSupport`,
@@ -39,7 +39,7 @@ This file says which file holds which responsibility. Update it when a module ga
   order, the caller's instruction, the change watch of the document from the read to the run's end, the document read
   again before the request, one run per document, Accept's check of the watch and of the text through the range's end
   and one edit, Reject, a closed tab,
-  and dispose), the chat controller (conversation state, the agent turn loop with its tool runner, instruction reader, and
+  and dispose), the chat controller (conversation state, the agent turn loop with its tool runner, a reply read as a body or a native call (`readBodyReply`, `readNativeReply`), instruction reader, and
   skill reader ports, its limits source and step limits, the context budget check, the usage display with the last reported usage (`ContextUsage.reported`), streaming, Stop, saving, reopen, delete,
   the queue of messages sent while a reply is in flight, with `mayStartTurn`, the one check a send, `/compact`, the
   queue, Retry, Continue, and "Implement in ... mode" share, Retry and Continue (`retry`, `continueTurn`, over `startTurn` and `removeFrom`), leaving Plan from a plan's final answer (`implementPlan`, over `startTurn`), a
@@ -95,7 +95,7 @@ This file says which file holds which responsibility. Update it when a module ga
   host fills with `window.activeTextEditor`: no editor, edit refused, failed, or done), the menu logic (`suggestions.ts`: the `@` token at the caret, index entries,
   filtering, the index exclusions; the `/` token at the start of the message, `BUILT_IN_COMMANDS`, `builtInCommand`, the built-in
   command a message runs, which the composer runs and the controller never queues, the slash command filter), the menu's file index (`fileIndex.ts`: one scan shared until a file
-  changes, behind a scan port), the request history (`history.ts`: `toHistory`, the history a request sends, a reply's tool group (`toolGroup`,
+  changes, behind a scan port), the request history (`history.ts`: `toHistory`, the history a request sends, native when its budget holds `tools` (a call and its `tool` result, unique ids, a result written for a call with none) and native calls as body text otherwise, a reply's tool group (`toolGroup`,
   `groupOwner`, which the webview renders too) as one step, the script's result with its undo lines or the result it
   writes for a stopped script, never a step a script made, the
   oldest tool results left out when it would fill the context; `historyStart`, the last `done` summary it starts at,
@@ -104,7 +104,7 @@ This file says which file holds which responsibility. Update it when a module ga
   included; `summaryHistory` and `SUMMARY_REQUEST`, the summary request's
   history; `resultLineCount`, the step row's line count, and `stepResultLines`, which reads the whole count from a cut
   inner step; and `innerStepTrace`, the trace an inner step keeps: its `NAME_ARGUMENTS` whole up to `NAME_ARGUMENT_CHARS` each, the rest within `INNER_STEP_CHARS`), the body tool call parser (`toolCalls.ts`: `ToolSpec`, the first call-shaped block, `CALL_WRAPPERS`, a forged
-  result before the call, `replyCut`, the stream's cut, malformed-call messages), the system prompt composer (`systemPrompt.ts`: role, the Plan paragraph, call format, rules, tools,
+  result before the call, `replyCut`, the stream's cut, malformed-call messages; for native calls, `toolDefinitions`, `readNativeCall`, `toolTagName`, and `bodyCallBlock`), the system prompt composer (`systemPrompt.ts`: role, the Plan paragraph, call format, rules, tools (a native request: neither format nor tool list, and its own rules),
   skills, instruction files; `composeSummaryPrompt`, the summary request's own prompt; `offeredTools`, the tools a send
   offers, and `PLAN_BLOCKED_TOOLS`), the turn limits (`limits.ts`: `brokeCode.maxToolSteps`, `brokeCode.contextSizes`, and `brokeCode.autoCompact` parsing,
   `userLimits`, their user values only, `StepCount`, the one step count of a turn, which direct calls and a script's

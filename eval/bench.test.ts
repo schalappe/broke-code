@@ -50,6 +50,15 @@ describe("parseBenchArgs", () => {
     });
   });
 
+  test("with --native, plays every run with native tool calls, and says so in the start line", () => {
+    const options = parseBenchArgs(["--native"]);
+    expect(options.native).toBe(true);
+    expect(benchTarget(options, "m", undefined).native).toBe(true);
+    expect(startLine(options)).toEndWith(", native tool calls.");
+    expect(parseBenchArgs([])).not.toHaveProperty("native");
+    expect(benchTarget(parseBenchArgs([]), "m", undefined)).not.toHaveProperty("native");
+  });
+
   test("with --no-ask-user, leaves the tool out and judges the ask scenario on the workspace alone", () => {
     const { scenarios, withoutAskUser } = parseBenchArgs(["--no-ask-user", "--scenario", "ask"]);
     expect(withoutAskUser).toBe(true);

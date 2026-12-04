@@ -33,6 +33,12 @@ export type HaltReason = "malformedCalls" | "stepLimit" | "contextFull";
 /** The body tool call a reply's answer holds: tool name, raw argument values, and where its block sits in `content`. */
 export type ReplyCall = { name: string; args: Record<string, string>; start: number; end: number };
 
+/**
+ * A native tool call as the provider sent it (ADR 0009): `id`, the provider's, or one the client made when it sent none;
+ * `arguments`, the raw text of its JSON arguments, valid or not.
+ */
+export type NativeToolCall = { id: string; name: string; arguments: string };
+
 /** Where a block sits in a reply's `content`: from `start` up to `end` (excluded), in UTF-16 code units. */
 export type TextRange = { start: number; end: number };
 
@@ -91,6 +97,8 @@ export type ChatEntry =
    * it, so the chat shows it as written, in the editor font; absent for a forged result, an empty answer, and a record
    * saved before it was kept. `haltReason`: set exactly when `status` is `halted`. `summary`: the reply to `/compact`, a
    * summary of the conversation before it; once it ends `done` with text, the history sent starts at it (`historyStart`).
+   * `toolCall`: the native call of a reply to a native request (ADR 0009), read or not; `call` is then set only when it
+   * was read, its range empty at the end of `content`, which holds no call block.
    */
   | {
       role: "assistant";
@@ -100,6 +108,7 @@ export type ChatEntry =
       error?: ProviderError;
       call?: ReplyCall;
       malformedCall?: TextRange;
+      toolCall?: NativeToolCall;
       haltReason?: HaltReason;
       summary?: true;
     }

@@ -29,9 +29,10 @@ The v1 goal is narrow: the agent loop over the reply text, skills, and slash com
 
 ## Positioning
 
-It works where the `tools` field is refused. It never sends `tools` or reads `tool_calls`, even to a provider that
-supports them (ADR 0001), so one contract covers the internal service and Ollama: streaming
-`POST /v1/chat/completions` and `GET /v1/models`.
+It works where the `tools` field is refused. By default it never sends `tools` or reads `tool_calls`, even to a
+provider that supports them (ADR 0001), so one contract covers the internal service and Ollama: streaming
+`POST /v1/chat/completions` and `GET /v1/models`. A provider that takes `tools` may opt in to native tool calls
+(ADR 0009, maintainer decision 2026-12-04), for the employer's trial of them; body tool calls stay the default.
 
 ## Operating Context
 
@@ -66,7 +67,7 @@ supports them (ADR 0001), so one contract covers the internal service and Ollama
 - The webview's Content Security Policy allows the bundled stylesheet only: no inline style, no icon font, no
   component kit, no Tailwind. Every color comes from the active VS Code theme (see `DESIGN.md`).
 - Out of scope for v1, by maintainer decision: inline completion, multi-agent modes, MCP, code indexing and
-  embeddings, a browser tool, git checkpoints, native or hybrid tool calling, skill directories other than
+  embeddings, a browser tool, git checkpoints, hybrid tool calling (native and body calls in one reply), skill directories other than
   `.agents`, `CLAUDE.md`, `/clear`, `/help`. "Edit selection" is not inline completion: nothing is suggested while
   the user types (ADR 0007).
 - The domain vocabulary is in `GLOSSARY.md`; the decisions are in `docs/adr/`.
@@ -88,7 +89,7 @@ supports them (ADR 0001), so one contract covers the internal service and Ollama
 ## Product Principles
 
 1. **It works where the others fail.** The body tool call contract comes first; nothing may depend on native tool
-   calling.
+   calling, which stays an opt-in per provider.
 2. **Speed and flow win a conflict.** When two qualities pull apart, prefer the fewest steps between the request and
    the result (maintainer decision, 2026-11-12). The guards on record (a command always waits for Run, a write waits
    in Ask) are decisions of their own and change only by a new decision, not by this principle.

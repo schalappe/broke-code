@@ -14,6 +14,11 @@ export type Provider = {
    * is reported when the provider is used, like an unreadable file, so it never skips the provider.
    */
   caFile?: string;
+  /**
+   * Set by `"toolCalls": "native"`: requests carry `tools` and replies' `tool_calls` are read (ADR 0009). Absent, the
+   * default, or any other value: body tool calls (ADR 0001).
+   */
+  nativeToolCalls?: true;
 };
 
 export type SkipReason = "missingName" | "invalidUrl" | "duplicateName";
@@ -33,8 +38,8 @@ export type ParsedProviders = {
 /**
  * Parse raw setting value. Never throws.
  * First entry of a name wins; later duplicates skipped.
- * @param raw - Value of `brokeCode.providers`. Non-array -> no providers, non-string `caFile` -> no CA file
- *   (VS Code already flags schema mismatch in settings.json).
+ * @param raw - Value of `brokeCode.providers`. Non-array -> no providers, non-string `caFile` -> no CA file, `toolCalls`
+ *   other than `"native"` -> body tool calls (VS Code already flags schema mismatch in settings.json).
  */
 export function parseProviders(raw: unknown): ParsedProviders {
   const result: ParsedProviders = { providers: [], skipped: [] };
@@ -59,7 +64,12 @@ export function parseProviders(raw: unknown): ParsedProviders {
     }
     seen.add(name);
     const caFile = expandHome(readString(entry, "caFile")?.trim());
-    result.providers.push(caFile ? { name, baseUrl, caFile } : { name, baseUrl });
+    result.providers.push({
+      name,
+      baseUrl,
+      ...(caFile ? { caFile } : {}),
+      ...(readString(entry, "toolCalls") === "native" ? { nativeToolCalls: true } : {}),
+    });
   });
   return result;
 }

@@ -20,7 +20,8 @@ there is one code path to test, and the harness behaves the same on every provid
 - **Continue-style fenced block (`TOOL_NAME:` / `BEGIN_ARG:` / `END_ARG`).** Rejected. Models have seen this
   format less often in training, and Continue reports that small models echo its keywords as plain text.
 - **Native tool calls where the provider supports them, with a text fallback.** Rejected. Two protocols double
-  the code paths and the test matrix. Roo Code cited the same cost when it dropped its XML protocol.
+  the code paths and the test matrix. Roo Code cited the same cost when it dropped its XML protocol. Amended by ADR
+  0009 (2026-12-04): a provider may opt in to native tool calls; the fallback between the two stays rejected.
 
 ## Consequences
 

@@ -150,3 +150,20 @@ describe("appendProvider", () => {
     }
   });
 });
+
+describe("parseProviders toolCalls (ADR 0009)", () => {
+  test("marks a provider native only for toolCalls native", () => {
+    const result = parseProviders([
+      { name: "Native", baseUrl: "https://a.example/v1", toolCalls: "native" },
+      { name: "Body", baseUrl: "https://b.example/v1", toolCalls: "body" },
+      { name: "Other", baseUrl: "https://c.example/v1", toolCalls: "Native" },
+      { name: "None", baseUrl: "https://d.example/v1" },
+    ]);
+    expect(result.providers).toEqual([
+      { name: "Native", baseUrl: "https://a.example/v1", nativeToolCalls: true },
+      { name: "Body", baseUrl: "https://b.example/v1" },
+      { name: "Other", baseUrl: "https://c.example/v1" },
+      { name: "None", baseUrl: "https://d.example/v1" },
+    ]);
+  });
+});

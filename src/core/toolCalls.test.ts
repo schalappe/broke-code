@@ -1,5 +1,15 @@
 import { describe, expect, test } from "bun:test";
-import { GENERIC_CALL_SHAPE, type ParsedReply, parseToolCall, replyCut, type ToolSpec } from "./toolCalls";
+import {
+  bodyCallBlock,
+  GENERIC_CALL_SHAPE,
+  type ParsedReply,
+  parseToolCall,
+  readNativeCall,
+  replyCut,
+  type ToolSpec,
+  toolDefinitions,
+  toolTagName,
+} from "./toolCalls";
 
 const TOOLS: ToolSpec[] = [
   {
@@ -657,5 +667,82 @@ describe("parseToolCall: a bare run_script call (ADR 0001, 2026-11-21)", () => {
     expect(replyCut(inside, WITH_SCRIPT, 0).cut).toBeUndefined();
     const call = `<run_script>\n${gemma}\n</run_script>`;
     expect(replyCut(`${call}\n<read_file>\n`, WITH_SCRIPT, 0).cut).toBe(call.length);
+  });
+});
+
+describe("native tool calls (ADR 0009)", () => {
+  test("toolDefinitions declares each tool as a function of string arguments, the required ones listed", () => {
+    expect(toolDefinitions([TOOLS[0]!])).toEqual([
+      {
+        type: "function",
+        function: {
+          name: "read_file",
+          description: "Read a file.",
+          parameters: {
+            type: "object",
+            properties: {
+              path: { type: "string", description: "The file to read." },
+              start_line: { type: "string", description: "The first line to read." },
+            },
+            required: ["path"],
+            additionalProperties: false,
+          },
+        },
+      },
+    ]);
+  });
+
+  test("readNativeCall takes string values, and empty arguments as none", () => {
+    expect(readNativeCall("read_file", '{"path":"a.ts"}', TOOLS)).toEqual({
+      kind: "call",
+      name: "read_file",
+      args: { path: "a.ts" },
+    });
+    const noArgs: ToolSpec = { name: "ping", description: "Ping.", args: [] };
+    expect(readNativeCall("ping", "", [noArgs])).toEqual({ kind: "call", name: "ping", args: {} });
+  });
+
+  test("readNativeCall takes a safe integer for a one-line argument only, and never a boolean", () => {
+    const lines: ToolSpec = {
+      name: "read_file",
+      description: "Read.",
+      args: [
+        { name: "path", required: true, oneLine: true, description: "Path." },
+        { name: "start_line", required: false, oneLine: true, description: "Line." },
+      ],
+    };
+    expect(readNativeCall("read_file", '{"path":"a","start_line":20}', [lines])).toMatchObject({
+      kind: "call",
+      args: { path: "a", start_line: "20" },
+    });
+    const content = readNativeCall("write_file", '{"path":"a","content":false}', TOOLS);
+    expect(content).toMatchObject({ kind: "malformed", name: "write_file" });
+    expect(readNativeCall("read_file", '{"path":"a","start_line":1.5}', [lines])).toMatchObject({ kind: "malformed" });
+  });
+
+  test("readNativeCall reports an unknown tool, bad JSON, a non-object, an unknown argument, and a missing one", () => {
+    const message = (name: string, args: string) => {
+      const read = readNativeCall(name, args, TOOLS);
+      return read.kind === "malformed" ? read.message.split("\n")[0] : undefined;
+    };
+    expect(message("delete_file", "{}")).toBe(
+      "delete_file is not a known tool. The known tools are: read_file, write_file.",
+    );
+    expect(message("", "{}")).toBe("Your tool call names no tool. The known tools are: read_file, write_file.");
+    expect(message("read_file", '{"path":')).toBe("The arguments of your read_file call are not valid JSON.");
+    expect(message("read_file", '["a"]')).toBe("The arguments of your read_file call are not a JSON object.");
+    expect(message("read_file", '{"path":"a","mode":"x"}')).toBe("read_file has no argument mode.");
+    expect(message("read_file", '{"__proto__":"x","path":"a"}')).toBe("read_file has no argument __proto__.");
+    expect(message("write_file", '{"path":"a"}')).toBe("write_file is missing the required argument content.");
+  });
+
+  test("a malformed call's name is a safe tag name, else unknown", () => {
+    expect(readNativeCall('x" onload="', "{}", TOOLS)).toMatchObject({ kind: "malformed", name: "unknown" });
+    expect(toolTagName("read_file")).toBe("read_file");
+    expect(toolTagName("Read-File")).toBe("unknown");
+  });
+
+  test("bodyCallBlock writes a call as a body call block", () => {
+    expect(bodyCallBlock("read_file", { path: "a.ts" })).toBe("<read_file>\n<path>a.ts</path>\n</read_file>");
   });
 });

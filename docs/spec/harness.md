@@ -1,6 +1,6 @@
 # Harness
 
-This file specifies the agent loop: the body tool calls, the tools, the approvals, the history sent to the model, Code Mode, and the context budget. ADR 0001, 0002, 0003, 0005, and 0008 in `docs/adr/` record the decisions behind it.
+This file specifies the agent loop: the body tool calls, the tools, the approvals, the history sent to the model, Code Mode, and the context budget. ADR 0001, 0002, 0003, 0005, 0008, and 0009 in `docs/adr/` record the decisions behind it.
 
 ## Body tool calls
 
@@ -84,6 +84,53 @@ This file specifies the agent loop: the body tool calls, the tools, the approval
     question by wrapping the run context, as it decides command approvals (`docs/eval.md`). With the switch off, the
     system prompt and the tool list are the ones before #142, and a model that writes an `ask_user` call gets the
     malformed-call result for a tool that is not known.
+
+## Native tool calls
+
+A provider whose entry sets `"toolCalls": "native"` gets native tool calls instead of body tool calls (ADR 0009). The
+choice is read once per send, with the tools; everything after a call is read (the step limit, approvals, modes,
+`ask_user`, `load_skill`, Code Mode and its inner calls, the malformed counter) is the same.
+
+- The request carries `tools`: one function per offered tool (`toolDefinitions`), its parameters an object of string
+  properties, one per argument with its description, the required ones listed, `additionalProperties: false`. No
+  `tool_choice` and no `parallel_tool_calls`. Code Mode's `run_script` is one of them when the send offers it.
+- The system prompt (`composeSystemPrompt(..., native)`) has no call format and no tool list. Its general rules are:
+  call at most one tool per reply, wait for its result, answer without a call when the task is done, paths are
+  relative to the workspace folder; the tool rules, the skills, and the instruction files follow as for body calls.
+- The client reads `delta.tool_calls` only for a request that sent `tools`; a body request ignores the field, malformed
+  or not. It puts each call together from its pieces by `index`, appending the `arguments`; a piece without an
+  `index` starts a new call when it names one, else continues the call last added to. A piece whose `id` or `name`
+  differs from its call's, or a new call past the safe integers, cuts the reply off as malformed. Every piece costs its id, name, and arguments plus 32
+  characters toward `REPLY_MAX_LENGTH`, charged before it is kept. A call sent without an `id` gets
+  `call_<32 hex digits>`. The answer is never parsed for body calls, and the stream is never cut by `replyCut`.
+- The client reports the call of the lowest index only (`ChatOutcome.toolCall`); the others are dropped. The reply
+  keeps it as `toolCall: { id, name, arguments }`, the raw arguments, and, when it is read, `call` with an empty
+  range at the end of `content`; it is `streaming` from then on, as a body reply with a call is, even with no text.
+- Reading the call (`readNativeReply`, then `readNativeCall`), in order: no call and an empty answer is the empty
+  reply; no call and text is the final answer; a reply that ended with `finish_reason: "length"` has its call
+  malformed, cut off, and nothing runs; in Plan, a call to a `PLAN_BLOCKED_TOOLS` tool gets the Plan step; a name that
+  is no offered tool, arguments that are not a JSON object (empty text reads as `{}`), an unknown argument, a value
+  that is not a string (a safe integer is taken for a one-line argument, as its decimal text), or a missing required
+  argument is malformed, with a message listing the tool's arguments. A step's name is the call's name when it fits
+  `[a-z][a-z0-9_]*`, else `unknown`.
+- History of a native request (`toHistory` with `tools` in its budget): a reply whose `toolCall` name the API takes
+  (`[a-zA-Z0-9_-]`, 1 to 64 characters, `isWireToolName`) goes as
+  an `assistant` message with its content and `tool_calls` holding that call, its arguments replaced by `{}` when they
+  are not a JSON object, and the step after it (a script's group as one step) as a `tool` message with its
+  `tool_call_id`, holding the result text, `Error: ` before it when the step is `error` or `malformed`, and the undo
+  lines as for body calls. Ids are made unique within the request (`_2`, `_3` after a repeated one), on the call and
+  its result alike. A call with no step after it gets a `tool` message written for the request only: the stopped
+  script's result for `run_script`, else `<tool>: no result was recorded for this call, which may have run all the
+  same. Check the current state before you repeat it.` A reply with no call, or with a call under a name the API would
+  refuse, goes as its content alone, and its step as a `user` `<tool_result>` message.
+- History of a body request (another provider, or the summary request): a reply with a `toolCall` goes as its
+  content, a blank line, then its call as a body call block (`bodyCallBlock`, or the raw arguments inside the tool's
+  tag when it was not read), and its step as a `<tool_result>`, so a conversation can switch providers.
+- The context budget counts the `tools` definitions' JSON text and each call's name and arguments
+  (`estimateTokens`, `toHistory`, the header's estimate, and the ratio a reply teaches). A left-out result keeps its
+  role and id. The header estimates the next request for the selected provider's protocol, from the tools,
+  instruction files, skills, and mode of the last send (`requestShape`), so switching providers moves it at once.
+- `bun run eval --native` plays the bench with native tool calls (`docs/eval.md`).
 
 ## Write tools, atomic writes, and recorded changes
 
@@ -454,7 +501,7 @@ This file specifies the agent loop: the body tool calls, the tools, the approval
 - Each request of an agent turn sends a `system` message first, then the history: each user entry's composed text,
   each assistant answer verbatim with its call block (reasoning never), and each tool step as a `user` message
   `<tool_result tool="<name>" status="ok|error">`, the text, then `</tool_result>`, never the OpenAI `tool` role
-  (ADR 0001). A malformed call's message goes back the same way with `status="error"`, with `tool` the tag name the block
+  (ADR 0001); a native provider's history differs (see "Native tool calls"). A malformed call's message goes back the same way with `status="error"`, with `tool` the tag name the block
   opens with, a known tool or not, and `tool="unknown"` only when no tool name can be read, as for an empty reply. A
   reply without text is left out of the history, unless a tool step follows it: an empty reply goes back as an
   assistant message with `content: ""` before its step. The roles alternate, since Gemma's chat template requires it

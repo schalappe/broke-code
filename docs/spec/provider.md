@@ -4,7 +4,13 @@ This file specifies how broke-code talks to a provider: the HTTP contract, the s
 
 - broke-code speaks one contract: streaming `POST /v1/chat/completions` and `GET /v1/models`. It covers the
   internal service and Ollama.
-- Never send `tools` or read `tool_calls`, even to a provider that supports them. See ADR 0001.
+- Body tool calls by default: never send `tools` or read `tool_calls`, even to a provider that supports them (ADR
+  0001). A provider entry with `"toolCalls": "native"` opts in to native tool calls (ADR 0009): an agent turn's
+  requests to it carry `tools`, its history carries each call as `tool_calls` and each result as a `tool` message, and
+  its replies' `tool_calls` are read. `"body"`, no field, or any other value is the default. The summary requests,
+  the commit message, and "Edit selection" never carry `tools`, whatever the provider. A provider that refuses
+  `tools` answers with an error the chat shows; the request is never resent without them. See "Native tool calls" in
+  `docs/spec/harness.md`.
 - Every chat completion request (a turn's requests, the summary requests of `/compact` and of automatic compaction,
   the commit message request, the "Edit selection" request, and so the eval bench's) has the body `model`, `messages`,
   `stream: true`, and two optional fields: `reasoning_effort`, below, and `stream_options: { include_usage: true }`,

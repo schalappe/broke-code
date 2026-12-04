@@ -68,6 +68,15 @@ describe("conversation record", () => {
         { role: "tool", name: "read_file", args: {}, status: "malformed", text: "The <read_file> tag never closes." },
         { role: "assistant", reasoning: "", content: "<nope></nope>", status: "halted", haltReason: "malformedCalls" },
         { role: "tool", name: "unknown", args: {}, status: "error", text: "boom" },
+        {
+          role: "assistant",
+          reasoning: "",
+          content: "Reading.",
+          status: "done",
+          call: { name: "read_file", args: { path: "a.ts" }, start: 8, end: 8 },
+          toolCall: { id: "c1", name: "read_file", arguments: '{"path":"a.ts"}' },
+        },
+        { role: "tool", name: "read_file", args: { path: "a.ts" }, status: "ok", text: "@a.ts (file, 1 line)" },
       ],
     });
     expect(parseConversation(serializeConversation(turn))).toEqual({ ok: true, record: turn });
@@ -389,6 +398,10 @@ describe("conversation record", () => {
       { ...reply, malformedCall: { start: 5, end: 2 } },
       { ...reply, malformedCall: { start: "0", end: 2 } },
       { ...reply, malformedCall: null },
+      { ...reply, toolCall: { id: "", name: "a", arguments: "{}" } },
+      { ...reply, toolCall: { id: "c1", name: "a" } },
+      { ...reply, toolCall: { id: "c1", name: 1, arguments: "{}" } },
+      { ...reply, toolCall: null },
       { ...reply, status: "halted" },
       { ...reply, status: "halted", haltReason: "tired" },
       { ...reply, status: "done", haltReason: "stepLimit" },
