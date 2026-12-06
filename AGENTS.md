@@ -103,7 +103,7 @@ actionlint                                    # run after editing a file in .git
 - The type decides the release. On `main`, `feat` bumps the minor version and `fix` bumps the patch, so do not
   label a behavior change `chore` or `docs`.
 - Release by opening a pull request from `develop` to `main`, and merge it with a merge commit, never a squash. A
-  squash makes `develop` look ahead of `main` forever. Read `docs/release.md` before you touch
+  squash makes `develop` look ahead of `main` forever. Never publish from `develop`. Read `docs/release.md` before you touch
   `.github/workflows/release.yml`. The Marketplace Trusted Publishing policy fixes that file's name.
 - `package.json` keeps version `0.0.0`. The git tag is the only source of the version.
 
@@ -113,15 +113,9 @@ actionlint                                    # run after editing a file in .git
 - Do not add Tailwind, a component kit, or `@vscode/webview-ui-toolkit`, which Microsoft deprecated. Write CSS in
   `src/webview/styles.css`.
 - Do not add a YAML dependency. `src/core/skills.ts` reads the frontmatter subset by hand.
-- Do not read `.claude/`, `.codex/`, `CLAUDE.md`, or another tool's directory from the extension. The `.agents`
-  convention is the only one.
 - Do not copy code from swarm-lab (`joe-el-khoury/swarm-lab`). Its license forbids copying and forks. twinny is MIT,
   so credit it in `README.md` when you reuse its code or styles.
 - Never commit an API key or a private key. `src/core/tlsFixture.ts` generates the test certificates at test time.
-- Out of scope for v1, by maintainer decision: Windows and Linux, inline completion, multi-agent modes, MCP, code
-  indexing and embeddings, a browser tool, git checkpoints, hybrid tool calling (native and body calls in one reply), skill directories other
-  than `.agents`, `/clear`, `/help`, and publishing from `develop`. Ask, Auto-edit, Full access, and Plan are settings
-  of one agent, not multi-agent modes.
 
 ## Failure log
 
