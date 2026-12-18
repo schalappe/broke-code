@@ -236,8 +236,9 @@ export function noteLeftOutPdfs(pdfs: readonly string[]): string {
 }
 
 /**
- * The stdout of `git <args>` run in `cwd`, never through a shell, at most `cap.bytes` of it. The child is killed when
- * `signal` aborts or after `GIT_TIMEOUT_MS`, so no git outlives its read. `GIT_OPTIONAL_LOCKS=0` keeps git from
+ * The stdout of `git <args>` run in `cwd`, never through a shell, at most `cap.bytes` of it. When `signal` aborts or
+ * after `GIT_TIMEOUT_MS`, `execFile` sends SIGTERM to its direct child only. Git started by a wrapper set as `git.path`
+ * receives no signal and may continue running. `GIT_OPTIONAL_LOCKS=0` keeps git from
  * refreshing the index the Source Control view also writes; the pathspec variables are dropped so the PDF rule always
  * applies.
  */

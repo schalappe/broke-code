@@ -81,8 +81,9 @@ This file specifies mentions (`@file`, `@folder`, and the reserved `@problems`, 
   without `GIT_LITERAL_PATHSPECS`, `GIT_GLOB_PATHSPECS`, `GIT_NOGLOB_PATHSPECS`, and `GIT_ICASE_PATHSPECS`, which
   would change how the exclude reads. Each git run has its own cap, so a read holds at most both: the patch's output
   past 64 MiB fails the read (`the diff is larger than 64 MiB`), and the names' past 8 MiB (`the list of changed files
-  is larger than 8 MiB`). A git run that lasts over 30 seconds is killed and fails the read (`git ran longer than 30
-  seconds`); Stop and the commit message's Cancel kill it at once, so no git outlives its read. The Source
+  is larger than 8 MiB`). After 30 seconds, the Git call times out (`git ran longer than 30 seconds`). Timeout, Stop,
+  and the commit message's Cancel send SIGTERM to the direct child only. A Git process started by a wrapper script
+  set as `git.path` receives no signal and may continue running. The Source
   Control view, the Git extension, and `run_command` are unchanged: a command the user approves prints what it prints.
 - `@selection` attaches the text of `window.activeTextEditor`'s primary selection as it stands when the message is
   sent; the other selections of a multi-cursor are left out. `activeTextEditor` is the editor with the focus, else the one

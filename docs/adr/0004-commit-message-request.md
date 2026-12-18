@@ -110,9 +110,11 @@ exclude into a literal path that matches nothing. `GIT_OPTIONAL_LOCKS=0` keeps t
 
 The caps are per git run, not per read. A read runs git twice, the patch then the changed names: the patch's output
 is capped at 64 MiB, which ends the uncapped read this ADR's consequences named, and the names' at 8 MiB, a list far
-longer than any patch under 64 MiB needs, so one read holds at most 72 MiB. Each run is killed after 30 seconds, and
-Stop (`@diff`) or Cancel (the commit message) kills it at once. The two runs are not one snapshot: a change staged
-between them can be named and not shown, or shown and not named. Only the note can be wrong, since each patch leaves
+longer than any patch under 64 MiB needs, so one read holds at most 72 MiB. Each run has a 30-second timeout.
+On timeout, Stop (`@diff`), or Cancel (the commit message), `execFile` sends SIGTERM to its direct child only.
+Git started by a wrapper script set as `git.path` receives no signal and may continue running. A process group
+would not guarantee that descendants stop because a wrapper can leave the group. The two runs are not one snapshot:
+a change staged between them can be named and not shown, or shown and not named. Only the note can be wrong, since each patch leaves
 every PDF out, so the runs stay separate rather than lock the repository, which the Source Control view also writes.
 A folder whose path holds a `\` is now diffed, since no path goes through `diffWith` any more.
 Verified against git 2.56.1 in `src/core/git.test.ts`: added, deleted, changed, and renamed PDFs, `.PDF`, a file

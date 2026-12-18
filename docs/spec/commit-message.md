@@ -25,8 +25,8 @@ This file specifies the command "broke-code: Generate commit message". ADR 0004 
   progress notification, the staged diff (`diffWithoutPdfs(git.path, <root>, ["--cached"], ".")`, `git diff --cached`
   with every PDF's contents left out and the changed PDFs named on a line before it, `docs/spec/mentions.md`): empty
   or only whitespace, "Nothing is staged", so a run that staged PDFs alone still sends their names; a failed read,
-  its own notification, past an output cap or 30 seconds included. Cancel, and deactivation, kill the git the read
-  runs at once and end the run quietly, with no notification, even when the read then fails.
+  its own notification, past an output cap or 30 seconds included. Cancel and deactivation send SIGTERM to the
+  direct Git child only (see `docs/spec/mentions.md`). The command stops without a notification.
 - The request (`composeCommitRequest`) is a `system` message asking for an English Conventional Commits message (a
   subject of at most 72 characters, asked and never enforced, an optional body saying why, no fence or quotes), then
   the diff as one `user` message; no tool section. Its estimate (`estimateTokens`, at the selected model's ratio of

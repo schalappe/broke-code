@@ -1,9 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { type ChatModel, type ChatOutcome, type ProviderAccess, type StreamChatOptions, streamChat } from "./client";
 import {
+  COMMIT_MESSAGE_PROMPT,
   CommitMessageGenerator,
   type CommitMessagePorts,
   type CommitRepository,
+  CUT_NOTICE,
   cleanCommitMessage,
   composeCommitRequest,
   type RepositoryLookup,
@@ -141,6 +143,44 @@ describe("composeCommitRequest", () => {
       expect(fileAt).toBeLessThanOrEqual(57_000);
       expect(long.startsWith(sent.slice(0, fileAt - 1))).toBe(true);
       expect(sent.length - fileAt).toBeGreaterThan(50_000);
+    });
+
+    describe("under a tiny room", () => {
+      // [>]: At ratio 1 the budget is `floor(7 * size / 8)`, which steps by under 1, so some size gives each room.
+      const sizeFor = (cutRoom: number) => {
+        const budget = COMMIT_MESSAGE_PROMPT.length + `\n\n${CUT_NOTICE}`.length + cutRoom;
+        let size = Math.floor((budget * 8) / 7);
+        while (Math.floor((size * 7) / 8) < budget) size += 1;
+        return size;
+      };
+      const sentAt = (cutRoom: number, diff: string) => {
+        const request = composeCommitRequest(diff, sizeFor(cutRoom), 1);
+        if (request.kind !== "ok") throw new Error(request.kind);
+        expect(request.partial).toBe(true);
+        return request.messages[1]?.content ?? "";
+      };
+      const file = fileDiff("a.ts", 1);
+
+      test("leaves the note and its line break out when the room is 1 character, keeping the file's first", () => {
+        expect(sentAt(1, note(1) + file)).toBe(`d\n\n${CUT_NOTICE}`);
+      });
+
+      test("leaves the note out until its half holds a character and its line break", () => {
+        expect(sentAt(2, note(1) + file)).toBe(`di\n\n${CUT_NOTICE}`);
+        expect(sentAt(3, note(1) + file)).toBe(`dif\n\n${CUT_NOTICE}`);
+        expect(sentAt(4, note(1) + file)).toBe(`[\ndi\n\n${CUT_NOTICE}`);
+        expect(sentAt(5, note(1) + file)).toBe(`[\ndif\n\n${CUT_NOTICE}`);
+      });
+
+      test("keeps a note that fits its half whole, its line break included", () => {
+        expect(sentAt(8, `[a]\n${file}`)).toBe(`[a]\ndiff\n\n${CUT_NOTICE}`);
+        expect(sentAt(7, `[a]\n${file}`)).toBe(`[a\ndiff\n\n${CUT_NOTICE}`);
+      });
+
+      test("refuses a room of 0", () => {
+        const request = composeCommitRequest(note(1) + file, sizeFor(0), 1);
+        expect(request).toEqual({ kind: "contextTooSmall" });
+      });
     });
   });
 
