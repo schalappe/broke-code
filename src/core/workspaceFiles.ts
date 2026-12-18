@@ -35,10 +35,11 @@ export type WorkspaceEntry =
   | { status: "unreadable"; kind: EntryKind; cause: string };
 
 /**
- * Test seam: `beforeOpen` runs after the boundary check, where a concurrent rename could swap the path; `pdf` replaces
- * the programs the PDF reader runs (`readPdfText`).
+ * Test seam: `beforeOpen` runs after the boundary check, where a concurrent rename could swap the path; `afterOpen`
+ * (`readFileOutsideWorkspace` only) runs once the file is open, before its identity check; `pdf` replaces the programs
+ * the PDF reader runs (`readPdfText`).
  */
-export type RaceSeam = { beforeOpen?: () => Promise<void>; pdf?: PdfEnv };
+export type RaceSeam = { beforeOpen?: () => Promise<void>; afterOpen?: () => Promise<void>; pdf?: PdfEnv };
 
 const MAX_FILE_BYTES = 1024 * 1024;
 const BINARY_PROBE_BYTES = 8 * 1024;
@@ -141,7 +142,8 @@ const notFileOrFolder: WorkspaceEntry = { status: "unreadable", kind: "file", ca
  * `readWorkspaceEntry`, with no workspace boundary: for a file the user keeps outside the workspace, such as
  * `~/.agents/AGENTS.md` or a personal skill's `SKILL.md`. Anything but a regular file is `unreadable`, and a PDF
  * (`isPdfPath`) is `binary`, judged by the real path that names the opened file (`openedRealPath`); a file no longer
- * named by `path` once open is `unreadable`. Never rejects. `seam`: as for `readWorkspaceEntry`, its `beforeOpen` only.
+ * named by `path` once open, gone from it included, is `unreadable`: only a path missing before the open is `missing`.
+ * Never rejects. `seam`: as for `readWorkspaceEntry`, without `pdf`.
  */
 export async function readFileOutsideWorkspace(path: string, seam: RaceSeam = {}): Promise<WorkspaceEntry> {
   const notFile: WorkspaceEntry = { status: "unreadable", kind: "file", cause: "not a file" };
@@ -154,7 +156,12 @@ export async function readFileOutsideWorkspace(path: string, seam: RaceSeam = {}
     try {
       const opened = await handle.stat();
       if (!opened.isFile()) return notFile;
-      const checked = await openedRealPath(path, opened);
+      await seam.afterOpen?.();
+      const checked = await openedRealPath(path, opened).catch((error: unknown) => {
+        // [!]: Gone once open, the file changed while read: `missing` would leave it out as a file that never existed.
+        if (MISSING_CODES.has(errorCode(error) ?? "")) return undefined;
+        throw error;
+      });
       if (checked === undefined) return { status: "unreadable", kind: "file", cause: "the file changed while read" };
       if (isPdfPath(checked)) return pdfAsBytes;
       return await readFile(handle);

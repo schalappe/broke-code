@@ -86,3 +86,25 @@ A folder whose diff fails beside a folder with a diff no longer fails the whole 
 failed and why; the chip counts the failed folders in the error color. Failing the whole mention threw away diffs that
 were read; leaving the folder out would pass its failure silently. With no diff read, a failure still fails the
 mention.
+
+## Note (2026-12-18): diffs bound for a provider leave PDFs out, so broke-code runs git itself
+
+Reading PDF text (`docs/spec/mentions.md`) keeps a PDF's bytes away from the provider, but `@diff` and the commit
+message sent whatever `git diff` printed, the raw source of a PDF git reads as text included. Both diffs now leave
+out every path whose name ends with `.pdf`, with one exclude pathspec, `:(exclude,icase,glob)**/*.pdf`, beside the
+folder's literal pathspec, and name the changed PDFs on a line before the diff (`diffWithoutPdfs` in
+`src/core/git.ts`). The Git extension's API cannot pass it: `diffWith(ref, path)` and `diff(cached)` take one path or
+none, and API 1 has no way to run another git command. So this reverses the option rejected above: broke-code now runs
+`git diff` with `child_process.execFile`, never a shell, using the git the extension found and runs (`git.path` of its
+API, which honors the `git.path` setting), in the root of a repository the extension opened. The extension still
+finds the repositories and owns the input box, so this adds no second way to find git and no second repository list.
+
+Native filtering was chosen over removing `diff --git` sections from the output: git quotes some paths, a rename
+spans two names, and a textconv or external diff changes what a section looks like, so a parser would have to follow
+git's output format exactly. The pathspec acts before git prints anything. `--no-ext-diff` keeps an external diff from
+running and printing something other than a patch. The pathspec environment variables are dropped, since
+`GIT_LITERAL_PATHSPECS=1` turns the exclude into a literal path that matches nothing. `GIT_OPTIONAL_LOCKS=0` keeps
+the read from refreshing the index. The output is capped at 64 MiB, which ends the uncapped read this ADR's
+consequences named. A folder whose path holds a `\` is now diffed, since no path goes through `diffWith` any more.
+Verified against git 2.56.1 in `src/core/git.test.ts`: added, deleted, changed, and renamed PDFs, `.PDF`, a file
+named `.pdf`, a folder named `x.pdf` (kept), folder scope, `GIT_LITERAL_PATHSPECS`, and `GIT_EXTERNAL_DIFF`.

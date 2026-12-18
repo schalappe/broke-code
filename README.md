@@ -157,16 +157,19 @@ When you send the message, broke-code reads each mention and sends it to the mod
 - broke-code attaches a file whole. Past 2,000 lines, it attaches the first 2,000 with a note that says how many lines
   it left out.
 - A folder attaches the names of its direct children, not their content and not deeper levels.
-- A PDF file attaches its selectable text, each page under a `[page N of T]` line, so the model can cite pages. The
-  text stops at 1 MiB or 2,000 pages. The chip says "truncated", and a note names the pages not shown in full.
+- A PDF file attaches its selectable text, each page under a `[page N of T]` line, so the model can cite pages.
+  broke-code reads a PDF of up to 32 MiB and keeps at most 1 MiB of its text and its first 2,000 pages. Past either,
+  the chip says "truncated", and a note names the pages not shown in full. The 2,000-line limit applies to that text
+  on its own: past 2,000 lines, the line note says how many lines were left out, and the page note does not name the
+  pages those lines hold.
   macOS reads the PDF in a separate process under a sandbox that blocks the network, writes, and reads of file
   contents under `/Users`, mounted volumes, and temporary folders. Only the extracted text goes to your provider.
   broke-code attaches nothing for a PDF over 32 MiB, one that needs a password, a damaged one, or one without
   selectable text, such as a scan. The chip says "no selectable text" for a scan and "could not be read" for the
   other cases. broke-code does not run text recognition. Stop ends a PDF read.
-- broke-code attaches nothing for a binary file, a file over 1 MiB, a missing path, a path outside the workspace
-  folders (symlinks included), or a path it cannot read (no permission, not a regular file). The model gets a note
-  that says why, and the message still goes.
+- broke-code attaches nothing for a binary file, a file other than a PDF over 1 MiB, a missing path, a path outside
+  the workspace folders (symlinks included), or a path it cannot read (no permission, not a regular file). The model
+  gets a note that says why, and the message still goes.
 
 Each mention shows as a chip under your message, with what broke-code attached or why it attached nothing.
 
@@ -195,9 +198,11 @@ changes together, as one diff against the last commit (`git diff HEAD`). It leav
 yet. To include one, run `git add` on it first.
 
 Each workspace folder inside a git repository gets the changes under that folder only. In a multi-root workspace, a
-line with the folder's name comes before each folder's diff. broke-code reads git through VS Code's built-in Git
-extension. It cannot read a repository that this extension has not opened, such as one above the folder that the
-extension asked you about. The menu lists `@diff` after `@problems`.
+line with the folder's name comes before each folder's diff. broke-code finds the repositories through VS Code's
+built-in Git extension and runs the git that extension uses. It cannot read a repository that this extension has not
+opened, such as one above the folder that the extension asked you about. The diff never holds the contents of a PDF:
+broke-code leaves out every file whose name ends with `.pdf`, in any case, whatever its bytes, and names the changed
+ones on a line before the diff. A file counts by its name, so a PDF renamed to `.txt` shows as text. The menu lists `@diff` after `@problems`.
 
 With nothing changed, the chip says so in a neutral look. In these cases the chip says why in the error color:
 
@@ -295,10 +300,10 @@ runs the tool, sends the result back, and asks again, until the model answers wi
 The agent has three read tools. They run without asking you, inside the workspace folders and the folders of the
 skills loaded in the conversation (see [Skills](#skills)).
 
-- **read_file** reads a file, with the same limits as a mention. It refuses binary files and files over 1 MiB, and
-  shows at most 2,000 lines. It can read a range of lines, so the agent reads on past the first 2,000: a cut read
+- **read_file** reads a file, with the same limits as a mention. It refuses binary files and files other than PDFs
+  over 1 MiB, and shows at most 2,000 lines. It can read a range of lines, so the agent reads on past the first 2,000: a cut read
   tells it the line to read on from, and the step's row shows the range after the path (`big.log 2001-4000`). It reads a
-  PDF as its selectable text, as a mention does, so a line range can pick out pages.
+  PDF of up to 32 MiB as its selectable text, cut to 1 MiB as a mention cuts it, so a line range can pick out pages.
 - **list_files** lists the direct children of a folder.
 - **search** searches the workspace with ripgrep, either the copy your editor ships or the `rg` on your `PATH`. It
   skips hidden files, files that `.gitignore` ignores, PDF files, and symlinks, and stops after 30 seconds.
@@ -850,6 +855,8 @@ Command Palette does the same for the only repository open, or for the one you p
 - The request uses the chat's provider, model, and context size, and the characters per token broke-code learned for
   that model (see "Context size and step limit"). If the diff is too large for the model's context, broke-code cuts it between files and keeps the first ones whole. If the first file alone is larger than the room,
   broke-code cuts that file to fit. A notification then says the message covers only part of the changes.
+- The diff leaves out the contents of every staged file whose name ends with `.pdf`, as for `@diff`, and names those
+  files on a line before it, so staging a PDF alone still asks for a message.
 - It needs the Git extension built into VS Code and VSCodium. A notification says so, and the box stays as it was, when
   that extension is disabled, when nothing is staged, when no provider or model is chosen, or when the provider fails.
   It works while the chat replies, and adds nothing to your conversations.

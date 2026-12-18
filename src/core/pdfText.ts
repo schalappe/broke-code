@@ -81,7 +81,14 @@ export const PDF_SANDBOX_PROFILE = [
  * password is needed; `malformed`: PDFKit could not open it, or could not give one of its pages (a page that holds no
  * text still comes, with an empty string); `ok`: the page count and the raw text of the first pages,
  * in order, which stop at `MAX_PDF_PAGES` pages or once their characters reach `MAX_CHILD_CHARS`. `cut`: the last page
- * sent was clipped there, so it is not whole. The child counts raw characters, before `pagedText` cleans them.
+ * sent was clipped there, so it is not whole. The child counts raw characters (UTF-16 units, the same in `NSString` and
+ * JavaScript), before `pagedText` cleans them. Each page's `string` is asked for once, and clipped on the native side
+ * before it becomes a JavaScript string, so the bridge never copies more than the room left.
+ *
+ * [!]: That bounds the bridge and the output, not PDFKit: `page.string` builds the whole page's text natively before
+ * the clip, and nothing caps the child's memory. macOS ignores memory limits on a process (`setrlimit` refuses
+ * `RLIMIT_AS`, `RLIMIT_DATA`, and `RLIMIT_RSS` with `EINVAL` on macOS 27.3), so a hostile page within `MAX_PDF_BYTES`
+ * can still make PDFKit allocate a lot until `PDF_TIMEOUT_MS` kills the child.
  */
 const READER_SCRIPT = [
   'ObjC.import("Foundation");',
@@ -102,9 +109,10 @@ const READER_SCRIPT = [
   "  for (let index = 0; index < last && room > 0; index++) {",
   "    const page = doc.pageAtIndex(index);",
   '    if (page.isNil()) return emit({ status: "malformed" });',
-  '    const text = page.string.isNil() ? "" : page.string.js;',
-  "    const kept = text.slice(0, room);",
-  "    cut = kept.length < text.length;",
+  "    const string = page.string;",
+  "    const length = string.isNil() ? 0 : Number(string.length);",
+  '    const kept = length === 0 ? "" : string.substringToIndex(Math.min(length, room)).js;',
+  "    cut = kept.length < length;",
   "    pages.push(kept);",
   "    room -= kept.length;",
   "  }",

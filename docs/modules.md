@@ -75,7 +75,8 @@ This file says which file holds which responsibility. Update it when a module ga
   mentions merged, reading, the text the model receives, and `cutToMentionCaps`, the cut of a reserved mention's text),
   the PDF text (`pdfText.ts`: `readPdfText`, the slots that bound simultaneous PDF reads and their wait, Stop,
   PDFKit run as `osascript` under `sandbox-exec` with `PDF_SANDBOX_PROFILE`, the checked bytes over stdin, its time
-  and output caps, the check of its answer, and its causes; `pagedText`, the page lines, the 1 MiB and 2,000-page
+  and output caps, the page text clipped natively before it crosses into JavaScript, the check of its answer, and its
+  causes; `pagedText`, the page lines, the 1 MiB and 2,000-page
   cuts, and the cut note kept apart from the extracted lines),
   the reserved mentions (`reservedMentions.ts`: `RESERVED_MENTIONS`, the table a new name is added to, `MentionKind`,
   `NOTHING_TO_ATTACH`, the statuses of a neutral chip, and
@@ -86,8 +87,10 @@ This file says which file holds which responsibility. Update it when a module ga
   writes it), `@diff` (`diff.ts`: the raw `FolderDiff` per workspace folder the host's `DiffReader` returns, and
   `readDiff`, the status, the multi-root layout, the failed folders of a partial diff, and caps), the Git API lookup
   (`git.ts`: `lookUpGit` over the extension handle the host passes, its availability checks and its wait for
-  `initialized` with an injectable timeout, the structural typing of the members used, and `gitDiffReader`, the
-  `@diff` port, with the repository-relative literal pathspec and git's `stderr` as the cause), `@selection` (`selection.ts`: the raw `EditorSelection` the
+  `initialized` with an injectable timeout, the structural typing of the members used, `gitDiffReader`, the
+  `@diff` port, with the repository-relative literal pathspec and git's `stderr` as the cause, and `diffWithoutPdfs`,
+  the one reader of a diff bound for a provider, `@diff`'s and the commit message's: the Git extension's git run
+  directly, every PDF left out by one exclude pathspec and named in a note, its output capped), `@selection` (`selection.ts`: the raw `EditorSelection` the
   host's `SelectionReader` returns, `editorSelection`, that record from a structural text editor, and `readSelection`, the workspace check, the line range, and the caps), the quick fix "Fix with broke-code" (`quickFix.ts`: `fixDraft`, the
   diagnostics it is offered on and the draft it fills, and `parseDiagnostic`, the check of its command's argument), the editor drafts on their way to the webview
   (`draftQueue.ts`: `DraftQueue`, an editor draft queued once the chat shows, a returned queued text at once (`queue`),

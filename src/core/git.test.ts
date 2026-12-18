@@ -1,9 +1,10 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  diffWithoutPdfs,
   type ExtensionHandle,
   type GitApi,
   type GitLookup,
@@ -11,14 +12,20 @@ import {
   type GitUri,
   gitDiffReader,
   lookUpGit,
+  MAX_DIFF_BYTES,
+  noteLeftOutPdfs,
 } from "./git";
 
 type Listener = (state: "uninitialized" | "initialized") => void;
 
-/** An API in `state`, with `repositories`; `fire` changes its state, `listening` counts its live listeners. */
-function fakeApi(state: GitApi["state"], getRepository: GitApi["getRepository"] = () => null) {
+/**
+ * An API in `state` running `gitPath`, with `repositories`; `fire` changes its state, `listening` counts its live
+ * listeners.
+ */
+function fakeApi(state: GitApi["state"], getRepository: GitApi["getRepository"] = () => null, gitPath = "git") {
   const listeners = new Set<Listener>();
   const api: GitApi & { state: GitApi["state"] } = {
+    git: { path: gitPath },
     state,
     repositories: [],
     getRepository,
@@ -77,7 +84,12 @@ describe("lookUpGit", () => {
   test("reports gitUnavailable when getAPI returns an API of another shape", async () => {
     const { api } = fakeApi("initialized");
     const shapes = [undefined, null, "api", { ...api, state: 1 }, { ...api, onDidChangeState: undefined }];
-    for (const shape of [...shapes, { ...api, repositories: {} }, { ...api, getRepository: "repo" }]) {
+    const more = [
+      { ...api, repositories: {} },
+      { ...api, getRepository: "repo" },
+      { ...api, git: {} },
+    ];
+    for (const shape of [...shapes, ...more]) {
       expect(await lookUpGit(active({ enabled: true, getAPI: () => shape }))).toEqual({ kind: "gitUnavailable" });
     }
   });
@@ -129,38 +141,59 @@ describe("lookUpGit", () => {
 describe("gitDiffReader", () => {
   const scratch = mkdtempSync(join(tmpdir(), "broke-code-git-"));
   afterAll(() => rmSync(scratch, { recursive: true, force: true }));
-  const repositoryRoot = join(scratch, "repo");
-  mkdirSync(join(repositoryRoot, "packages", "app"), { recursive: true });
-  const linked = join(scratch, "linked-app");
-  symlinkSync(join(repositoryRoot, "packages", "app"), linked);
-
   const uri = (path: string): GitUri => ({ fsPath: path, toString: () => `file://${path}` });
+  const repository = (root: string): GitRepository => ({ rootUri: uri(root), inputBox: { value: "" } });
+  const found =
+    (getRepository: GitApi["getRepository"], gitPath = "git") =>
+    async (): Promise<GitLookup> => ({ kind: "found", api: fakeApi("initialized", getRepository, gitPath).api });
 
-  /** A repository at `root` answering `diffWith` with `answer`, recording each call's path. */
-  function repository(root: string, answer: (path: string) => Promise<string>) {
-    const paths: string[] = [];
-    const repo: GitRepository = {
-      rootUri: uri(root),
-      inputBox: { value: "" },
-      diff: async () => "",
-      diffWith: async (ref, path) => {
-        expect(ref).toBe("HEAD");
-        paths.push(path);
-        return answer(path);
-      },
+  /** A new repository at `scratch/<name>` holding `files`, committed; `git` runs git in it. */
+  function gitRepository(name: string, files: Record<string, string>) {
+    const root = join(scratch, name);
+    mkdirSync(root);
+    const git = (...args: string[]) => {
+      const run = spawnSync("git", args, { cwd: root, encoding: "utf8" });
+      if (run.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${run.stderr}`);
+      return run.stdout;
     };
-    return { repo, paths };
+    git("init", "-q");
+    for (const [path, text] of Object.entries(files)) {
+      mkdirSync(join(root, path, ".."), { recursive: true });
+      writeFileSync(join(root, path), text);
+    }
+    git("add", "-A");
+    git(
+      "-c",
+      "user.name=test",
+      "-c",
+      "user.email=test@example.com",
+      "-c",
+      "commit.gpgsign=false",
+      "commit",
+      "-qm",
+      "1",
+    );
+    return { root, git };
   }
 
-  const found = (getRepository: GitApi["getRepository"]) => async (): Promise<GitLookup> => ({
-    kind: "found",
-    api: fakeApi("initialized", getRepository).api,
-  });
+  /** A script at `scratch/<name>` standing in for git: it runs `body` with `sh`. */
+  function fakeGit(name: string, body: string): string {
+    const path = join(scratch, name);
+    writeFileSync(path, `#!/bin/sh\n${body}\n`);
+    chmodSync(path, 0o755);
+    return path;
+  }
+
+  /** The old path of each file a diff shows; git quotes a path holding a backslash, doubling it. */
+  const changedFiles = (text: string) =>
+    [...text.matchAll(/^diff --git (?:"a\/(.*?)"|a\/(.*?)) "?b\//gm)].map((match) =>
+      match[1] === undefined ? match[2] : match[1].replace(/\\\\/g, "\\"),
+    );
 
   test("reports gitUnavailable when the lookup finds no usable Git extension", async () => {
     for (const kind of ["gitUnavailable", "gitDisabled"] as const) {
       const reader = gitDiffReader(async () => ({ kind }), uri);
-      expect(await reader.read([{ name: "app", path: repositoryRoot }])).toEqual({ kind: "gitUnavailable" });
+      expect(await reader.read([{ name: "app", path: scratch }])).toEqual({ kind: "gitUnavailable" });
     }
   });
 
@@ -173,137 +206,189 @@ describe("gitDiffReader", () => {
       }),
       uri,
     );
-    expect(await reader.read([{ name: "app", path: repositoryRoot }])).toEqual({
+    expect(await reader.read([{ name: "app", path: scratch }])).toEqual({
       kind: "read",
       folders: [{ kind: "noRepository" }],
     });
-    expect(asked).toEqual([repositoryRoot]);
-  });
-
-  test("diffs the repository root as `.` and a folder below it by its literal path relative to the real root", async () => {
-    const { repo, paths } = repository(repositoryRoot, async (path) => `+${path}\n`);
-    const reader = gitDiffReader(
-      found(() => repo),
-      uri,
-    );
-    const roots = [
-      { name: "repo", path: repositoryRoot },
-      { name: "app", path: join(repositoryRoot, "packages", "app") },
-      { name: "linked", path: linked },
-    ];
-    expect(await reader.read(roots)).toEqual({
-      kind: "read",
-      folders: [
-        { kind: "diff", text: "+:(literal).\n" },
-        { kind: "diff", text: "+:(literal)packages/app\n" },
-        { kind: "diff", text: "+:(literal)packages/app\n" },
-      ],
-    });
-    // [>]: The folders are diffed concurrently, so the calls may come in any order.
-    expect(paths.toSorted()).toEqual([":(literal).", ":(literal)packages/app", ":(literal)packages/app"]);
+    expect(asked).toEqual([scratch]);
   });
 
   describe("against real git", () => {
-    const gitRoot = join(scratch, "git");
-    const git = (...args: string[]) => {
-      const run = spawnSync("git", args, { cwd: gitRoot, encoding: "utf8" });
-      if (run.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${run.stderr}`);
-      return run.stdout;
-    };
     // [>]: Each folder a repository could name to read as a wildcard or pathspec magic, beside the path it would match.
-    const folders = ["app*", "k[x]", "m?", ":e", ":(glob)d"];
+    const folders = ["app*", "k[x]", "m?", ":e", ":(glob)d", "f\\g"];
     const siblings = ["app-private/secret.txt", "kx", "mz", "e/secret.txt", "d/secret.txt", "f/g/secret.txt"];
-    mkdirSync(gitRoot);
-    git("init", "-q");
-    for (const path of [...folders.map((folder) => `${folder}/own.txt`), ...siblings, "f\\g/own.txt"]) {
-      mkdirSync(join(gitRoot, path, ".."), { recursive: true });
-      writeFileSync(join(gitRoot, path), "one\n");
-    }
-    git("add", "-A");
-    git(
-      "-c",
-      "user.name=test",
-      "-c",
-      "user.email=test@example.com",
-      "-c",
-      "commit.gpgsign=false",
-      "commit",
-      "-qm",
-      "init",
+    const files = Object.fromEntries(
+      [...folders.map((folder) => `${folder}/own.txt`), ...siblings, "packages/app/own.txt"].map((path) => [
+        path,
+        "one\n",
+      ]),
     );
-    for (const path of [...folders.map((folder) => `${folder}/own.txt`), ...siblings, "f\\g/own.txt"]) {
-      writeFileSync(join(gitRoot, path), "two\n");
-    }
-
-    /** `diffWith` as the Git extension runs it: `git diff <ref> -- <path>`, each backslash of the path turned into `/`. */
-    const { repo, paths } = repository(gitRoot, async (path) => git("diff", "HEAD", "--", path.replace(/\\/g, "/")));
+    const { root, git } = gitRepository("repo", files);
+    for (const path of Object.keys(files)) writeFileSync(join(root, path), "two\n");
+    const linked = join(scratch, "linked-app");
+    symlinkSync(join(root, "packages", "app"), linked);
     const reader = gitDiffReader(
-      found(() => repo),
+      found(() => repository(root)),
       uri,
     );
-    const changedFiles = (text: string) => [...text.matchAll(/^diff --git a\/(.*) b\//gm)].map((match) => match[1]);
 
-    test("diffs only the folder's own files, whatever wildcard or magic its name holds", async () => {
-      const read = await reader.read(folders.map((name) => ({ name, path: join(gitRoot, name) })));
+    test("diffs the root, a folder below it, and a linked folder against HEAD, staged and unstaged together", async () => {
+      git("add", "packages/app/own.txt");
+      writeFileSync(join(root, "packages", "app", "own.txt"), "three\n");
+      const read = await reader.read([
+        { name: "repo", path: root },
+        { name: "app", path: join(root, "packages", "app") },
+        { name: "linked", path: linked },
+      ]);
+      if (read.kind !== "read") throw new Error(`unexpected ${read.kind}`);
+      const [whole, app, link] = read.folders.map((folder) => (folder.kind === "diff" ? folder.text : ""));
+      expect(changedFiles(whole!)).toEqual(Object.keys(files).toSorted());
+      expect(changedFiles(app!)).toEqual(["packages/app/own.txt"]);
+      expect(app).toContain("-one\n+three\n");
+      expect(link).toBe(app);
+    });
+
+    test("diffs only the folder's own files, whatever wildcard, magic, or backslash its name holds", async () => {
+      const read = await reader.read(folders.map((name) => ({ name, path: join(root, name) })));
       if (read.kind !== "read") throw new Error(`unexpected ${read.kind}`);
       expect(read.folders.map((folder) => (folder.kind === "diff" ? changedFiles(folder.text) : folder))).toEqual(
         folders.map((folder) => [`${folder}/own.txt`]),
       );
     });
+  });
 
-    test("refuses a folder whose name holds a backslash, without running git", async () => {
-      const before = paths.length;
-      const read = await reader.read([{ name: "f\\g", path: join(gitRoot, "f\\g") }]);
-      expect(read).toEqual({
-        kind: "read",
-        folders: [
-          { kind: "failed", cause: "its path holds a backslash, which the Git extension reads as a folder separator" },
-        ],
-      });
-      expect(paths.length).toBe(before);
+  describe("PDFs", () => {
+    const pdf = "%PDF-1.4 PDFSOURCE\n";
+    const { root, git } = gitRepository("pdfs", {
+      "top.pdf": pdf,
+      "docs/upper.PDF": pdf,
+      "docs/.pdf": pdf,
+      "docs/gone.pdf": pdf,
+      "docs/was.pdf": pdf,
+      "docs/was.txt": "text\n",
+      "docs/x.pdf/inside.txt": "one\n",
+      "docs/notes.txt": "one\n",
+      "other/far.pdf": pdf,
+    });
+    for (const path of ["top.pdf", "docs/upper.PDF", "docs/.pdf", "other/far.pdf"]) {
+      writeFileSync(join(root, path), `${pdf}PDFSOURCE changed\n`);
+    }
+    writeFileSync(join(root, "docs/x.pdf/inside.txt"), "two\n");
+    writeFileSync(join(root, "docs/notes.txt"), "two\n");
+    git("rm", "-q", "docs/gone.pdf");
+    git("mv", "docs/was.pdf", "docs/now.txt");
+    git("mv", "docs/was.txt", "docs/now.pdf");
+    writeFileSync(join(root, "docs/new.pdf"), pdf);
+    git("add", "docs/new.pdf");
+
+    test("leaves every PDF's contents out of @diff, names the folder's changed PDFs, and keeps other files", async () => {
+      const reader = gitDiffReader(
+        found(() => repository(root)),
+        uri,
+      );
+      const read = await reader.read([{ name: "docs", path: join(root, "docs") }]);
+      if (read.kind !== "read" || read.folders[0]?.kind !== "diff") throw new Error("unexpected read");
+      const { text } = read.folders[0];
+      // [>]: A PDF renamed to `now.txt` is text by its name, so it diffs as a new file; the PDF it was is named.
+      expect(changedFiles(text)).toEqual(["docs/notes.txt", "docs/now.txt", "docs/was.txt", "docs/x.pdf/inside.txt"]);
+      expect(text.split("\n")[0]).toBe(
+        noteLeftOutPdfs([
+          "docs/.pdf",
+          "docs/gone.pdf",
+          "docs/new.pdf",
+          "docs/now.pdf",
+          "docs/upper.PDF",
+          "docs/was.pdf",
+        ]),
+      );
+      expect(text).not.toContain("PDFSOURCE changed");
+    });
+
+    test("reads the staged diff the commit message sends with every PDF left out, whatever the environment", async () => {
+      const marker = join(scratch, "external-diff-ran");
+      const saved = { ...process.env };
+      // [>]: Each would undo the rule: literal pathspecs drop its magic, and an external diff prints anything.
+      process.env.GIT_LITERAL_PATHSPECS = "1";
+      process.env.GIT_EXTERNAL_DIFF = fakeGit("external-diff", `touch '${marker}'`);
+      try {
+        const text = await diffWithoutPdfs("git", root, ["--cached"], ".");
+        expect(changedFiles(text)).toEqual(["docs/now.txt", "docs/was.txt"]);
+        expect(text.split("\n")[0]).toBe(
+          noteLeftOutPdfs(["docs/gone.pdf", "docs/new.pdf", "docs/now.pdf", "docs/was.pdf"]),
+        );
+        // [>]: Only `now.txt`, text by its name, holds PDF source; no file named `.pdf` shows any.
+        expect(text.match(/PDFSOURCE/g)).toHaveLength(1);
+        expect(text).toContain("+++ b/docs/now.txt\n@@ -0,0 +1 @@\n+%PDF-1.4 PDFSOURCE\n");
+        expect(existsSync(marker)).toBe(false);
+      } finally {
+        process.env = saved;
+      }
+    });
+
+    test("reads a change to PDFs alone as the note, never as no change", async () => {
+      const only = gitRepository("pdf-only", { "a.pdf": pdf });
+      writeFileSync(join(only.root, "a.pdf"), `${pdf}more\n`);
+      expect(await diffWithoutPdfs("git", only.root, ["HEAD"], ":(literal).")).toBe(`${noteLeftOutPdfs(["a.pdf"])}\n`);
+      expect(await diffWithoutPdfs("git", only.root, ["--cached"], ".")).toBe("");
     });
   });
 
-  test("gives git's own stderr as a failed folder's cause, else the error's message", async () => {
-    const gitError = Object.assign(new Error("Failed to execute git"), { stderr: "fatal: bad revision 'HEAD'\n" });
-    const causes = [
-      gitError,
-      Object.assign(new Error("Failed to execute git"), { stderr: "  " }),
-      Object.assign(new Error("Failed to execute git"), {
-        stderr: "fatal: bad revision 'HEAD'\r\n\nhint: commit first\n",
-      }),
-      new Error("spawn git ENOENT"),
-      "plain failure",
-    ];
-    const folders = await Promise.all(
-      causes.map(async (cause) => {
-        const { repo } = repository(repositoryRoot, () => Promise.reject(cause));
-        const read = await gitDiffReader(
-          found(() => repo),
-          uri,
-        ).read([{ name: "repo", path: repositoryRoot }]);
-        return read.kind === "read" ? read.folders[0] : undefined;
-      }),
+  test("names at most 20 left-out PDFs, each in JSON quotes, and counts the rest", () => {
+    const names = Array.from({ length: 22 }, (_, index) => `p${index}.pdf`);
+    expect(noteLeftOutPdfs(['a "b".pdf', "c\nd.pdf"])).toBe(
+      '[Changed PDF files left out of this diff, their contents never sent: "a \\"b\\".pdf", "c\\nd.pdf"]',
     );
-    expect(folders).toEqual([
-      { kind: "failed", cause: "fatal: bad revision 'HEAD'" },
-      { kind: "failed", cause: "Failed to execute git" },
-      { kind: "failed", cause: "fatal: bad revision 'HEAD' hint: commit first" },
-      { kind: "failed", cause: "spawn git ENOENT" },
-      { kind: "failed", cause: "plain failure" },
-    ]);
+    expect(noteLeftOutPdfs(names)).toEndWith('"p19.pdf" and 2 more]');
+  });
+
+  test("gives git's own stderr as a failed folder's cause, on one line, else the error's message", async () => {
+    const root = join(scratch, "causes");
+    mkdirSync(root);
+    const scripts = [
+      "echo \"fatal: bad revision 'HEAD'\" >&2; exit 128",
+      "printf \"fatal: bad revision 'HEAD'\\r\\n\\nhint: commit first\\n\" >&2; exit 128",
+    ];
+    const read = (gitPath: string) =>
+      gitDiffReader(
+        found(() => repository(root), gitPath),
+        uri,
+      ).read([{ name: "causes", path: root }]);
+    expect(await read(fakeGit("git-fatal", scripts[0]!))).toEqual({
+      kind: "read",
+      folders: [{ kind: "failed", cause: "fatal: bad revision 'HEAD'" }],
+    });
+    expect(await read(fakeGit("git-hint", scripts[1]!))).toEqual({
+      kind: "read",
+      folders: [{ kind: "failed", cause: "fatal: bad revision 'HEAD' hint: commit first" }],
+    });
+    expect(await read(fakeGit("git-silent", "exit 1"))).toEqual({
+      kind: "read",
+      folders: [{ kind: "failed", cause: expect.not.stringMatching(/[\r\n]/) }],
+    });
+    expect(await read(join(scratch, "no-git"))).toEqual({
+      kind: "read",
+      folders: [{ kind: "failed", cause: expect.stringContaining("ENOENT") }],
+    });
+  });
+
+  test("fails a diff whose output passes the cap rather than hold more", async () => {
+    const root = join(scratch, "huge");
+    mkdirSync(root);
+    const gitPath = fakeGit("git-huge", `head -c ${MAX_DIFF_BYTES + 1} /dev/zero | tr '\\0' x`);
+    await expect(diffWithoutPdfs(gitPath, root, ["HEAD"], ".")).rejects.toThrow("the diff is larger than 64 MiB");
   });
 
   test("reports a folder that no longer exists as failed, without running git", async () => {
-    const { repo, paths } = repository(repositoryRoot, async () => "");
+    const ran = join(scratch, "ran");
+    const gitPath = fakeGit("git-spy", `touch '${ran}'`);
     const read = await gitDiffReader(
-      found(() => repo),
+      found(() => repository(scratch), gitPath),
       uri,
     ).read([{ name: "gone", path: join(scratch, "gone") }]);
     expect(read).toMatchObject({
       kind: "read",
       folders: [{ kind: "failed", cause: expect.stringContaining("ENOENT") }],
     });
-    expect(paths).toEqual([]);
+    expect(existsSync(ran)).toBe(false);
   });
 });

@@ -534,6 +534,18 @@ describe("readFileOutsideWorkspace while the path changes", () => {
       text: "second\n",
     });
   });
+  test("refuses a file removed once open as changed, never as missing", async () => {
+    const folder = join(base, "outside-removed");
+    await mkdir(folder);
+    await writeFile(join(folder, "AGENTS.md"), "# Notes\n");
+    const remove = () => unlink(join(folder, "AGENTS.md"));
+    expect(await readFileOutsideWorkspace(join(folder, "AGENTS.md"), { afterOpen: remove })).toEqual({
+      status: "unreadable",
+      kind: "file",
+      cause: "the file changed while read",
+    });
+    expect(await readFileOutsideWorkspace(join(folder, "AGENTS.md"))).toEqual({ status: "missing", kind: "file" });
+  });
 });
 
 describe("unwritableText", () => {

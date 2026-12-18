@@ -40,7 +40,8 @@ This file specifies the agent loop: the body tool calls, the tools, the approval
   `write_file` cannot create a file ending with an empty line; `edit_file` can.
 - The v1 tools are `read_file`, `list_files`, `search` (ripgrep), `write_file`, `edit_file`, `run_command`,
   `load_skill`, and `ask_user`.
-- `read_file(path, start_line?, end_line?)` reads a file under the mention caps (binary or over 1 MiB refused whole)
+- `read_file(path, start_line?, end_line?)` reads a file under the mention caps (binary or over 1 MiB refused whole; a
+  PDF up to 32 MiB reads as its extracted text, cut at 1 MiB)
   and shows lines `start_line` to `end_line`, 1-based and inclusive, at most 2,000 of them (#100). Left out,
   `start_line` is 1 and `end_line` the last line; either may come alone, and an `end_line` past the end reads to it.
   Lines are counted as the 2,000-line cut counts them (`\n`, `\r\n`, and `\r` each end one; a final break ends the last
@@ -60,7 +61,9 @@ This file specifies the agent loop: the body tool calls, the tools, the approval
     (missing, outside, binary, over 1 MiB, unreadable) answer as without a range.
   - A `.pdf` file reads as its PDF text, as a mention attaches it (`docs/spec/mentions.md`): its lines are the PDF
     text's, so a range reads pages by their `[page N of T]` lines, and a script's `read_file` gets the same text. The
-    cut note of a PDF text that is not whole is never one of its lines. The model reads it once per result, below
+    cut note of a PDF text that is not whole is never one of its lines, and names only the pages the PDF read did not
+    keep whole, never the lines the 2,000-line cut leaves out, which its `start_line` notice counts on its own. The
+    model reads it once per result, below
     the block (after the `start_line` notice when there is one), for a range too; a whole read's header also ends with
     `, truncated`. A script's text ends with the note as its own last line only when the lines read reach the text's
     last line, so parts read in turn and joined hold it once, where the text stops. A PDF

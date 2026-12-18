@@ -122,7 +122,7 @@ function unwrap(text: string): string | undefined {
 /**
  * A git repository as the command uses it. `root`: its root folder's path, which tells two repositories apart.
  * `name`: the root folder's name, for messages. The input box is the Source Control view's commit message box.
- * `stagedDiff`: the staged changes as `git diff --cached` prints them.
+ * `stagedDiff`: the staged changes as `git diff --cached` prints them, PDFs left out (`diffWithoutPdfs`).
  */
 export type CommitRepository = {
   root: string;

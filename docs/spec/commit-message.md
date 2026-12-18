@@ -7,8 +7,8 @@ This file specifies the command "broke-code: Generate commit message". ADR 0004 
   stages, commits, or pushes; it runs while a chat reply is in flight and touches no conversation: nothing is saved.
 - Git access goes through the built-in Git extension's API (`vscode.git`, version 1), looked up at each run by
   `lookUpGit`, which the `@diff` mention shares, never an `extensionDependencies` entry. The members used are typed
-  structurally in `src/core/git.ts` (`enabled`, `getAPI(1)`, `state`, `onDidChangeState`, `repositories`,
-  `Repository.rootUri`, `inputBox.value`, `diff(true)`, and, for `@diff`, `getRepository` and `diffWith`), and the
+  structurally in `src/core/git.ts` (`enabled`, `getAPI(1)`, `git.path`, `state`, `onDidChangeState`, `repositories`,
+  `Repository.rootUri`, `inputBox.value`, and, for `@diff`, `getRepository`), and the
   exports and the API `getAPI(1)` returns are checked at run time. No extension, or exports or an API of another
   shape: "not available"; `enabled` false or `getAPI` throwing (`git.enabled` off, git not found): "disabled". While
   the API's `state` is `uninitialized` its repository list is empty, so a run waits for `initialized`, at most 10
@@ -22,8 +22,10 @@ This file specifies the command "broke-code: Generate commit message". ADR 0004 
   whether to replace it, and anything but "Replace" ends the run with nothing sent; then the chat's selection
   (`controller.snapshot` provider and model, the provider from the user settings, its key from `SecretStorage`, the
   model's size from `brokeCode.contextSizes`); no provider or model: a notification. Then, under a cancellable
-  progress notification, the staged diff (`diff(true)`): empty or only whitespace, "Nothing is staged"; a failed read,
-  its own notification.
+  progress notification, the staged diff (`diffWithoutPdfs(git.path, <root>, ["--cached"], ".")`, `git diff --cached`
+  with every PDF's contents left out and the changed PDFs named on a line before it, `docs/spec/mentions.md`): empty
+  or only whitespace, "Nothing is staged", so a run that staged PDFs alone still sends their names; a failed read,
+  its own notification, over 64 MiB included.
 - The request (`composeCommitRequest`) is a `system` message asking for an English Conventional Commits message (a
   subject of at most 72 characters, asked and never enforced, an optional body saying why, no fence or quotes), then
   the diff as one `user` message; no tool section. Its estimate (`estimateTokens`, at the selected model's ratio of

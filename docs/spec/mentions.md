@@ -38,13 +38,12 @@ This file specifies mentions (`@file`, `@folder`, and the reserved `@problems`, 
   workspace folder inside a git repository. The host's `DiffReader` (`gitDiffs`) runs the shared Git API lookup
   (`lookUpGit`, the commit message's: the same missing and disabled checks and the same wait, at most 10 seconds, for
   `initialized`; Stop during it ends the turn as during any mention read), then, per folder in workspace order,
-  `getRepository(<folder URI>)`, the deepest open repository holding the folder, and `diffWith("HEAD", <path>)`, which
-  runs `git diff HEAD -- <path>` in the repository root; `<path>` is `:(literal)` then the folder relative to the
-  repository's real root, `.` for the root itself (an absolute path equal to the root becomes an empty pathspec, which
-  git refuses). The literal pathspec keeps a folder a repository names `app*`, `[x]`, `?`, or `:e` from matching paths
-  outside it, such as `app-private`; `diffWith` turns each `\` of the path into `/`, so a folder whose path holds one
-  fails, "its path holds a backslash, which the Git extension reads as a folder separator", and git is not run. Never
-  `diffWithHEAD(path)`: it runs `git diff -- <path>`, unstaged only. Untracked files are left out, and a repository
+  `getRepository(<folder URI>)`, the deepest open repository holding the folder, and `diffWithoutPdfs` (`git.ts`),
+  which runs the Git extension's git (`git.path` of its API) in the repository's real root, never through a shell:
+  `git diff --no-ext-diff --no-color HEAD -- <path> ":(exclude,icase,glob)**/*.pdf"`. `<path>` is `:(literal)` then
+  the folder relative to the repository's real root, `.` for the root itself; the literal pathspec keeps a folder a
+  repository names `app*`, `[x]`, `?`, `:e`, or with a `\` from matching paths outside it, such as `app-private`.
+  Untracked files are left out, and a repository
   nested in a folder that is not itself in one is not looked for; nor is a repository the Git extension has not
   opened, such as one above the folder that `git.openRepositoryInParentFolders` keeps closed. `readDiff` builds the
   block: the header counts lines (`@diff (diff, 9 lines)`, `1 line`), and in a multi-root workspace each folder's diff
@@ -60,6 +59,19 @@ This file specifies mentions (`@file`, `@folder`, and the reserved `@problems`, 
   "Not attached for <folder>: the diff could not be read (<cause>)."; the mention result's optional `failedFolders`
   counts them, and the chip shows the line count then ", N folders failed" (`1 folder failed`) in the error color.
   Never silent, and never confused with the full failure. The message is still sent.
+- No diff bound for a provider holds a PDF's contents: `@diff` and the commit message's staged diff
+  (`docs/spec/commit-message.md`) are read by `diffWithoutPdfs` alone. Its exclude pathspec leaves out every path whose
+  name ends with `.pdf` (any case, at any depth, a file named `.pdf` included; `glob` keeps `*` from crossing a `/`, so
+  the files of a folder named `x.pdf` stay in), whatever git would print for it: text, `Binary files differ`, or a
+  textconv's output. The name decides, as for every reader: a PDF renamed to `x.txt` diffs as a new text file, and
+  only the other side of a rename into or out of `.pdf` shows. The changed PDFs left out are named on a line before
+  the diff, from a second `git diff --name-only -z --no-renames` over the same scope and revisions, so a change to PDFs
+  alone is never "no change": `[Changed PDF files left out of this diff, their contents never sent: "docs/a.pdf"]`,
+  each name in JSON quotes, at most 20, then `and N more`. `--no-ext-diff` keeps a configured external diff from
+  running; git runs with `GIT_OPTIONAL_LOCKS=0`, so it never refreshes the index the Source Control view writes, and
+  without `GIT_LITERAL_PATHSPECS`, `GIT_GLOB_PATHSPECS`, `GIT_NOGLOB_PATHSPECS`, and `GIT_ICASE_PATHSPECS`, which
+  would change how the exclude reads. Output past 64 MiB fails the read (`the diff is larger than 64 MiB`). The Source
+  Control view, the Git extension, and `run_command` are unchanged: a command the user approves prints what it prints.
 - `@selection` attaches the text of `window.activeTextEditor`'s primary selection as it stands when the message is
   sent; the other selections of a multi-cursor are left out. `activeTextEditor` is the editor with the focus, else the one
   whose input changed last, so it stays defined while the chat has the focus. The host's `SelectionReader` returns the raw record (the document's URI scheme and file
@@ -120,7 +132,8 @@ This file specifies mentions (`@file`, `@folder`, and the reserved `@problems`, 
   out of scope: it already runs with the user's rights and can read the outside file itself. `search` checks its
   `path` the same way, then ripgrep opens it by name: a folder swapped for a symlink out after the check, a subfolder
   swapped during the walk, or a text file swapped for a PDF after its check, is out of scope for the same reason. Other
-  statuses: `missing`, `binary` (NUL byte in the first 8 KiB), `tooLarge` (over 1 MiB),
+  statuses: `missing`, `binary` (NUL byte in the first 8 KiB), `tooLarge` (over 1 MiB, a PDF excepted: it is read up
+  to 32 MiB and its extracted text cut at 1 MiB, below),
   `unreadable` (any other failure, such as a permission error or a FIFO), `attached`, and `truncated` (cut to its
   first 2,000 lines, then `[truncated: N more lines not shown]`). A reserved mention adds its own statuses
   (`noProblems`, `noEditor`, `emptySelection`).
@@ -138,6 +151,9 @@ This file specifies mentions (`@file`, `@folder`, and the reserved `@problems`, 
 - Whenever a page is not shown whole, the read carries a cut note that names the pages not shown in full
   (`[PDF text cut: pages A-T of T not shown in full; a PDF read keeps at most 1 MiB of text and 2000 pages]`). The
   note is kept out of the text, so the text's lines are the pages' own and a `read_file` range counts the same lines.
+  It names only the pages the PDF read did not keep whole (its 1 MiB and 2,000-page caps), never the lines the 2,000-line
+  cut of a mention or a `read_file` result leaves out: that cut applies to the PDF text on its own, after the read,
+  and says so in its own notice, so pages past line 2,000 of a PDF text under 1 MiB carry no cut note.
   The mention is then `truncated`, even under 2,000 lines: its header ends with `, truncated`, the note follows the
   block once, after the `[truncated: N more lines not shown]` line when the 2,000-line cut applies too, and the chip
   says "truncated to N lines", N the lines attached (`@long.pdf (file, 5 lines, truncated)`, then the block, then the
