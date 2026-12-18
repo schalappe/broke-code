@@ -1,9 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { type ChatModel, type ChatOutcome, type ProviderAccess, type StreamChatOptions, streamChat } from "./client";
 import {
+  COMMIT_MESSAGE_PROMPT,
   CommitMessageGenerator,
   type CommitMessagePorts,
   type CommitRepository,
+  CUT_NOTICE,
   cleanCommitMessage,
   composeCommitRequest,
   type RepositoryLookup,
@@ -91,6 +93,95 @@ describe("composeCommitRequest", () => {
     expect(characters).toBeGreaterThan(100_300);
     expect(estimateTokens(request.messages, 3.5)).toBeLessThanOrEqual(28_672);
     expect(request.partial).toBe(true);
+  });
+
+  describe("with the note naming the PDFs left out before the first file", () => {
+    const note = (names: number) =>
+      `[Changed PDF files left out of this diff, their contents never sent: ${Array.from(
+        { length: names },
+        (_, index) => `"docs/p${index}.pdf"`,
+      ).join(", ")}]\n`;
+    const sentOf = (request: ReturnType<typeof composeCommitRequest>) => {
+      if (request.kind !== "ok") throw new Error(request.kind);
+      expect(estimateTokens(request.messages, 4)).toBeLessThanOrEqual(28_672);
+      return { sent: request.messages[1]?.content ?? "", partial: request.partial };
+    };
+
+    test("sends a change to PDFs alone as the note, whole, or cut as a first file is", () => {
+      expect(sentOf(composeCommitRequest(note(20), 32_768, 4))).toEqual({ sent: note(20), partial: false });
+      const long = "x".repeat(200_000);
+      const { sent, partial } = sentOf(composeCommitRequest(`[${long}]\n`, 32_768, 4));
+      expect(sent.length).toBeGreaterThan(100_000);
+      expect(sent.startsWith(`[${"x".repeat(1000)}`)).toBe(true);
+      expect(partial).toBe(true);
+    });
+
+    test("keeps the note, then whole files while they fit", () => {
+      const first = fileDiff("first.ts", 1_000);
+      const second = fileDiff("second.ts", 2_000);
+      const { sent, partial } = sentOf(composeCommitRequest(note(20) + first + second, 32_768, 4));
+      expect(sent.startsWith(note(20) + first)).toBe(true);
+      expect(sent).not.toContain("second.ts");
+      expect(partial).toBe(true);
+    });
+
+    test("cuts the first file to the room the note leaves, never sending the note alone", () => {
+      const big = fileDiff("big.ts", 5_000);
+      const { sent } = sentOf(composeCommitRequest(note(20) + big, 32_768, 4));
+      const kept = sent.slice(note(20).length, sent.indexOf("\n\n["));
+      expect(sent.startsWith(note(20))).toBe(true);
+      expect(big.startsWith(kept)).toBe(true);
+      expect(kept.length).toBeGreaterThan(100_000);
+    });
+
+    test("cuts a note longer than half the room to that half, so the first file keeps the rest", () => {
+      const long = note(3_000);
+      const big = fileDiff("big.ts", 5_000);
+      const { sent } = sentOf(composeCommitRequest(long + big, 32_768, 4));
+      const fileAt = sent.indexOf("diff --git a/big.ts");
+      expect(fileAt).toBeGreaterThan(0);
+      expect(fileAt).toBeLessThanOrEqual(57_000);
+      expect(long.startsWith(sent.slice(0, fileAt - 1))).toBe(true);
+      expect(sent.length - fileAt).toBeGreaterThan(50_000);
+    });
+
+    describe("under a tiny room", () => {
+      // [>]: At ratio 1 the budget is `floor(7 * size / 8)`, which steps by under 1, so some size gives each room.
+      const sizeFor = (cutRoom: number) => {
+        const budget = COMMIT_MESSAGE_PROMPT.length + `\n\n${CUT_NOTICE}`.length + cutRoom;
+        let size = Math.floor((budget * 8) / 7);
+        while (Math.floor((size * 7) / 8) < budget) size += 1;
+        return size;
+      };
+      const sentAt = (cutRoom: number, diff: string) => {
+        const request = composeCommitRequest(diff, sizeFor(cutRoom), 1);
+        if (request.kind !== "ok") throw new Error(request.kind);
+        expect(request.partial).toBe(true);
+        return request.messages[1]?.content ?? "";
+      };
+      const file = fileDiff("a.ts", 1);
+
+      test("leaves the note and its line break out when the room is 1 character, keeping the file's first", () => {
+        expect(sentAt(1, note(1) + file)).toBe(`d\n\n${CUT_NOTICE}`);
+      });
+
+      test("leaves the note out until its half holds a character and its line break", () => {
+        expect(sentAt(2, note(1) + file)).toBe(`di\n\n${CUT_NOTICE}`);
+        expect(sentAt(3, note(1) + file)).toBe(`dif\n\n${CUT_NOTICE}`);
+        expect(sentAt(4, note(1) + file)).toBe(`[\ndi\n\n${CUT_NOTICE}`);
+        expect(sentAt(5, note(1) + file)).toBe(`[\ndif\n\n${CUT_NOTICE}`);
+      });
+
+      test("keeps a note that fits its half whole, its line break included", () => {
+        expect(sentAt(8, `[a]\n${file}`)).toBe(`[a]\ndiff\n\n${CUT_NOTICE}`);
+        expect(sentAt(7, `[a]\n${file}`)).toBe(`[a\ndiff\n\n${CUT_NOTICE}`);
+      });
+
+      test("refuses a room of 0", () => {
+        const request = composeCommitRequest(note(1) + file, sizeFor(0), 1);
+        expect(request).toEqual({ kind: "contextTooSmall" });
+      });
+    });
   });
 
   test("refuses a context too small to hold the prompt and any of the diff", () => {
@@ -568,19 +659,25 @@ describe("CommitMessageGenerator", () => {
     expect(calls.requests).toEqual([]);
   });
 
-  test("cancel or deactivation while the staged diff is read ends quietly, even when the read then fails", async () => {
+  test("cancel or deactivation while the staged diff is read ends the read, quietly, though the read then fails", async () => {
     for (const stop of ["cancel", "dispose"] as const) {
-      let fail: (error: Error) => void = () => {};
-      const reading = new Promise<string>((_, reject) => (fail = reject));
-      const repository = { ...fakeRepository(), stagedDiff: () => reading };
+      const signals: AbortSignal[] = [];
+      // [>]: As `diffWithoutPdfs` does: the read ends only when its signal kills git, then rejects.
+      const stagedDiff = (signal: AbortSignal) => {
+        signals.push(signal);
+        return new Promise<string>((_, reject) => {
+          signal.addEventListener("abort", () => reject(new Error("the diff read was stopped")), { once: true });
+        });
+      };
+      const repository = { ...fakeRepository(), stagedDiff };
       const { ports, calls } = fakePorts({});
       const generator = new CommitMessageGenerator(ports, english);
       const run = generator.run(found(repository));
-      await waitFor(() => calls.progress === 1);
+      await waitFor(() => signals.length === 1);
       if (stop === "cancel") calls.cancel();
       else generator.dispose();
-      fail(new Error("git failed"));
       await run;
+      expect(signals[0]?.aborted).toBe(true);
       expect(calls.errors).toEqual([]);
       expect(calls.requests).toEqual([]);
       expect(repository.writes).toEqual([]);

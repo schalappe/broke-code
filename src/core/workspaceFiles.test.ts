@@ -16,10 +16,14 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { pdfBytes } from "./pdfFixture";
 import {
   compareNames,
+  isPdfPath,
   locateWriteTarget,
+  readFileOutsideWorkspace,
   readWorkspaceEntry,
+  readWorkspaceEntryAt,
   removeWorkspaceFile,
   truncateLines,
   unwritableText,
@@ -175,6 +179,124 @@ describe("readWorkspaceEntry in one folder", () => {
   test("refuses everything when no folder is open", async () => {
     expect(await readWorkspaceEntry([], "src/main.ts")).toEqual({ status: "outsideWorkspace", kind: "file" });
   });
+
+  /** A read that takes a PDF as its text, never stopped. */
+  const asText = { signal: new AbortController().signal };
+
+  test("names a PDF by its name's end in any case, a file named .pdf included", () => {
+    for (const path of ["/w/a.pdf", "/w/A.PDF", "/w/b.PdF", "/w/.pdf", "/w/.PDF", "/w/x.tar.pdf"]) {
+      expect([path, isPdfPath(path)]).toEqual([path, true]);
+    }
+    for (const path of ["/w/a.pdfx", "/w/pdf", "/w/a.pdf.txt", "/w/a_pdf", "/w/dir.pdf/a.txt"]) {
+      expect([path, isPdfPath(path)]).toEqual([path, false]);
+    }
+  });
+
+  test("reads a PDF, even all-ASCII, as its text only when asked, and as binary from every other reader", async () => {
+    // [>]: All ASCII, so a reader that skipped the name check would give its source as text.
+    const pdf = pdfBytes([["Body text"]]);
+    for (const name of ["paper.pdf", ".pdf", "UPPER.PDF"]) {
+      await writeFile(join(app.path, name), pdf);
+      expect([name, await readWorkspaceEntry([app], name)]).toEqual([name, { status: "binary", kind: "file" }]);
+      expect([name, await readWorkspaceEntryAt([app], join(app.path, name))]).toEqual([
+        name,
+        { status: "binary", kind: "file" },
+      ]);
+      expect([name, await readFileOutsideWorkspace(join(app.path, name))]).toEqual([
+        name,
+        { status: "binary", kind: "file" },
+      ]);
+      expect([name, await readWorkspaceEntry([app], name, {}, [], asText)]).toEqual([
+        name,
+        { status: "ok", kind: "file", text: "[page 1 of 1]\nBody text\n" },
+      ]);
+    }
+    await symlink("paper.pdf", join(app.path, "AGENTS.md"));
+    expect(await readWorkspaceEntryAt([app], join(app.path, "AGENTS.md"))).toEqual({ status: "binary", kind: "file" });
+    expect(await readFileOutsideWorkspace(join(app.path, "AGENTS.md"))).toEqual({ status: "binary", kind: "file" });
+  });
+
+  test("carries a PDF text's cut note beside its text, never in it", async () => {
+    // [>]: A reader answer of two long pages, over the 1 MiB cap in a few lines; the bytes only reach it.
+    await writeFile(join(app.path, "long.pdf"), pdfBytes([["x"]]));
+    const answer = join(base, "long-answer.json");
+    const pages = ["x".repeat(600_000), "y".repeat(1024 * 1024 + 1 - 600_000)];
+    await writeFile(answer, JSON.stringify({ status: "ok", pageCount: 3, pages, cut: true }));
+    const reader = join(base, "long-reader");
+    await writeFile(reader, `#!/bin/sh\ncat >/dev/null\ncat '${answer}'\n`);
+    await chmod(reader, 0o755);
+    const entry = await readWorkspaceEntry([app], "long.pdf", { pdf: { sandboxExec: reader } }, [], asText);
+    expect(entry).toMatchObject({
+      status: "ok",
+      kind: "file",
+      cutNote:
+        "[PDF text cut: pages 2-3 of 3 not shown in full; a PDF read keeps at most 1 MiB of text and 2000 pages]",
+    });
+    const text = entry.status === "ok" && entry.kind === "file" ? entry.text : "";
+    expect(text.startsWith("[page 1 of 3]\nxxx")).toBe(true);
+    expect(text.split("\n").length).toBe(5);
+    expect(text).not.toContain("PDF text cut");
+  });
+
+  test("decides PDF or text by the real path's name, through a symlink either way", async () => {
+    await mkdir(join(app.path, "alias"));
+    await writeFile(join(app.path, "alias", "real.pdf"), pdfBytes([["Linked text"]]));
+    await writeFile(join(app.path, "alias", "real.txt"), "%PDF-1.4 but text\n");
+    await symlink("real.pdf", join(app.path, "alias", "to-pdf.txt"));
+    await symlink("real.txt", join(app.path, "alias", "to-text.pdf"));
+    expect(await readWorkspaceEntry([app], "alias/to-pdf.txt", {}, [], asText)).toEqual({
+      status: "ok",
+      kind: "file",
+      text: "[page 1 of 1]\nLinked text\n",
+    });
+    expect(await readWorkspaceEntry([app], "alias/to-text.pdf", {}, [], asText)).toEqual({
+      status: "ok",
+      kind: "file",
+      text: "%PDF-1.4 but text\n",
+    });
+  });
+
+  test("refuses to write a PDF, all-ASCII or new, and still writes a text file that starts with %PDF", async () => {
+    await writeFile(join(app.path, "ascii.PDF"), pdfBytes([["Plain"]]));
+    await writeFile(join(app.path, "starts.txt"), "%PDF-1.4\n");
+    await mkdir(join(app.path, "dot"));
+    await writeFile(join(app.path, "dot", ".pdf"), pdfBytes([["Plain"]]));
+    expect(await locateWriteTarget([app], "ascii.PDF")).toEqual({ status: "pdf" });
+    expect(await locateWriteTarget([app], "dot/.pdf")).toEqual({ status: "pdf" });
+    expect(await locateWriteTarget([app], "dot/.Pdf")).toEqual({ status: "pdf" });
+    expect(await locateWriteTarget([app], "new/report.pdf")).toEqual({ status: "pdf" });
+    expect(await locateWriteTarget([app], "starts.txt")).toMatchObject({ status: "ok", before: "%PDF-1.4\n" });
+  });
+
+  test("gives a symlink, folder, or outside reason before the PDF refusal", async () => {
+    await writeFile(join(app.path, "real.pdf"), pdfBytes([["Plain"]]));
+    await symlink("real.pdf", join(app.path, "link.pdf"));
+    await symlink(join(base, "outside.txt"), join(app.path, "away.pdf"));
+    await mkdir(join(app.path, "slides.pdf"));
+    expect(await locateWriteTarget([app], "link.pdf")).toEqual({ status: "symlink" });
+    expect(await locateWriteTarget([app], "away.pdf")).toEqual({ status: "outsideWorkspace" });
+    expect(await locateWriteTarget([app], "slides.pdf")).toEqual({ status: "folder" });
+    expect(await locateWriteTarget([app], "../elsewhere.pdf")).toEqual({ status: "outsideWorkspace" });
+  });
+
+  test("loads a PDF's bytes only while its read's deadline holds, asked before each chunk", async () => {
+    await writeFile(join(app.path, "late.pdf"), pdfBytes([["Late"]]));
+    const seam = { pdf: { sandboxExec: "/nonexistent/sandbox-exec", timeoutMs: 0 } };
+    expect(await readWorkspaceEntry([app], "late.pdf", seam, [], asText)).toEqual({
+      status: "unreadable",
+      kind: "file",
+      cause: "reading the PDF took over 0 seconds",
+    });
+  });
+
+  test("refuses a PDF over 32 MiB whole, before any reader runs", async () => {
+    await writeFile(join(app.path, "huge.pdf"), Buffer.alloc(32 * 1024 * 1024 + 1));
+    expect(await readWorkspaceEntry([app], "huge.pdf", {}, [], asText)).toEqual({
+      status: "unreadable",
+      kind: "file",
+      cause: "the PDF is larger than 32 MiB",
+    });
+  });
 });
 
 describe("readWorkspaceEntry with read-only roots", () => {
@@ -326,6 +448,41 @@ describe("readWorkspaceEntry while the path changes", () => {
     });
   });
 
+  test("judges a file swapped for a symlink inside by the name of the file it opened", async () => {
+    const pdf = pdfBytes([["Swapped in"]]);
+    await writeFile(join(app.path, "swap-target.pdf"), pdf);
+    await writeFile(join(app.path, "swap-target.txt"), "plain\n");
+    const swapTo = (name: string, target: string) => async () => {
+      await unlink(join(app.path, name));
+      await symlink(target, join(app.path, name));
+    };
+    const asText = { signal: new AbortController().signal };
+    for (const pdfRead of [undefined, asText]) {
+      // [>]: The last round left a link there: writing through it would replace the PDF.
+      await rm(join(app.path, "swap-notes.txt"), { force: true });
+      await writeFile(join(app.path, "swap-notes.txt"), "plain\n");
+      const read = await readWorkspaceEntry(
+        [app],
+        "swap-notes.txt",
+        { beforeOpen: swapTo("swap-notes.txt", "swap-target.pdf") },
+        [],
+        pdfRead,
+      );
+      expect(read).toEqual(
+        pdfRead
+          ? { status: "ok", kind: "file", text: "[page 1 of 1]\nSwapped in\n" }
+          : { status: "binary", kind: "file" },
+      );
+    }
+    await writeFile(join(app.path, "swap-paper.pdf"), pdf);
+    const beforeOpen = swapTo("swap-paper.pdf", "swap-target.txt");
+    expect(await readWorkspaceEntry([app], "swap-paper.pdf", { beforeOpen }, [], asText)).toEqual({
+      status: "ok",
+      kind: "file",
+      text: "plain\n",
+    });
+  });
+
   test("refuses a folder swapped for a symlink to an outside folder after the check", async () => {
     await mkdir(join(app.path, "listed"));
     const swap = async () => {
@@ -336,6 +493,58 @@ describe("readWorkspaceEntry while the path changes", () => {
       status: "outsideWorkspace",
       kind: "folder",
     });
+  });
+});
+
+describe("readFileOutsideWorkspace while the path changes", () => {
+  test("judges a file swapped for a symlink before the open by the name of the file it opened", async () => {
+    const folder = join(base, "outside-swap");
+    await mkdir(folder);
+    await writeFile(join(folder, "paper.pdf"), pdfBytes([["Body text"]]));
+    await writeFile(join(folder, "AGENTS.md"), "# Notes\n");
+    const swap = async () => {
+      await unlink(join(folder, "AGENTS.md"));
+      await symlink("paper.pdf", join(folder, "AGENTS.md"));
+    };
+    expect(await readFileOutsideWorkspace(join(folder, "AGENTS.md"), { beforeOpen: swap })).toEqual({
+      status: "binary",
+      kind: "file",
+    });
+  });
+
+  test("refuses a file its path no longer names once open", async () => {
+    // [>]: The link moves to another file between the resolve and the open, so the handle holds the old target.
+    const folder = join(base, "outside-relink");
+    await mkdir(folder);
+    await writeFile(join(folder, "first.md"), "first\n");
+    await writeFile(join(folder, "second.md"), "second\n");
+    await symlink("first.md", join(folder, "AGENTS.md"));
+    const relink = async () => {
+      await unlink(join(folder, "AGENTS.md"));
+      await symlink("second.md", join(folder, "AGENTS.md"));
+    };
+    expect(await readFileOutsideWorkspace(join(folder, "AGENTS.md"), { beforeOpen: relink })).toEqual({
+      status: "unreadable",
+      kind: "file",
+      cause: "the file changed while read",
+    });
+    expect(await readFileOutsideWorkspace(join(folder, "AGENTS.md"))).toEqual({
+      status: "ok",
+      kind: "file",
+      text: "second\n",
+    });
+  });
+  test("refuses a file removed once open as changed, never as missing", async () => {
+    const folder = join(base, "outside-removed");
+    await mkdir(folder);
+    await writeFile(join(folder, "AGENTS.md"), "# Notes\n");
+    const remove = () => unlink(join(folder, "AGENTS.md"));
+    expect(await readFileOutsideWorkspace(join(folder, "AGENTS.md"), { afterOpen: remove })).toEqual({
+      status: "unreadable",
+      kind: "file",
+      cause: "the file changed while read",
+    });
+    expect(await readFileOutsideWorkspace(join(folder, "AGENTS.md"))).toEqual({ status: "missing", kind: "file" });
   });
 });
 

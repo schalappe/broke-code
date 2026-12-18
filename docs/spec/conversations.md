@@ -43,7 +43,7 @@ This file specifies how conversations are saved, listed, pruned, and reopened, a
   reads the rest (ADR 0003), such as a mention's `range` (`@selection`), `failedFolders` (a partial `@diff`, a
   positive whole number), an assistant entry's `summary` (`true` only), and a tool step's `undone` (`true` only), validated when present: any other shape makes the record invalid. A new value of an existing field keeps it too, such as the mention kinds `problems`,
   `diff`, and `selection` and the statuses `noProblems`, `noChanges`, `noRepository`, `gitUnavailable`, `noEditor`,
-  and `emptySelection`, each validated: an older build skips such a record as invalid and keeps it on disk (accepted,
+  `emptySelection`, and `noSelectableText` (a PDF without selectable text), each validated: an older build skips such a record as invalid and keeps it on disk (accepted,
   ADR 0003, 2026-11-11). An unknown kind or status makes the record invalid. It holds no API key and nothing else of `ProviderAccess`; a failed reply's error keeps the provider's base
   URL for display, since it is user settings, not a secret, and has any echo of the API key in the provider's text
   replaced by `[API key]` before it is saved (`docs/spec/provider.md`). Files saved before that replacement are not

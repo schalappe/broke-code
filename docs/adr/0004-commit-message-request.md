@@ -86,3 +86,37 @@ A folder whose diff fails beside a folder with a diff no longer fails the whole 
 failed and why; the chip counts the failed folders in the error color. Failing the whole mention threw away diffs that
 were read; leaving the folder out would pass its failure silently. With no diff read, a failure still fails the
 mention.
+
+## Note (2026-12-18): diffs bound for a provider leave PDFs out, so broke-code runs git itself
+
+Reading PDF text (`docs/spec/mentions.md`) keeps a PDF's bytes away from the provider, but `@diff` and the commit
+message sent whatever `git diff` printed, the raw source of a PDF git reads as text included. Both diffs now leave
+out every path whose name ends with `.pdf`, with one exclude pathspec, `:(exclude,icase,glob)**/*.pdf`, beside the
+folder's literal pathspec, and name the changed PDFs on a line before the diff (`diffWithoutPdfs` in
+`src/core/git.ts`). The Git extension's API cannot pass it: `diffWith(ref, path)` and `diff(cached)` take one path or
+none, and API 1 has no way to run another git command. So this reverses the option rejected above: broke-code now runs
+`git diff` with `child_process.execFile`, never a shell, using the git the extension found and runs (`git.path` of its
+API, which honors the `git.path` setting), in the root of a repository the extension opened. The extension still
+finds the repositories and owns the input box, so this adds no second way to find git and no second repository list.
+
+Native filtering was chosen over removing `diff --git` sections from the output: git quotes some paths, a rename
+spans two names, and a textconv or external diff changes what a section looks like, so a parser would have to follow
+git's output format exactly. The pathspec acts before git prints anything. `--no-ext-diff` keeps an external diff from
+running and printing something other than a patch. `--no-textconv` keeps a repository's `textconv` filter from
+running a program and printing its output in place of a file's, and `--submodule=short` keeps `diff.submodule` from
+printing a submodule's files, where this repository's pathspec does not reach; a submodule shows only as the commit
+hashes it moved between. The pathspec environment variables are dropped, since `GIT_LITERAL_PATHSPECS=1` turns the
+exclude into a literal path that matches nothing. `GIT_OPTIONAL_LOCKS=0` keeps the read from refreshing the index.
+
+The caps are per git run, not per read. A read runs git twice, the patch then the changed names: the patch's output
+is capped at 64 MiB, which ends the uncapped read this ADR's consequences named, and the names' at 8 MiB, a list far
+longer than any patch under 64 MiB needs, so one read holds at most 72 MiB. Each run has a 30-second timeout.
+On timeout, Stop (`@diff`), or Cancel (the commit message), `execFile` sends SIGTERM to its direct child only.
+It does not signal descendants directly. If a wrapper starts Git as a separate process, Git may continue running
+unless the wrapper forwards the signal. The two runs are not one snapshot:
+a change staged between them can be named and not shown, or shown and not named. Only the note can be wrong, since each patch leaves
+every PDF out, so the runs stay separate rather than lock the repository, which the Source Control view also writes.
+A folder whose path holds a `\` is now diffed, since no path goes through `diffWith` any more.
+Verified against git 2.56.1 in `src/core/git.test.ts`: added, deleted, changed, and renamed PDFs, `.PDF`, a file
+named `.pdf`, a folder named `x.pdf` (kept), folder scope, `GIT_LITERAL_PATHSPECS`, `GIT_EXTERNAL_DIFF`, a
+repository configuring `diff.submodule=diff` and a `textconv` filter, Stop killing git, and the names' cap.

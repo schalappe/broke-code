@@ -76,19 +76,27 @@ This file says which file holds which responsibility. Update it when a module ga
   panel showed), the model list (`modelList.ts`: `emptyModelsLabel`, why the list is empty, for the
   header's select and the Quick Pick; `modelChoices`, the rows `/model` opens; `chooseModel`, the `/model` pick over a
   pick port the host fills with `showQuickPick`), workspace file access (`workspaceFiles.ts`: the inside-workspace check and its read-only
-  roots (the loaded skills' folders outside the workspace, for reads only), capped reads, one-level listings, line truncation and `cutLineRange`, the line range `read_file` shows, the write boundary and atomic writes, `removeWorkspaceFile`, the remove with the write's checks, with `node:fs`), mentions (`mentions.ts`: token detection, picked and typed
+  roots (the loaded skills' folders outside the workspace, for reads only), capped reads, a PDF (`isPdfPath`) read as its PDF text on request (`pdf`) and as binary otherwise, one-level listings, line truncation and `cutLineRange`, the line range `read_file` shows, the write boundary (which refuses a PDF) and atomic writes, `removeWorkspaceFile`, the remove with the write's checks, with `node:fs`), mentions (`mentions.ts`: token detection, picked and typed
   mentions merged, reading, the text the model receives, and `cutToMentionCaps`, the cut of a reserved mention's text),
+  the PDF text (`pdfText.ts`: `readPdfText`, the slots that bound simultaneous PDF reads and their wait, Stop,
+  PDFKit run as `osascript` under `sandbox-exec` with `PDF_SANDBOX_PROFILE`, the checked bytes over stdin, its time
+  and output caps, the page text clipped natively before it crosses into JavaScript, the check of its answer, and its
+  causes; `pagedText`, the page lines, the 1 MiB and 2,000-page
+  cuts, and the cut note kept apart from the extracted lines),
   the reserved mentions (`reservedMentions.ts`: `RESERVED_MENTIONS`, the table a new name is added to, `MentionKind`,
   `NOTHING_TO_ATTACH`, the statuses of a neutral chip, and
   `pickedPath`, the `@./<name>` a menu pick inserts), the
   mention reader the host builds (`mentionReader.ts`: a reserved name to its reader over its host source, any other
-  path to `readMention`), `@problems` (`problems.ts`: the raw `Diagnostic` the host's `DiagnosticsReader` returns, and
+  path to `readMention`, a PDF as its PDF text), `@problems` (`problems.ts`: the raw `Diagnostic` the host's `DiagnosticsReader` returns, and
   `readProblems`, the filter, order, line format, and caps; also `workspacePath`, an absolute path as the file index
   writes it), `@diff` (`diff.ts`: the raw `FolderDiff` per workspace folder the host's `DiffReader` returns, and
   `readDiff`, the status, the multi-root layout, the failed folders of a partial diff, and caps), the Git API lookup
   (`git.ts`: `lookUpGit` over the extension handle the host passes, its availability checks and its wait for
-  `initialized` with an injectable timeout, the structural typing of the members used, and `gitDiffReader`, the
-  `@diff` port, with the repository-relative literal pathspec and git's `stderr` as the cause), `@selection` (`selection.ts`: the raw `EditorSelection` the
+  `initialized` with an injectable timeout, the structural typing of the members used, `gitDiffReader`, the
+  `@diff` port, with the repository-relative literal pathspec and git's `stderr` as the cause, and `diffWithoutPdfs`,
+  the one reader of a diff bound for a provider, `@diff`'s and the commit message's: the Git extension's git run
+  directly, every PDF left out by one exclude pathspec and named in a note, the repository's textconv and submodule
+  settings overridden, each git run's output and time capped and killed by Stop or Cancel), `@selection` (`selection.ts`: the raw `EditorSelection` the
   host's `SelectionReader` returns, `editorSelection`, that record from a structural text editor, and `readSelection`, the workspace check, the line range, and the caps), the quick fix "Fix with broke-code" (`quickFix.ts`: `fixDraft`, the
   diagnostics it is offered on and the draft it fills, and `parseDiagnostic`, the check of its command's argument), the editor drafts on their way to the webview
   (`draftQueue.ts`: `DraftQueue`, an editor draft queued once the chat shows, a returned queued text at once (`queue`),
@@ -121,7 +129,7 @@ This file says which file holds which responsibility. Update it when a module ga
   when given (the eval bench only), `environment`, the child's whole environment in place of the host's, and
   `launcher`, a program and its arguments placed before `<shell> -c <command>`, and
   `commandShell` picks the shell), and the read tools (`tools.ts`: `list_files` over the mention reader, `read_file` over the same read and its own line range, header, and notice, `search`
-  over ripgrep with its candidate paths, bounded `ok` or `error` results, each also reaching the loaded skills' folders
+  over ripgrep with its candidate paths, PDF files left out (`SKIP_PDF_ARGS`, `isPdfPath`), bounded `ok` or `error` results, each also reaching the loaded skills' folders
   by absolute path), the write tools (`writeTools.ts`:
   `write_file` and `edit_file` plan a change `{ path, target, before, after }` and never write; an applier port writes
   it, `fileApplier` straight to disk for the tests and the eval, `approvalApplier` around it in the extension: the
@@ -171,7 +179,8 @@ This file says which file holds which responsibility. Update it when a module ga
   needs, and `IMPLEMENT_PLAN_TEXT`). `markdownCode.ts`, `suggestions.ts`, `reservedMentions.ts`, `modelList.ts`, `conversation.ts`,
   `history.ts`, `lastTurn.ts`, `providerError.ts`, and `turnEndText.ts` import nothing from
   `node:`, since the webview loads them. Unit tests sit next to them as `*.test.ts`, because `bun test` cannot load `vscode`. `tlsFixture.ts`
-  generates test certificates with `/usr/bin/openssl` at test time; no private key is committed.
+  generates test certificates with `/usr/bin/openssl` at test time; no private key is committed. `pdfFixture.ts`
+  writes the test PDFs by hand and encrypts one with PDFKit at test time; no PDF is committed.
   `conversationFixture.ts` is the in-memory conversation file port for tests.
 - `src/extension/`: the extension host glue (activation, the mention reader with the diagnostics `@problems` reads,
   `vscode.languages.getDiagnostics()` as raw records, the git diffs `@diff` reads, through the Git API lookup the

@@ -118,6 +118,8 @@ export function describeMention(mention: MentionResult): string {
       return l10n.t("binary file, not attached");
     case "tooLarge":
       return l10n.t("over 1 MiB, not attached");
+    case "noSelectableText":
+      return l10n.t("no selectable text, not attached");
     case "unreadable":
       return l10n.t("could not be read");
     case "noProblems":

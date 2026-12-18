@@ -42,7 +42,10 @@ export type CommitRequest = { kind: "ok"; messages: ChatMessage[]; partial: bool
  * (`fillsContext`): for 32,768 tokens, 28,672 tokens, so 114,688 characters for the system prompt and the diff together
  * at ratio 4, 100,352 at 3.5. A diff over that is cut between files, on the lines starting with `diff --git `: whole
  * files in order while they fit. When the first file alone exceeds the room, it is cut to it, between characters. A
- * cut diff ends with `CUT_NOTICE`.
+ * cut diff ends with `CUT_NOTICE`. Text before the first file, the note naming the PDFs left out (`diffWithoutPdfs`),
+ * goes first and counts against the room, but takes at most half of it, rounded down and its line break included,
+ * when files follow, cut beyond, so the first file always keeps room; a note cut to nothing is left out with its line
+ * break. With no file after it (only PDFs staged), it is the diff and is cut as a first file is.
  */
 export function composeCommitRequest(diff: string, contextSize: number, ratio: number): CommitRequest {
   const budget = largestFittingCharacters(contextSize, ratio);
@@ -51,13 +54,27 @@ export function composeCommitRequest(diff: string, contextSize: number, ratio: n
 
   const cutRoom = room - `\n\n${CUT_NOTICE}`.length;
   if (cutRoom <= 0) return { kind: "contextTooSmall" };
-  const files = splitFiles(diff);
+  const parts = splitFiles(diff);
+  const lead = parts[0]?.startsWith("diff --git ") ? "" : (parts.shift() ?? "");
+  const [first] = parts;
+  if (first === undefined) return cutContent(cutText(lead, cutRoom));
+  // [!]: The note is metadata: it must never leave the first file's patch without room (a long list of PDF names).
+  // Its line break counts within its half, and a note cut to nothing drops it, so the file keeps at least 1 character.
+  const noteRoom = Math.floor(cutRoom / 2);
+  const noteHead = lead.length <= noteRoom ? lead : cutText(lead, Math.max(0, noteRoom - 1));
+  const note = noteHead === "" || noteHead === lead ? noteHead : `${noteHead}\n`;
+  const fileRoom = cutRoom - note.length;
   let kept = "";
-  for (const file of files) {
-    if (kept.length + file.length > cutRoom) break;
+  for (const file of parts) {
+    if (kept.length + file.length > fileRoom) break;
     kept += file;
   }
-  if (kept === "") kept = cutText(files[0] ?? "", cutRoom);
+  if (kept === "") kept = cutText(first, fileRoom);
+  return cutContent(note + kept);
+}
+
+/** The partial request for the diff cut to `kept`, `CUT_NOTICE` after it. */
+function cutContent(kept: string): CommitRequest {
   const content = `${kept.replace(/\n+$/, "")}\n\n${CUT_NOTICE}`;
   return { kind: "ok", messages: messagesOf(content), partial: true };
 }
@@ -122,14 +139,15 @@ function unwrap(text: string): string | undefined {
 /**
  * A git repository as the command uses it. `root`: its root folder's path, which tells two repositories apart.
  * `name`: the root folder's name, for messages. The input box is the Source Control view's commit message box.
- * `stagedDiff`: the staged changes as `git diff --cached` prints them.
+ * `stagedDiff`: the staged changes as `git diff --cached` prints them, PDFs left out (`diffWithoutPdfs`); `signal`
+ * (Cancel, deactivation) sends SIGTERM to the direct Git child only.
  */
 export type CommitRepository = {
   root: string;
   name: string;
   readInputBox(): string;
   writeInputBox(message: string): void;
-  stagedDiff(): Promise<string>;
+  stagedDiff(signal: AbortSignal): Promise<string>;
 };
 
 /**
@@ -278,7 +296,7 @@ export class CommitMessageGenerator {
     const { l10n } = this;
     let diff: string;
     try {
-      diff = await repository.stagedDiff();
+      diff = await repository.stagedDiff(signal);
     } catch (error) {
       if (signal.aborted) return { kind: "stopped" };
       return {

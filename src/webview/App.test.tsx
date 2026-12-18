@@ -1310,6 +1310,7 @@ describe("mentions", () => {
       { path: "../out.txt", kind: "file", status: "outsideWorkspace" },
       { path: "img.png", kind: "file", status: "binary" },
       { path: "huge.log", kind: "file", status: "tooLarge" },
+      { path: "scan.pdf", kind: "file", status: "noSelectableText" },
       { path: "locked", kind: "file", status: "unreadable" },
     ]);
     const chip = (state: "chip" | "chip failed", kind: string, path: string, status: string) =>
@@ -1323,11 +1324,12 @@ describe("mentions", () => {
       chip("chip failed", "file", "../out.txt", "outside the workspace"),
       chip("chip failed", "file", "img.png", "binary file, not attached"),
       chip("chip failed", "file", "huge.log", "over 1 MiB, not attached"),
+      chip("chip failed", "file", "scan.pdf", "no selectable text, not attached"),
       chip("chip failed", "file", "locked", "could not be read"),
     ]) {
       expect(html).toContain(expected);
     }
-    expect(html.match(/<li class="chip/g)).toHaveLength(9);
+    expect(html.match(/<li class="chip/g)).toHaveLength(10);
   });
 
   test("shows a @problems chip with its kind and count, and a neutral one when there was nothing to attach", () => {
