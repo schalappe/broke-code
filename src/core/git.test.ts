@@ -1,6 +1,15 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -13,6 +22,7 @@ import {
   gitDiffReader,
   lookUpGit,
   MAX_DIFF_BYTES,
+  MAX_NAMES_BYTES,
   noteLeftOutPdfs,
 } from "./git";
 
@@ -49,6 +59,9 @@ const active = (exports: unknown): ExtensionHandle => ({
 });
 
 const gitExports = (api: GitApi, enabled = true) => ({ enabled, getAPI: () => api });
+
+/** A signal that never aborts. */
+const live = new AbortController().signal;
 
 describe("lookUpGit", () => {
   test("reports gitUnavailable without the Git extension", async () => {
@@ -193,7 +206,7 @@ describe("gitDiffReader", () => {
   test("reports gitUnavailable when the lookup finds no usable Git extension", async () => {
     for (const kind of ["gitUnavailable", "gitDisabled"] as const) {
       const reader = gitDiffReader(async () => ({ kind }), uri);
-      expect(await reader.read([{ name: "app", path: scratch }])).toEqual({ kind: "gitUnavailable" });
+      expect(await reader.read([{ name: "app", path: scratch }], live)).toEqual({ kind: "gitUnavailable" });
     }
   });
 
@@ -206,7 +219,7 @@ describe("gitDiffReader", () => {
       }),
       uri,
     );
-    expect(await reader.read([{ name: "app", path: scratch }])).toEqual({
+    expect(await reader.read([{ name: "app", path: scratch }], live)).toEqual({
       kind: "read",
       folders: [{ kind: "noRepository" }],
     });
@@ -235,11 +248,14 @@ describe("gitDiffReader", () => {
     test("diffs the root, a folder below it, and a linked folder against HEAD, staged and unstaged together", async () => {
       git("add", "packages/app/own.txt");
       writeFileSync(join(root, "packages", "app", "own.txt"), "three\n");
-      const read = await reader.read([
-        { name: "repo", path: root },
-        { name: "app", path: join(root, "packages", "app") },
-        { name: "linked", path: linked },
-      ]);
+      const read = await reader.read(
+        [
+          { name: "repo", path: root },
+          { name: "app", path: join(root, "packages", "app") },
+          { name: "linked", path: linked },
+        ],
+        live,
+      );
       if (read.kind !== "read") throw new Error(`unexpected ${read.kind}`);
       const [whole, app, link] = read.folders.map((folder) => (folder.kind === "diff" ? folder.text : ""));
       expect(changedFiles(whole!)).toEqual(Object.keys(files).toSorted());
@@ -249,7 +265,10 @@ describe("gitDiffReader", () => {
     });
 
     test("diffs only the folder's own files, whatever wildcard, magic, or backslash its name holds", async () => {
-      const read = await reader.read(folders.map((name) => ({ name, path: join(root, name) })));
+      const read = await reader.read(
+        folders.map((name) => ({ name, path: join(root, name) })),
+        live,
+      );
       if (read.kind !== "read") throw new Error(`unexpected ${read.kind}`);
       expect(read.folders.map((folder) => (folder.kind === "diff" ? changedFiles(folder.text) : folder))).toEqual(
         folders.map((folder) => [`${folder}/own.txt`]),
@@ -286,7 +305,7 @@ describe("gitDiffReader", () => {
         found(() => repository(root)),
         uri,
       );
-      const read = await reader.read([{ name: "docs", path: join(root, "docs") }]);
+      const read = await reader.read([{ name: "docs", path: join(root, "docs") }], live);
       if (read.kind !== "read" || read.folders[0]?.kind !== "diff") throw new Error("unexpected read");
       const { text } = read.folders[0];
       // [>]: A PDF renamed to `now.txt` is text by its name, so it diffs as a new file; the PDF it was is named.
@@ -311,7 +330,7 @@ describe("gitDiffReader", () => {
       process.env.GIT_LITERAL_PATHSPECS = "1";
       process.env.GIT_EXTERNAL_DIFF = fakeGit("external-diff", `touch '${marker}'`);
       try {
-        const text = await diffWithoutPdfs("git", root, ["--cached"], ".");
+        const text = await diffWithoutPdfs("git", root, ["--cached"], ".", live);
         expect(changedFiles(text)).toEqual(["docs/now.txt", "docs/was.txt"]);
         expect(text.split("\n")[0]).toBe(
           noteLeftOutPdfs(["docs/gone.pdf", "docs/new.pdf", "docs/now.pdf", "docs/was.pdf"]),
@@ -328,9 +347,93 @@ describe("gitDiffReader", () => {
     test("reads a change to PDFs alone as the note, never as no change", async () => {
       const only = gitRepository("pdf-only", { "a.pdf": pdf });
       writeFileSync(join(only.root, "a.pdf"), `${pdf}more\n`);
-      expect(await diffWithoutPdfs("git", only.root, ["HEAD"], ":(literal).")).toBe(`${noteLeftOutPdfs(["a.pdf"])}\n`);
-      expect(await diffWithoutPdfs("git", only.root, ["--cached"], ".")).toBe("");
+      expect(await diffWithoutPdfs("git", only.root, ["HEAD"], ":(literal).", live)).toBe(
+        `${noteLeftOutPdfs(["a.pdf"])}\n`,
+      );
+      expect(await diffWithoutPdfs("git", only.root, ["--cached"], ".", live)).toBe("");
     });
+  });
+
+  test("shows a submodule as the commits it moved between and runs no textconv, whatever the repository configures", async () => {
+    const { root, git } = gitRepository("configured", { "a.txt": "one\n", ".gitattributes": "*.txt diff=shout\n" });
+    const inner = gitRepository("configured/sub", { "inner.txt": "inner\n", "inner.pdf": "%PDF-1.4 PDFSOURCE\n" });
+    const commit = ["-c", "user.name=test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"];
+    git("add", "sub");
+    git(...commit, "commit", "-qm", "2");
+    const before = inner.git("rev-parse", "HEAD").trim();
+    writeFileSync(join(inner.root, "inner.txt"), "SUBMODULE TEXT\n");
+    writeFileSync(join(inner.root, "inner.pdf"), "%PDF-1.4 PDFSOURCE changed\n");
+    inner.git(...commit, "commit", "-qam", "2");
+    const after = inner.git("rev-parse", "HEAD").trim();
+    writeFileSync(join(root, "a.txt"), "two\n");
+    // [>]: Harmless stand-ins for what a repository's own config can ask: the submodule's files in the diff, and a
+    // program run on each `.txt` whose output replaces it.
+    const marker = join(scratch, "textconv-ran");
+    git("config", "diff.submodule", "diff");
+    git("config", "diff.shout.textconv", fakeGit("textconv", `touch '${marker}'; sed 's/^/TEXTCONV /' "$1"`));
+    git("add", "a.txt", "sub");
+    // [>]: Plain `git diff` obeys both, so the fixture holds what the flags must override.
+    const plain = git("diff", "--cached");
+    expect(plain).toContain("SUBMODULE TEXT");
+    expect(plain).toContain("TEXTCONV");
+    rmSync(marker);
+
+    for (const args of [["HEAD"], ["--cached"]]) {
+      const text = await diffWithoutPdfs("git", root, args, ".", live);
+      expect(changedFiles(text)).toEqual(["a.txt", "sub"]);
+      expect(text).toContain("-one\n+two\n");
+      expect(text).toContain(`-Subproject commit ${before}\n+Subproject commit ${after}\n`);
+      for (const absent of ["SUBMODULE TEXT", "PDFSOURCE", "TEXTCONV", "inner"]) expect(text).not.toContain(absent);
+    }
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  test("reads the patch, then the names, each git run asked for what the rule needs", async () => {
+    const root = join(scratch, "order");
+    mkdirSync(root);
+    const log = join(scratch, "order.log");
+    await diffWithoutPdfs(fakeGit("git-log", `echo "$*" >> '${log}'`), root, ["--cached"], ".", live);
+    expect(readFileSync(log, "utf8").split("\n")).toEqual([
+      "diff --no-ext-diff --no-textconv --submodule=short --no-color --cached -- . :(exclude,icase,glob)**/*.pdf",
+      "diff --name-only -z --no-renames --cached -- .",
+      "",
+    ]);
+  });
+
+  test("ends git at once when the read is stopped, and says stopped rather than failed", async () => {
+    const root = join(scratch, "slow");
+    mkdirSync(root);
+    const pids = join(scratch, "slow.pid");
+    // [>]: `exec`, so the pid written is the one git's runner holds and kills.
+    const gitPath = fakeGit("git-slow", `echo $$ > '${pids}'; exec sleep 30`);
+    const stop = new AbortController();
+    const reading = diffWithoutPdfs(gitPath, root, ["HEAD"], ".", stop.signal);
+    while (!existsSync(pids)) await Bun.sleep(5);
+    stop.abort();
+    await expect(reading).rejects.toThrow("the diff read was stopped");
+    const pid = Number(readFileSync(pids, "utf8"));
+    await Bun.sleep(50);
+    expect(() => process.kill(pid, 0)).toThrow();
+    rmSync(pids);
+
+    const halt = new AbortController();
+    const reader = gitDiffReader(
+      found(() => repository(root), gitPath),
+      uri,
+    );
+    const read = reader.read([{ name: "slow", path: root }], halt.signal);
+    while (!existsSync(pids)) await Bun.sleep(5);
+    halt.abort();
+    expect(await read).toEqual({ kind: "stopped" });
+  });
+
+  test("fails a list of changed files past its own cap", async () => {
+    const root = join(scratch, "many");
+    mkdirSync(root);
+    const body = `case "$*" in *name-only*) head -c ${MAX_NAMES_BYTES + 1} /dev/zero | tr '\\0' x;; esac`;
+    await expect(diffWithoutPdfs(fakeGit("git-many", body), root, ["HEAD"], ".", live)).rejects.toThrow(
+      "the list of changed files is larger than 8 MiB",
+    );
   });
 
   test("names at most 20 left-out PDFs, each in JSON quotes, and counts the rest", () => {
@@ -352,7 +455,7 @@ describe("gitDiffReader", () => {
       gitDiffReader(
         found(() => repository(root), gitPath),
         uri,
-      ).read([{ name: "causes", path: root }]);
+      ).read([{ name: "causes", path: root }], live);
     expect(await read(fakeGit("git-fatal", scripts[0]!))).toEqual({
       kind: "read",
       folders: [{ kind: "failed", cause: "fatal: bad revision 'HEAD'" }],
@@ -375,7 +478,7 @@ describe("gitDiffReader", () => {
     const root = join(scratch, "huge");
     mkdirSync(root);
     const gitPath = fakeGit("git-huge", `head -c ${MAX_DIFF_BYTES + 1} /dev/zero | tr '\\0' x`);
-    await expect(diffWithoutPdfs(gitPath, root, ["HEAD"], ".")).rejects.toThrow("the diff is larger than 64 MiB");
+    await expect(diffWithoutPdfs(gitPath, root, ["HEAD"], ".", live)).rejects.toThrow("the diff is larger than 64 MiB");
   });
 
   test("reports a folder that no longer exists as failed, without running git", async () => {
@@ -384,7 +487,7 @@ describe("gitDiffReader", () => {
     const read = await gitDiffReader(
       found(() => repository(scratch), gitPath),
       uri,
-    ).read([{ name: "gone", path: join(scratch, "gone") }]);
+    ).read([{ name: "gone", path: join(scratch, "gone") }], live);
     expect(read).toMatchObject({
       kind: "read",
       folders: [{ kind: "failed", cause: expect.stringContaining("ENOENT") }],

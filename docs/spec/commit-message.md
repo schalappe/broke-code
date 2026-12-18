@@ -25,7 +25,8 @@ This file specifies the command "broke-code: Generate commit message". ADR 0004 
   progress notification, the staged diff (`diffWithoutPdfs(git.path, <root>, ["--cached"], ".")`, `git diff --cached`
   with every PDF's contents left out and the changed PDFs named on a line before it, `docs/spec/mentions.md`): empty
   or only whitespace, "Nothing is staged", so a run that staged PDFs alone still sends their names; a failed read,
-  its own notification, over 64 MiB included.
+  its own notification, past an output cap or 30 seconds included. Cancel, and deactivation, kill the git the read
+  runs at once and end the run quietly, with no notification, even when the read then fails.
 - The request (`composeCommitRequest`) is a `system` message asking for an English Conventional Commits message (a
   subject of at most 72 characters, asked and never enforced, an optional body saying why, no fence or quotes), then
   the diff as one `user` message; no tool section. Its estimate (`estimateTokens`, at the selected model's ratio of
@@ -34,8 +35,11 @@ This file specifies the command "broke-code: Generate commit message". ADR 0004 
   ratio times 10), 114,688 for 32,768 tokens at ratio 4 and 100,352 at 3.5. A reply that completes with at least 1,000
   reported prompt tokens lowers that model's ratio for the chat too, by the chat's rule. A diff over it is
   split before each line starting with `diff --git ` and kept whole file by whole file in order while the files fit;
-  when the first file alone exceeds the room it is cut to it between characters (never inside a surrogate pair). A
-  cut diff ends with a blank line and `CUT_NOTICE`, telling the model, and the run then shows a warning that the
+  when the first file alone exceeds the room it is cut to it between characters (never inside a surrogate pair). The
+  note naming the PDFs left out, text before the first `diff --git ` line, goes first and counts against the room, but
+  takes at most half of it when a file follows, cut beyond, so it never leaves the first file without room; the files
+  then fill what it leaves by the same rule. With no file after it (only PDFs staged), the note is the diff, sent
+  whole when it fits and otherwise cut as a first file is. A cut diff ends with a blank line and `CUT_NOTICE`, telling the model, and the run then shows a warning that the
   message covers only part of the staged changes. A context too small to hold the prompt and any diff is a
   notification, with no request.
 - One streaming request through `streamChat`, never `tools`; reasoning (`reasoning`, `reasoning_content`, a leading

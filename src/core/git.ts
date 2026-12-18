@@ -8,7 +8,7 @@
 import { execFile } from "node:child_process";
 import { realpath } from "node:fs/promises";
 import { relative, sep } from "node:path";
-import type { DiffReader, FolderDiff } from "./diff";
+import { DIFF_STOPPED, type DiffReader, type FolderDiff } from "./diff";
 import { isPdfPath, type WorkspaceRoot } from "./workspaceFiles";
 
 /** How long a lookup waits for the Git extension to finish opening the workspace's repositories. */
@@ -124,11 +124,13 @@ function initialized(api: GitApi, timeoutMs: number): Promise<void> {
  */
 export function gitDiffReader(lookUp: () => Promise<GitLookup>, toUri: (path: string) => GitUri): DiffReader {
   return {
-    read: async (roots) => {
+    read: async (roots, signal) => {
       const git = await lookUp();
+      if (signal.aborted) return { kind: "stopped" };
       if (git.kind !== "found") return { kind: "gitUnavailable" };
-      const folders = await Promise.all(roots.map((root) => folderDiff(git.api, root, toUri)));
-      return { kind: "read", folders };
+      const folders = await Promise.all(roots.map((root) => folderDiff(git.api, root, toUri, signal)));
+      // [!]: Stop ends every git it started; the folders that failed for it did not fail.
+      return signal.aborted ? { kind: "stopped" } : { kind: "read", folders };
     },
   };
 }
@@ -137,7 +139,12 @@ export function gitDiffReader(lookUp: () => Promise<GitLookup>, toUri: (path: st
  * `diffWithoutPdfs` against `HEAD`, staged and unstaged together, of the folder `root` in the repository holding it. The
  * folder goes as a path relative to the repository's real root, `.` for the root itself.
  */
-async function folderDiff(api: GitApi, root: WorkspaceRoot, toUri: (path: string) => GitUri): Promise<FolderDiff> {
+async function folderDiff(
+  api: GitApi,
+  root: WorkspaceRoot,
+  toUri: (path: string) => GitUri,
+  signal: AbortSignal,
+): Promise<FolderDiff> {
   const repository = api.getRepository(toUri(root.path));
   if (!repository) return { kind: "noRepository" };
   try {
@@ -145,7 +152,8 @@ async function folderDiff(api: GitApi, root: WorkspaceRoot, toUri: (path: string
     const path = (relative(repositoryRoot, folder) || ".").split(sep).join("/");
     // [!]: `:(literal)`: a repository can name a folder `app*`, `[x]`, `?`, or `:e`, which git would otherwise read as a
     // wildcard or pathspec magic matching paths outside the folder, such as `app-private`.
-    return { kind: "diff", text: await diffWithoutPdfs(api.git.path, repositoryRoot, ["HEAD"], `:(literal)${path}`) };
+    const text = await diffWithoutPdfs(api.git.path, repositoryRoot, ["HEAD"], `:(literal)${path}`, signal);
+    return { kind: "diff", text };
   } catch (error) {
     return { kind: "failed", cause: gitErrorCause(error) };
   }
@@ -168,8 +176,19 @@ function gitErrorCause(error: unknown): string {
  * `.pdf` included. `glob`: its `*` never crosses a `/`, so the files of a folder named `x.pdf` stay in.
  */
 export const NO_PDF_PATHSPEC = ":(exclude,icase,glob)**/*.pdf";
-/** Bytes of git output a diff read keeps; past them the read fails rather than hold more in memory. */
+/**
+ * Bytes of output the patch's git run may print; past them the read fails rather than hold more in memory. The cap is
+ * per git run, as are the others here: a read runs git twice, so it holds at most this plus `MAX_NAMES_BYTES`.
+ */
 export const MAX_DIFF_BYTES = 64 * 1024 * 1024;
+/** Bytes of output the changed-file names' git run may print: over 100,000 paths, NUL-separated. */
+export const MAX_NAMES_BYTES = 8 * 1024 * 1024;
+/** Each git run's output cap, and what the failure past it says is too large. */
+type OutputCap = { bytes: number; what: string };
+const DIFF_OUTPUT: OutputCap = { bytes: MAX_DIFF_BYTES, what: "the diff" };
+const NAMES_OUTPUT: OutputCap = { bytes: MAX_NAMES_BYTES, what: "the list of changed files" };
+/** How long one git run may last before it is killed and the read fails; Stop and Cancel kill it at once. */
+export const GIT_TIMEOUT_MS = 30_000;
 /** Names of left-out PDFs the note lists; the rest are counted. */
 const MAX_NOTED_PDFS = 20;
 /** Environment variables that would turn `NO_PDF_PATHSPEC`'s magic off or change how git reads it. */
@@ -180,20 +199,31 @@ const PATHSPEC_ENV = ["GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB
  * `NO_PDF_PATHSPEC`, led by a note naming the changed PDFs left out (`noteLeftOutPdfs`); empty when neither has
  * anything. The one reader of a diff bound for a provider (`@diff`, the commit message): a PDF's bytes never reach the
  * provider through a diff, whatever git would print for them. A file is a PDF by its name, as everywhere else, so a
- * PDF renamed to `x.txt` diffs as text, and a rename into or out of `.pdf` shows only its other side. Rejects as
- * `execFile` does, `stderr` on the error, or past `MAX_DIFF_BYTES` of output.
+ * PDF renamed to `x.txt` diffs as text, and a rename into or out of `.pdf` shows only its other side. A submodule
+ * shows as the commits it moved between, never its files. Rejects as `execFile` does, `stderr` on the error, when
+ * `signal` aborts, after `GIT_TIMEOUT_MS`, or past the output caps.
+ *
+ * The patch and the names are two git runs, the names read after the patch, not one snapshot: a change staged or
+ * written between them can be named and not shown, or shown and not named. Either way the patch, the only text that
+ * holds contents, leaves every PDF out, so a race changes only the note.
  */
 export async function diffWithoutPdfs(
   git: string,
   root: string,
   args: readonly string[],
   scope: string,
+  signal: AbortSignal,
 ): Promise<string> {
-  // [>]: `--no-ext-diff`: a configured external diff would print something other than a patch, and run a program.
-  const patch = runGit(git, root, ["diff", "--no-ext-diff", "--no-color", ...args, "--", scope, NO_PDF_PATHSPEC]);
+  // [!]: Each flag overrides a repository's configuration that would put other text in the patch, so the exclude
+  // pathspec stays the only filter. `--no-ext-diff`: an external diff prints anything and runs a program.
+  // `--no-textconv`: a `textconv` filter runs a program and prints its output in place of the file's.
+  // `--submodule=short`: `diff.submodule=diff` would print the submodule's own files, its PDFs included, where no
+  // pathspec of this repository reaches; short keeps the commit hashes it moved between.
+  const patchArgs = ["diff", "--no-ext-diff", "--no-textconv", "--submodule=short", "--no-color", ...args];
+  const text = await runGit(git, root, [...patchArgs, "--", scope, NO_PDF_PATHSPEC], DIFF_OUTPUT, signal);
   // [>]: `--no-renames`: a PDF renamed to `x.txt` is named as the PDF it was, not hidden in the rename.
-  const names = runGit(git, root, ["diff", "--name-only", "-z", "--no-renames", ...args, "--", scope]);
-  const [text, listed] = await Promise.all([patch, names]);
+  const namesArgs = ["diff", "--name-only", "-z", "--no-renames", ...args, "--", scope];
+  const listed = await runGit(git, root, namesArgs, NAMES_OUTPUT, signal);
   const pdfs = listed.split("\0").filter((name) => name !== "" && isPdfPath(name));
   return pdfs.length === 0 ? text : `${noteLeftOutPdfs(pdfs)}\n${text}`;
 }
@@ -206,18 +236,30 @@ export function noteLeftOutPdfs(pdfs: readonly string[]): string {
 }
 
 /**
- * The stdout of `git <args>` run in `cwd`, never through a shell. `GIT_OPTIONAL_LOCKS=0` keeps git from refreshing the
- * index the Source Control view also writes; the pathspec variables are dropped so the PDF rule always applies.
+ * The stdout of `git <args>` run in `cwd`, never through a shell, at most `cap.bytes` of it. The child is killed when
+ * `signal` aborts or after `GIT_TIMEOUT_MS`, so no git outlives its read. `GIT_OPTIONAL_LOCKS=0` keeps git from
+ * refreshing the index the Source Control view also writes; the pathspec variables are dropped so the PDF rule always
+ * applies.
  */
-function runGit(git: string, cwd: string, args: readonly string[]): Promise<string> {
+function runGit(
+  git: string,
+  cwd: string,
+  args: readonly string[],
+  cap: OutputCap,
+  signal: AbortSignal,
+): Promise<string> {
   const env: NodeJS.ProcessEnv = { ...process.env, GIT_OPTIONAL_LOCKS: "0" };
   for (const name of PATHSPEC_ENV) delete env[name];
+  const options = { cwd, env, encoding: "utf8", maxBuffer: cap.bytes, timeout: GIT_TIMEOUT_MS, signal } as const;
   return new Promise((resolve, reject) => {
-    execFile(git, args, { cwd, env, encoding: "utf8", maxBuffer: MAX_DIFF_BYTES }, (error, stdout, stderr) => {
+    execFile(git, args, options, (error, stdout, stderr) => {
       if (error === null) return resolve(stdout);
+      if (signal.aborted) return reject(new Error(DIFF_STOPPED));
       if (error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
-        return reject(new Error(`the diff is larger than ${MAX_DIFF_BYTES / 1024 / 1024} MiB`));
+        return reject(new Error(`${cap.what} is larger than ${cap.bytes / 1024 / 1024} MiB`));
       }
+      // [>]: `execFile` kills a child past its timeout and says only that it was killed.
+      if (error.killed) return reject(new Error(`git ran longer than ${GIT_TIMEOUT_MS / 1000} seconds`));
       // [>]: As the Git extension's `GitError` does, so the cause is git's own words (`gitErrorCause`).
       reject(Object.assign(error, { stderr }));
     });

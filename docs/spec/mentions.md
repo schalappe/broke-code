@@ -40,7 +40,8 @@ This file specifies mentions (`@file`, `@folder`, and the reserved `@problems`, 
   `initialized`; Stop during it ends the turn as during any mention read), then, per folder in workspace order,
   `getRepository(<folder URI>)`, the deepest open repository holding the folder, and `diffWithoutPdfs` (`git.ts`),
   which runs the Git extension's git (`git.path` of its API) in the repository's real root, never through a shell:
-  `git diff --no-ext-diff --no-color HEAD -- <path> ":(exclude,icase,glob)**/*.pdf"`. `<path>` is `:(literal)` then
+  `git diff --no-ext-diff --no-textconv --submodule=short --no-color HEAD -- <path> ":(exclude,icase,glob)**/*.pdf"`.
+  `<path>` is `:(literal)` then
   the folder relative to the repository's real root, `.` for the root itself; the literal pathspec keeps a folder a
   repository names `app*`, `[x]`, `?`, `:e`, or with a `\` from matching paths outside it, such as `app-private`.
   Untracked files are left out, and a repository
@@ -51,7 +52,9 @@ This file specifies mentions (`@file`, `@folder`, and the reserved `@problems`, 
   attached as soon as one folder has a diff. Nothing to attach: no tracked file differs from `HEAD` in any repository,
   `noChanges` (neutral), "Not attached: no tracked file differs from HEAD."; no folder in a repository (or no folder),
   `noRepository`, "Not attached: no workspace folder is a git repository."; the Git extension missing or disabled,
-  `gitUnavailable`, "Not attached: git is not available in VS Code."; a reader that rejects, or, with no folder
+  `gitUnavailable`, "Not attached: git is not available in VS Code."; Stop during the read kills every git it started
+  and the mention is `unreadable` with `the diff read was stopped`, never a failed folder (the turn is stopped, so
+  nothing sends it); a reader that rejects, or, with no folder
   holding a diff, a folder's diff that fails (a repository without a commit included), `unreadable` with the cause
   (git's own `stderr` when it has one, led by the folder's name in a multi-root workspace). A folder whose diff fails
   beside a folder with a diff is a partial success (maintainer decision, 2026-11-11): the diffs read are attached as
@@ -62,15 +65,24 @@ This file specifies mentions (`@file`, `@folder`, and the reserved `@problems`, 
 - No diff bound for a provider holds a PDF's contents: `@diff` and the commit message's staged diff
   (`docs/spec/commit-message.md`) are read by `diffWithoutPdfs` alone. Its exclude pathspec leaves out every path whose
   name ends with `.pdf` (any case, at any depth, a file named `.pdf` included; `glob` keeps `*` from crossing a `/`, so
-  the files of a folder named `x.pdf` stay in), whatever git would print for it: text, `Binary files differ`, or a
-  textconv's output. The name decides, as for every reader: a PDF renamed to `x.txt` diffs as a new text file, and
+  the files of a folder named `x.pdf` stay in), whatever git would print for it: text or `Binary files differ`. The
+  name decides, as for every reader: a PDF renamed to `x.txt` diffs as a new text file, and
   only the other side of a rename into or out of `.pdf` shows. The changed PDFs left out are named on a line before
   the diff, from a second `git diff --name-only -z --no-renames` over the same scope and revisions, so a change to PDFs
   alone is never "no change": `[Changed PDF files left out of this diff, their contents never sent: "docs/a.pdf"]`,
-  each name in JSON quotes, at most 20, then `and N more`. `--no-ext-diff` keeps a configured external diff from
-  running; git runs with `GIT_OPTIONAL_LOCKS=0`, so it never refreshes the index the Source Control view writes, and
+  each name in JSON quotes, at most 20, then `and N more`. The patch and the names are two git runs, the names read
+  after the patch, not one snapshot: a change staged or written between them can be named and not shown, or shown and
+  not named. Only the note can differ, since the patch leaves every PDF out whatever the moment. Three flags override a
+  repository's configuration that would put other text in the patch: `--no-ext-diff` keeps a configured external
+  diff from running, `--no-textconv` keeps a `textconv` filter (`.gitattributes` `diff=<driver>` with
+  `diff.<driver>.textconv`) from running and printing its output in place of a file's, and `--submodule=short` keeps
+  `diff.submodule=diff` or `log` from printing a submodule's own files or commits, where the exclude pathspec does not
+  reach: a submodule shows as the `Subproject commit <hash>` lines it moved between. git runs with `GIT_OPTIONAL_LOCKS=0`, so it never refreshes the index the Source Control view writes, and
   without `GIT_LITERAL_PATHSPECS`, `GIT_GLOB_PATHSPECS`, `GIT_NOGLOB_PATHSPECS`, and `GIT_ICASE_PATHSPECS`, which
-  would change how the exclude reads. Output past 64 MiB fails the read (`the diff is larger than 64 MiB`). The Source
+  would change how the exclude reads. Each git run has its own cap, so a read holds at most both: the patch's output
+  past 64 MiB fails the read (`the diff is larger than 64 MiB`), and the names' past 8 MiB (`the list of changed files
+  is larger than 8 MiB`). A git run that lasts over 30 seconds is killed and fails the read (`git ran longer than 30
+  seconds`); Stop and the commit message's Cancel kill it at once, so no git outlives its read. The Source
   Control view, the Git extension, and `run_command` are unchanged: a command the user approves prints what it prints.
 - `@selection` attaches the text of `window.activeTextEditor`'s primary selection as it stands when the message is
   sent; the other selections of a multi-cursor are left out. `activeTextEditor` is the editor with the focus, else the one
@@ -186,7 +198,11 @@ This file specifies mentions (`@file`, `@folder`, and the reserved `@problems`, 
   `/Users`), see any file's name and metadata, and talk to the system services every macOS process reaches. The
   bytes arrive over stdin and the answer leaves as one JSON object over stdout, capped at 8 MiB and checked before
   use, its page count, page cap, character cap, and clip consistent, or the read fails (`the PDF reader gave an
-  unexpected answer`); past 30 seconds the child is killed. Both programs ship with macOS, so nothing is installed.
+  unexpected answer`); past 30 seconds the child is killed. The 1 MiB + 1 character cap bounds what crosses into the
+  script and what it prints, not PDFKit's own work: PDFKit builds a page's whole text natively before the script
+  clips it and it crosses the JavaScript bridge, and nothing caps the reader's memory. On macOS 27.3, the version
+  tested, `setrlimit` refuses an address-space, data, or resident-memory limit, so a hostile page within 32 MiB can
+  make PDFKit allocate much more than 1 MiB until the 30-second deadline kills the reader. Both programs ship with macOS, so nothing is installed.
   PDFKit runs no PDF script or action to read text. Without `sandbox-exec`, or when it cannot apply the profile,
   nothing runs (`the PDF reader failed (exit code 71)`): the cause is stable, and the reader's own error output is
   logged to the extension host, never sent to the model.

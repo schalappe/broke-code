@@ -19,9 +19,12 @@ export type MentionSources = {
 };
 
 /** How each reserved mention is read. Never rejects. */
-const RESERVED_READERS: Record<ReservedMention, (sources: MentionSources) => Promise<ReadMention>> = {
+const RESERVED_READERS: Record<
+  ReservedMention,
+  (sources: MentionSources, signal: AbortSignal) => Promise<ReadMention>
+> = {
   problems: (sources) => readProblems(sources.roots(), sources.diagnostics),
-  diff: (sources) => readDiff(sources.roots(), sources.diff),
+  diff: (sources, signal) => readDiff(sources.roots(), sources.diff, signal),
   selection: (sources) => readSelection(sources.roots(), sources.selection),
 };
 
@@ -30,7 +33,9 @@ export function mentionReader(sources: MentionSources): MentionReader {
   return {
     read: (path, signal) => {
       const reserved = reservedMention(path);
-      return reserved ? RESERVED_READERS[reserved](sources) : readMention(sources.roots(), path, {}, [], { signal });
+      return reserved
+        ? RESERVED_READERS[reserved](sources, signal)
+        : readMention(sources.roots(), path, {}, [], { signal });
     },
   };
 }

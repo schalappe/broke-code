@@ -86,8 +86,8 @@ export const PDF_SANDBOX_PROFILE = [
  * before it becomes a JavaScript string, so the bridge never copies more than the room left.
  *
  * [!]: That bounds the bridge and the output, not PDFKit: `page.string` builds the whole page's text natively before
- * the clip, and nothing caps the child's memory. macOS ignores memory limits on a process (`setrlimit` refuses
- * `RLIMIT_AS`, `RLIMIT_DATA`, and `RLIMIT_RSS` with `EINVAL` on macOS 27.3), so a hostile page within `MAX_PDF_BYTES`
+ * the clip, and nothing caps the child's memory. On macOS 27.3, the version tested, `setrlimit` refuses `RLIMIT_AS`,
+ * `RLIMIT_DATA`, and `RLIMIT_RSS` with `EINVAL`, so a hostile page within `MAX_PDF_BYTES`
  * can still make PDFKit allocate a lot until `PDF_TIMEOUT_MS` kills the child.
  */
 const READER_SCRIPT = [

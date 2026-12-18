@@ -93,6 +93,6 @@ function commitRepository(git: string, repository: GitRepository): CommitReposit
     writeInputBox: (message) => {
       repository.inputBox.value = message;
     },
-    stagedDiff: () => diffWithoutPdfs(git, root, ["--cached"], "."),
+    stagedDiff: (signal) => diffWithoutPdfs(git, root, ["--cached"], ".", signal),
   };
 }

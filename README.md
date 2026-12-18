@@ -202,7 +202,9 @@ line with the folder's name comes before each folder's diff. broke-code finds th
 built-in Git extension and runs the git that extension uses. It cannot read a repository that this extension has not
 opened, such as one above the folder that the extension asked you about. The diff never holds the contents of a PDF:
 broke-code leaves out every file whose name ends with `.pdf`, in any case, whatever its bytes, and names the changed
-ones on a line before the diff. A file counts by its name, so a PDF renamed to `.txt` shows as text. The menu lists `@diff` after `@problems`.
+ones on a line before the diff. A file counts by its name, so a PDF renamed to `.txt` shows as text. A submodule
+shows only as the commits it moved between, and broke-code runs no `textconv` filter the repository configures. The
+menu lists `@diff` after `@problems`.
 
 With nothing changed, the chip says so in a neutral look. In these cases the chip says why in the error color:
 
@@ -856,7 +858,8 @@ Command Palette does the same for the only repository open, or for the one you p
   that model (see "Context size and step limit"). If the diff is too large for the model's context, broke-code cuts it between files and keeps the first ones whole. If the first file alone is larger than the room,
   broke-code cuts that file to fit. A notification then says the message covers only part of the changes.
 - The diff leaves out the contents of every staged file whose name ends with `.pdf`, as for `@diff`, and names those
-  files on a line before it, so staging a PDF alone still asks for a message.
+  files on a line before it, so staging a PDF alone still asks for a message. When the diff must be cut, that line
+  never takes more than half the room, so the first changed file still shows.
 - It needs the Git extension built into VS Code and VSCodium. A notification says so, and the box stays as it was, when
   that extension is disabled, when nothing is staged, when no provider or model is chosen, or when the provider fails.
   It works while the chat replies, and adds nothing to your conversations.

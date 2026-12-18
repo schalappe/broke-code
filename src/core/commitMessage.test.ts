@@ -93,6 +93,57 @@ describe("composeCommitRequest", () => {
     expect(request.partial).toBe(true);
   });
 
+  describe("with the note naming the PDFs left out before the first file", () => {
+    const note = (names: number) =>
+      `[Changed PDF files left out of this diff, their contents never sent: ${Array.from(
+        { length: names },
+        (_, index) => `"docs/p${index}.pdf"`,
+      ).join(", ")}]\n`;
+    const sentOf = (request: ReturnType<typeof composeCommitRequest>) => {
+      if (request.kind !== "ok") throw new Error(request.kind);
+      expect(estimateTokens(request.messages, 4)).toBeLessThanOrEqual(28_672);
+      return { sent: request.messages[1]?.content ?? "", partial: request.partial };
+    };
+
+    test("sends a change to PDFs alone as the note, whole, or cut as a first file is", () => {
+      expect(sentOf(composeCommitRequest(note(20), 32_768, 4))).toEqual({ sent: note(20), partial: false });
+      const long = "x".repeat(200_000);
+      const { sent, partial } = sentOf(composeCommitRequest(`[${long}]\n`, 32_768, 4));
+      expect(sent.length).toBeGreaterThan(100_000);
+      expect(sent.startsWith(`[${"x".repeat(1000)}`)).toBe(true);
+      expect(partial).toBe(true);
+    });
+
+    test("keeps the note, then whole files while they fit", () => {
+      const first = fileDiff("first.ts", 1_000);
+      const second = fileDiff("second.ts", 2_000);
+      const { sent, partial } = sentOf(composeCommitRequest(note(20) + first + second, 32_768, 4));
+      expect(sent.startsWith(note(20) + first)).toBe(true);
+      expect(sent).not.toContain("second.ts");
+      expect(partial).toBe(true);
+    });
+
+    test("cuts the first file to the room the note leaves, never sending the note alone", () => {
+      const big = fileDiff("big.ts", 5_000);
+      const { sent } = sentOf(composeCommitRequest(note(20) + big, 32_768, 4));
+      const kept = sent.slice(note(20).length, sent.indexOf("\n\n["));
+      expect(sent.startsWith(note(20))).toBe(true);
+      expect(big.startsWith(kept)).toBe(true);
+      expect(kept.length).toBeGreaterThan(100_000);
+    });
+
+    test("cuts a note longer than half the room to that half, so the first file keeps the rest", () => {
+      const long = note(3_000);
+      const big = fileDiff("big.ts", 5_000);
+      const { sent } = sentOf(composeCommitRequest(long + big, 32_768, 4));
+      const fileAt = sent.indexOf("diff --git a/big.ts");
+      expect(fileAt).toBeGreaterThan(0);
+      expect(fileAt).toBeLessThanOrEqual(57_000);
+      expect(long.startsWith(sent.slice(0, fileAt - 1))).toBe(true);
+      expect(sent.length - fileAt).toBeGreaterThan(50_000);
+    });
+  });
+
   test("refuses a context too small to hold the prompt and any of the diff", () => {
     expect(composeCommitRequest(fileDiff("a.ts", 1), 100, 4)).toEqual({ kind: "contextTooSmall" });
   });
@@ -568,19 +619,25 @@ describe("CommitMessageGenerator", () => {
     expect(calls.requests).toEqual([]);
   });
 
-  test("cancel or deactivation while the staged diff is read ends quietly, even when the read then fails", async () => {
+  test("cancel or deactivation while the staged diff is read ends the read, quietly, though the read then fails", async () => {
     for (const stop of ["cancel", "dispose"] as const) {
-      let fail: (error: Error) => void = () => {};
-      const reading = new Promise<string>((_, reject) => (fail = reject));
-      const repository = { ...fakeRepository(), stagedDiff: () => reading };
+      const signals: AbortSignal[] = [];
+      // [>]: As `diffWithoutPdfs` does: the read ends only when its signal kills git, then rejects.
+      const stagedDiff = (signal: AbortSignal) => {
+        signals.push(signal);
+        return new Promise<string>((_, reject) => {
+          signal.addEventListener("abort", () => reject(new Error("the diff read was stopped")), { once: true });
+        });
+      };
+      const repository = { ...fakeRepository(), stagedDiff };
       const { ports, calls } = fakePorts({});
       const generator = new CommitMessageGenerator(ports, english);
       const run = generator.run(found(repository));
-      await waitFor(() => calls.progress === 1);
+      await waitFor(() => signals.length === 1);
       if (stop === "cancel") calls.cancel();
       else generator.dispose();
-      fail(new Error("git failed"));
       await run;
+      expect(signals[0]?.aborted).toBe(true);
       expect(calls.errors).toEqual([]);
       expect(calls.requests).toEqual([]);
       expect(repository.writes).toEqual([]);

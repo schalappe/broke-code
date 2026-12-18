@@ -90,7 +90,8 @@ This file says which file holds which responsibility. Update it when a module ga
   `initialized` with an injectable timeout, the structural typing of the members used, `gitDiffReader`, the
   `@diff` port, with the repository-relative literal pathspec and git's `stderr` as the cause, and `diffWithoutPdfs`,
   the one reader of a diff bound for a provider, `@diff`'s and the commit message's: the Git extension's git run
-  directly, every PDF left out by one exclude pathspec and named in a note, its output capped), `@selection` (`selection.ts`: the raw `EditorSelection` the
+  directly, every PDF left out by one exclude pathspec and named in a note, the repository's textconv and submodule
+  settings overridden, each git run's output and time capped and killed by Stop or Cancel), `@selection` (`selection.ts`: the raw `EditorSelection` the
   host's `SelectionReader` returns, `editorSelection`, that record from a structural text editor, and `readSelection`, the workspace check, the line range, and the caps), the quick fix "Fix with broke-code" (`quickFix.ts`: `fixDraft`, the
   diagnostics it is offered on and the draft it fills, and `parseDiagnostic`, the check of its command's argument), the editor drafts on their way to the webview
   (`draftQueue.ts`: `DraftQueue`, an editor draft queued once the chat shows, a returned queued text at once (`queue`),
