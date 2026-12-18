@@ -36,6 +36,7 @@ Most changes touch `src/core/chatController.ts`, `src/core/protocol.ts`, `src/we
 | Skill discovery, `load_skill`, `/<name>` | `docs/spec/skills.md` |
 | "Generate commit message" | `docs/spec/commit-message.md` |
 | "Edit selection", its diff, Accept and Reject | `docs/spec/edit-selection.md` |
+| "Convert to Markdown" | `docs/spec/markdown-conversion.md` |
 
 ## Commands
 
