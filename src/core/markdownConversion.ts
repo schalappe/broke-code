@@ -4,6 +4,7 @@
  * not at all), the cleaning of the reply, and `MarkdownConverter`, the `broke-code.convertToMarkdown` command over its
  * ports (provider request, user interface). No `vscode` import.
  */
+import { posix } from "node:path";
 import {
   type ChatMessage,
   type ChatModel,
@@ -12,7 +13,7 @@ import {
   type ProviderAccess,
   type StreamChatOptions,
 } from "./client";
-import { charactersOf, tokensOfCharacters } from "./limits";
+import { estimateTokens } from "./limits";
 import type { Translator } from "./modelList";
 import type { ErrorText } from "./providerError";
 import type { ProviderSupport } from "./providerSupport";
@@ -48,15 +49,15 @@ export function composeConversionRequest(html: string, contextSize: number, rati
     { role: "system", content: CONVERSION_PROMPT },
     { role: "user", content: html },
   ];
-  const fits = tokensOfCharacters(charactersOf(messages), ratio) <= Math.floor(contextSize / 2);
+  const fits = estimateTokens(messages, ratio) <= Math.floor(contextSize / 2);
   return fits ? { kind: "ok", messages } : { kind: "overContext" };
 }
 
 /**
  * The Markdown in `reply`, its line breaks read as LF, without its leading and trailing blank lines, and ending with
- * one line break; `undefined` when nothing is left. The reply is the answer `streamChat` separated from the reasoning,
- * and the rest is opaque: a `</think>` line or a fence around the whole reply may be the document's own (a code
- * example), so nothing more is guessed away. The prompt asks for no wrapper.
+ * one line break; `undefined` when nothing is left. The reply is the content `streamChat` passed on raw, a reasoning
+ * field left out, and the rest is opaque: a `<think>` or `</think>` line, or a fence around the whole reply, may be the
+ * document's own (a code example), so nothing more is guessed away. The prompt asks for no wrapper.
  */
 export function cleanMarkdownReply(reply: string): string | undefined {
   const lines = reply.replace(/\r\n?/g, "\n").split("\n");
@@ -75,10 +76,20 @@ export type HtmlSource = { uri: string; scheme: string; name: string; exceedsLim
 /** A document that passed the checks, with the text a run sends. */
 type Snapshot = { uri: string; name: string; html: string };
 
-/** Whether a document can be converted: a `file` document named `*.html` or `*.htm`, in any letter case. */
+/**
+ * Whether a document can be converted: a `file` document whose extension is `.html` or `.htm`, in any letter case.
+ * The extension is read with POSIX `extname`, as the menus' `resourceExtname` reads it: a file named only `.html` has
+ * none, so it shows no menu entry and is refused here too.
+ */
 export function isConvertible(source: Pick<HtmlSource, "scheme" | "name">): boolean {
-  return source.scheme === "file" && /\.html?$/i.test(source.name);
+  return source.scheme === "file" && /^\.html?$/i.test(posix.extname(source.name));
 }
+
+/**
+ * Most conversions one window runs at once. Each holds a copy of its HTML (up to `SOURCE_MAX_LENGTH`) and its reply (up
+ * to `REPLY_MAX_LENGTH`), so a fixed cap bounds the host's memory; a run past it is refused, never queued.
+ */
+export const MAX_RUNNING_CONVERSIONS = 2;
 
 /**
  * What the command needs from the host. `chatModel`: the chat's provider and model, `undefined` when either is not
@@ -97,11 +108,11 @@ export type ConversionPorts = {
 };
 
 /**
- * The `broke-code.convertToMarkdown` command. A run checks the active editor's document is a local HTML file within
- * `SOURCE_MAX_LENGTH`, then copies its text once and checks it is not empty, that no conversion of it is in flight,
- * and the chat's provider and model; then it sends that snapshot as one streaming request without tools (the client's
- * own resends after a refused usage field or a rate limit included), and opens the cleaned reply in a new untitled
- * Markdown editor.
+ * The `broke-code.convertToMarkdown` command. A run checks the active editor's document is a local HTML file, that no
+ * conversion of it is in flight and fewer than `MAX_RUNNING_CONVERSIONS` are, and that it is within
+ * `SOURCE_MAX_LENGTH`; then it copies its text once and checks it is not empty, and the chat's provider and model; then
+ * it sends that snapshot as one streaming request without tools (the client's own resends after a refused usage field
+ * or a rate limit included), its content kept raw, and opens the cleaned reply in a new untitled Markdown editor.
  * It never changes or saves the source, and never saves the result. Each refusal or failure is a notification and
  * opens nothing; Cancel opens nothing and says nothing. One run per document; `dispose` (deactivation) aborts every
  * run. Touches no conversation.
@@ -132,10 +143,7 @@ export class MarkdownConverter {
     }
     if (!snapshot) return;
     const { uri, name, html } = snapshot;
-    if (this.running.has(uri)) {
-      this.ports.showError({ message: this.l10n.t("{0} is already being converted to Markdown.", name) });
-      return;
-    }
+    // [!]: Reserved in the same synchronous step as the checks in `snapshot`, so no other run slips past them.
     const run = new AbortController();
     this.running.set(uri, run);
     try {
@@ -149,14 +157,27 @@ export class MarkdownConverter {
 
   /**
    * The document `lookup` reads, checked and copied in one synchronous step; `undefined` once a refusal is shown. The
-   * text is copied only after the scheme, the name, and size pass, so a file over `SOURCE_MAX_LENGTH` is never
-   * copied.
+   * document is measured only once the scheme, the name, and a free run pass, and its text copied only once its size
+   * passes too, so a file over `SOURCE_MAX_LENGTH`, or one past the cap, is never copied.
    */
   private snapshot(lookup: () => HtmlSource | undefined): Snapshot | undefined {
     const { l10n, ports } = this;
     const source = lookup();
     if (!source || !isConvertible(source)) {
       ports.showError({ message: l10n.t("Open a local .html or .htm file in the editor to convert it to Markdown.") });
+      return undefined;
+    }
+    if (this.running.has(source.uri)) {
+      ports.showError({ message: l10n.t("{0} is already being converted to Markdown.", source.name) });
+      return undefined;
+    }
+    if (this.running.size >= MAX_RUNNING_CONVERSIONS) {
+      ports.showError({
+        message: l10n.t(
+          "Two other files are already being converted to Markdown. Convert {0} once one is done.",
+          source.name,
+        ),
+      });
       return undefined;
     }
     if (source.exceedsLimit()) {
@@ -209,6 +230,9 @@ export class MarkdownConverter {
           ...(model.reasoningEffort ? { reasoningEffort: model.reasoningEffort } : {}),
           signal: AbortSignal.any([stopped, cancelled]),
           support: ports.providerSupport,
+          // [!]: The reply is a document: a `<think>` in it may be the HTML's own text, so only a reasoning field is
+          // dropped. Reasoning a model writes inline in its content stays in the result.
+          rawContent: true,
         },
         l10n,
       ),

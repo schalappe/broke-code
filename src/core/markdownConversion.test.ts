@@ -8,6 +8,7 @@ import {
   composeConversionRequest,
   type HtmlSource,
   isConvertible,
+  MAX_RUNNING_CONVERSIONS,
   MarkdownConverter,
   SOURCE_MAX_LENGTH,
 } from "./markdownConversion";
@@ -69,11 +70,19 @@ describe("isConvertible", () => {
   test("takes only a file document named .html or .htm", () => {
     expect(isConvertible({ scheme: "file", name: "page.html" })).toBe(true);
     expect(isConvertible({ scheme: "file", name: "PAGE.HTM" })).toBe(true);
+    expect(isConvertible({ scheme: "file", name: "a.b.Html" })).toBe(true);
+    expect(isConvertible({ scheme: "file", name: "page.html.bak" })).toBe(false);
     expect(isConvertible({ scheme: "file", name: "page.xhtml.md" })).toBe(false);
     expect(isConvertible({ scheme: "file", name: "page.tsx" })).toBe(false);
     expect(isConvertible({ scheme: "untitled", name: "page.html" })).toBe(false);
     expect(isConvertible({ scheme: "git", name: "page.html" })).toBe(false);
     expect(isConvertible({ scheme: "vscode-remote", name: "page.html" })).toBe(false);
+  });
+
+  test("reads the extension as the menus' resourceExtname does: a file named only .html has none", () => {
+    expect(isConvertible({ scheme: "file", name: ".html" })).toBe(false);
+    expect(isConvertible({ scheme: "file", name: ".HTM" })).toBe(false);
+    expect(isConvertible({ scheme: "file", name: ".page.html" })).toBe(true);
   });
 });
 
@@ -113,6 +122,8 @@ describe("MarkdownConverter", () => {
       errors: [] as ErrorText[],
       opened: [] as string[],
       progress: [] as string[],
+      /** Cancel of each progress notification, in the order the runs started. */
+      cancels: [] as (() => void)[],
       cancel: () => {},
     };
     const model = "model" in options ? options.model : { access, model: "qwen", contextSize: 32_768 };
@@ -127,6 +138,7 @@ describe("MarkdownConverter", () => {
         calls.progress.push(name);
         const cancel = new AbortController();
         calls.cancel = () => cancel.abort();
+        calls.cancels.push(calls.cancel);
         return task(cancel.signal);
       },
       openMarkdown: async (text) => {
@@ -135,6 +147,14 @@ describe("MarkdownConverter", () => {
       showError: (text) => calls.errors.push(text),
     };
     return { ports, calls };
+  }
+
+  /** A convertible document that must never be measured or copied. */
+  function unreadable(uri: string, name: string): HtmlSource {
+    const fail = (): never => {
+      throw new Error(`${name} must not be read`);
+    };
+    return { uri, scheme: "file", name, exceedsLimit: fail, text: fail };
   }
 
   function answer(content: string, outcome: ChatOutcome = { status: "done" }) {
@@ -269,16 +289,73 @@ describe("MarkdownConverter", () => {
     expect(calls.opened).toEqual([]);
   });
 
-  test("refuses a second run on the same document while one is in flight", async () => {
+  test("refuses a second run on the same document while one is in flight, before it measures or copies it", async () => {
     const { ports, calls } = fakePorts({ reply: untilAborted });
     const converter = new MarkdownConverter(ports, english);
     const first = converter.run(() => page);
     await waitFor(() => calls.requests.length === 1);
-    await converter.run(() => page);
+    const again = unreadable("file:///work/page.html", "page.html");
+    await converter.run(() => again);
     expect(calls.errors).toEqual([{ message: "page.html is already being converted to Markdown." }]);
     calls.cancel();
     await first;
     expect(calls.requests).toHaveLength(1);
+  });
+
+  test("runs at most two files at once, refuses a third without reading it, and frees a place when a run ends", async () => {
+    expect(MAX_RUNNING_CONVERSIONS).toBe(2);
+    const { ports, calls } = fakePorts({ reply: untilAborted });
+    const converter = new MarkdownConverter(ports, english);
+    const runs = [
+      converter.run(() => source("<p>a</p>", { uri: "file:///work/a.html", name: "a.html" })),
+      converter.run(() => source("<p>b</p>", { uri: "file:///work/b.html", name: "b.html" })),
+    ];
+    await waitFor(() => calls.requests.length === 2);
+
+    const third = unreadable("file:///work/c.html", "c.html");
+    await converter.run(() => third);
+    // [>]: At the cap, the same document still gets its own notice.
+    await converter.run(() => unreadable("file:///work/a.html", "a.html"));
+    expect(calls.errors).toEqual([
+      { message: "Two other files are already being converted to Markdown. Convert c.html once one is done." },
+      { message: "a.html is already being converted to Markdown." },
+    ]);
+    expect(calls.requests).toHaveLength(2);
+
+    calls.cancels[0]?.();
+    await runs[0];
+    const later = converter.run(() => source("<p>c</p>", { uri: "file:///work/c.html", name: "c.html" }));
+    await waitFor(() => calls.requests.length === 3);
+    expect(calls.requests[2]?.messages.at(-1)).toEqual({ role: "user", content: "<p>c</p>" });
+    expect(calls.errors).toHaveLength(2);
+    for (const cancel of calls.cancels) cancel();
+    await Promise.all([runs[1], later]);
+    expect(calls.opened).toEqual([]);
+  });
+
+  test("through streamChat, keeps the content as streamed, <think> text included, and drops a reasoning field", async () => {
+    const event = (delta: Record<string, string>) =>
+      `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: null }] })}\n\n`;
+    const events = [
+      event({ reasoning_content: "I should convert the page." }),
+      event({ content: "\n    <thi" }),
+      event({ content: "nk>\n    literal\n    </th" }),
+      event({ content: "ink>\n\n<think>shown</think>\n" }),
+      event({ reasoning: "Done." }),
+      `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`,
+      "data: [DONE]\n\n",
+    ];
+    const local: ProviderAccess = {
+      provider: { name: "Local", baseUrl: `http://localhost:${sseServer(events).port}/v1` },
+      apiKey: undefined,
+    };
+    const { ports, calls } = fakePorts({
+      model: { access: local, model: "qwen", contextSize: 32_768 },
+      stream: streamChat,
+    });
+    await new MarkdownConverter(ports, english).run(() => page);
+    expect(calls.errors).toEqual([]);
+    expect(calls.opened).toEqual(["    <think>\n    literal\n    </think>\n\n<think>shown</think>\n"]);
   });
 
   test("through streamChat, a reply the content filter ended after its text opens nothing", async () => {

@@ -306,7 +306,11 @@ conversation is saved. The command is in the Command Palette and in the editor's
   opens nothing and says why.
 - One conversion is one request. As for every request, broke-code may send it again after a rate limit or when the
   model refuses the usage field, but never retries a failed or cut reply.
-- One conversion runs per file at a time. It works while the chat replies.
+- One conversion runs per file at a time, and at most two run at once in a window: a third file is refused with a
+  notification. It works while the chat replies.
+- The Markdown is everything the model writes as its answer. A reasoning the provider sends apart is left out, but
+  reasoning the model writes into its answer (such as a `<think>` block) stays, since the page itself may hold such
+  text. Remove it before you save if your model does this.
 
 ## How the agent works
 

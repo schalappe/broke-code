@@ -23,18 +23,23 @@ selection" (`docs/spec/edit-selection.md`).
 with nothing sent:
 
 1. The active text editor's document when the command runs (`readSource` in `src/extension/markdownConversion.ts`):
-   its URI, scheme, and file name. No active text editor, or a document that is not of the `file` scheme with a
-   name ending in `.html` or `.htm` in any letter case (`isConvertible`): "Open a local .html or .htm
-   file in the editor to convert it to Markdown.". An untitled document and every virtual document are refused: the
+   its URI, scheme, and file name. No active text editor, or a document that is not of the `file` scheme with the
+   extension `.html` or `.htm` in any letter case (`isConvertible`): "Open a local .html or .htm
+   file in the editor to convert it to Markdown.". The extension is read as the menus' `resourceExtname` reads it
+   (POSIX `extname`): a file named only `.html` or `.HTM` has none, so it shows no entry and is refused. An untitled document and every virtual document are refused: the
    Git side of a diff (`git`), a remote scheme. The side of a diff that shows the file on disk is a `file` document
    and converts like the file.
-2. A length over `SOURCE_MAX_LENGTH`, 1,000,000 UTF-16 code units, whatever the context size: "{0} is too large to
+2. A run in progress on the document, by URI: "{0} is already being converted to Markdown.". Otherwise, while
+   `MAX_RUNNING_CONVERSIONS` (2) runs are in progress in the window: "Two other files are already being converted to
+   Markdown. Convert {0} once one is done.". Nothing waits in a queue: the user runs the command again. The run takes
+   its place now, in the same synchronous step as the checks, and frees it when it ends however it ends. Neither
+   check measures or copies the document.
+3. A length over `SOURCE_MAX_LENGTH`, 1,000,000 UTF-16 code units, whatever the context size: "{0} is too large to
    convert: it holds more than 1,000,000 characters.". If the line breaks alone exceed the limit, the host refuses
    without indexing the lines. Otherwise it checks the end offset (`offsetAt`). Neither check copies the text.
-3. Only now the text is copied (`getText`), in the same synchronous step as the two checks above, so it is the
+4. Only now the text is copied (`getText`), in the same synchronous step as the checks above, so it is the
    document they measured, unsaved changes included. It is the snapshot the run sends; a change made later does not
    reach the request. A text that is empty or only whitespace: "{0} is empty: there is nothing to convert.".
-4. A run in progress on the document, by URI: "{0} is already being converted to Markdown.".
 5. The provider and model selected in the chat, read now (`ChatModel`, the lookup the other commands share). None:
    "Choose a provider and a model in the broke-code chat first.".
 6. The budget (below).
@@ -76,8 +81,11 @@ A progress notification ("Converting {0} to Markdown…") with Cancel shows duri
   opened.". The chat and the other commands outside it keep reading such a reply as complete.
 - A reply that ended on its output limit (`finish_reason: "length"`, `CollectedReply.truncated`) may be cut: "The
   model's reply was cut at its output limit. Nothing was opened.".
-- The answer is what `streamChat` separated from the reasoning (a reasoning field, a `<think>` block opening the
-  content). `cleanMarkdownReply`, a pure function, then only reads its line breaks as LF and drops its leading and
+- The answer is the reply's content exactly as it streamed (`StreamChatOptions.rawContent`). Only a reasoning the
+  provider sends in a field of its own (`delta.reasoning`, `delta.reasoning_content`) is left out. A `<think>` block
+  in the content, at its start, indented, or split across chunks, is kept on purpose: the HTML may hold such text,
+  and no rule can tell it from reasoning a model writes inline, which therefore stays in the result too.
+  `cleanMarkdownReply`, a pure function, then only reads its line breaks as LF and drops its leading and
   trailing blank lines. The rest is opaque Markdown and stays as written: a bare `</think>` line, which may be part of
   an XML example, and every fence, a `markdown` or `md` fence around the whole reply included, which may be the
   document's sole code example. The prompt asks for no wrapping fence. Nothing left: "The model's reply held no

@@ -72,7 +72,8 @@ export type ModelListing = { ok: true; models: string[] } | { ok: false; error: 
  * of the lowest index the reply made, with an `id`; absent when it made none, and the others never reported, since one
  * call runs per reply (ADR 0009). `truncated`: the reply ended on its output limit (`finish_reason: "length"`), so its
  * call may be cut. `filtered`: the provider's content filter ended the reply (`finish_reason: "content_filter"`), so
- * its answer may be cut or withheld; the chat ignores it, a request outside the chat refuses the answer.
+ * its answer may be cut or withheld. Each caller decides what that means; only "Convert to Markdown" refuses the answer
+ * for it today.
  */
 export type ChatOutcome =
   | { status: "done"; usage?: ReportedUsage; toolCall?: NativeToolCall; truncated?: true; filtered?: true }
@@ -200,10 +201,19 @@ export type StreamChatOptions = {
    * per token, taught by a completed reply's prompt tokens. One per extension host.
    */
   support: ProviderSupport;
-  /** Called with each non-empty piece of the answer, in order. Answer starts at its first non-blank line. */
+  /**
+   * Called with each non-empty piece of the answer, in order. Answer starts at its first non-blank line, unless
+   * `rawContent` is set.
+   */
   onContent: (text: string) => void;
   /** Called with each non-empty piece of the reasoning, in order, tags removed. */
   onReasoning: (text: string) => void;
+  /**
+   * Pass `delta.content` to `onContent` exactly as it streams: no `<think>` block split off and no leading blank lines
+   * dropped. Only a reasoning field (`delta.reasoning`, `delta.reasoning_content`) goes to `onReasoning`. For a reply
+   * whose content is a document that may itself hold `<think>` text, which no rule can tell from inline reasoning.
+   */
+  rawContent?: true;
   /** Called as each rate limit wait starts, with when the request is sent again, in epoch milliseconds. */
   onRateLimited?: (retryAt: number) => void;
   network?: NetworkOptions;
@@ -250,7 +260,8 @@ export async function collectReply(
 /**
  * Stream chat reply, split into reasoning and answer. Reasoning: `delta.reasoning` (Ollama),
  * `delta.reasoning_content` (vLLM-style), and a `<think>…</think>` block opening the content. `<think>` later in
- * the content is answer text. Unclosed `<think>` -> whole content is reasoning, answer empty.
+ * the content is answer text. Unclosed `<think>` -> whole content is reasoning, answer empty. With `rawContent`, the
+ * content is all answer, as streamed.
  * Complete when `[DONE]` arrives, or stream ends after a `finish_reason`.
  * Reply over `REPLY_MAX_LENGTH`, or one event over the SSE cap -> cut off (`tooLarge`), stream cancelled.
  * Text held back to recognize a split tag is flushed before any outcome returns.
@@ -261,9 +272,11 @@ export async function collectReply(
  * cut, or failed reply teaches nothing.
  */
 export async function streamChat(access: ProviderAccess, options: StreamChatOptions): Promise<ChatOutcome> {
-  const splitter = new ReplySplitter(options.onReasoning, options.onContent);
-  const outcome = await readReply(access, options, splitter);
-  splitter.flush();
+  const content: ContentSink = options.rawContent
+    ? { push: options.onContent, flush: () => {} }
+    : new ReplySplitter(options.onReasoning, options.onContent);
+  const outcome = await readReply(access, options, content);
+  content.flush();
   if (outcome.status === "failed") return { status: "failed", error: redacted(outcome.error, access.apiKey) };
   if (outcome.status === "done" && outcome.usage) {
     const characters = charactersOf(options.messages) + toolsCharacters(options.tools);
@@ -275,7 +288,7 @@ export async function streamChat(access: ProviderAccess, options: StreamChatOpti
 async function readReply(
   access: ProviderAccess,
   options: StreamChatOptions,
-  splitter: ReplySplitter,
+  content: ContentSink,
 ): Promise<ChatOutcome> {
   const { signal } = options;
   const provider = access.provider.name;
@@ -320,7 +333,7 @@ async function readReply(
       if (length > REPLY_MAX_LENGTH) return cutOff("tooLarge");
       if (!calls.add(chunk.toolCalls)) return cutOff("malformed", data);
       if (chunk.reasoning) options.onReasoning(chunk.reasoning);
-      if (chunk.content) splitter.push(chunk.content);
+      if (chunk.content) content.push(chunk.content);
       if (chunk.finishReason !== "") finished = true;
       if (chunk.finishReason === "length") truncated = true;
       if (chunk.finishReason === "content_filter") filtered = true;
@@ -454,11 +467,14 @@ async function exchangeWithinRateLimit(
 const THINK_OPEN = "<think>";
 const THINK_CLOSE = "</think>";
 
+/** Where `streamChat` sends each non-empty `delta.content`; `flush` runs once the stream has ended. */
+type ContentSink = { push(text: string): void; flush(): void };
+
 /**
  * Streaming split of `delta.content` into reasoning (leading `<think>` block) and answer. Holds back only what a
  * tag split across deltas, or the blank lines opening the answer, still needs; everything else passes on at once.
  */
-class ReplySplitter {
+class ReplySplitter implements ContentSink {
   private phase: "start" | "reasoning" | "answerStart" | "answer" = "start";
   private held = "";
 

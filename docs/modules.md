@@ -41,10 +41,10 @@ This file says which file holds which responsibility. Update it when a module ga
   and one edit, Reject, a closed tab,
   and dispose), "Convert to Markdown" (`markdownConversion.ts`: `CONVERSION_PROMPT`; `composeConversionRequest`,
   the HTML sent whole within half the model's context, or refused; `cleanMarkdownReply`, line breaks and blank edges
-  only, the rest kept as written; `isConvertible`, a `file` document named `.html` or `.htm`; and
-  `MarkdownConverter`, the command over its provider request and user interface ports: the checks in order, the
-  length within `SOURCE_MAX_LENGTH` before the text is copied, one run per document, the filtered or truncated reply
-  refused, Cancel and dispose opening nothing), the chat controller (conversation state, the agent turn loop with its tool runner, a reply read as a body or a native call (`readBodyReply`, `readNativeReply`), instruction reader, and
+  only, the rest kept as written; `isConvertible`, a `file` document whose extension is `.html` or `.htm`; and
+  `MarkdownConverter`, the command over its provider request and user interface ports: the checks in order, one run
+  per document and `MAX_RUNNING_CONVERSIONS` in all, then the length within `SOURCE_MAX_LENGTH`, before the text is
+  copied, the reply's content read raw (`StreamChatOptions.rawContent`), the filtered or truncated reply refused, Cancel and dispose opening nothing), the chat controller (conversation state, the agent turn loop with its tool runner, a reply read as a body or a native call (`readBodyReply`, `readNativeReply`), instruction reader, and
   skill reader ports, its limits source and step limits, the context budget check, the usage display with the last reported usage (`ContextUsage.reported`), streaming, Stop, saving, reopen, delete,
   the queue of messages sent while a reply is in flight, with `mayStartTurn`, the one check a send, `/compact`, the
   queue, Retry, Continue, and "Implement in ... mode" share, Retry and Continue (`retry`, `continueTurn`, over `startTurn` and `removeFrom`), leaving Plan from a plan's final answer (`implementPlan`, over `startTurn`), a

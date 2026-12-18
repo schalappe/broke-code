@@ -359,7 +359,7 @@ describe("listModels", () => {
 describe("streamChat", () => {
   const messages = [{ role: "user" as const, content: "Hi" }];
 
-  async function run(access: ProviderAccess, signal?: AbortSignal) {
+  async function run(access: ProviderAccess, signal?: AbortSignal, rawContent?: true) {
     const parts: string[] = [];
     const reasoningParts: string[] = [];
     const outcome = await streamChat(access, {
@@ -369,6 +369,7 @@ describe("streamChat", () => {
       support: new ProviderSupport(),
       onContent: (text) => parts.push(text),
       onReasoning: (text) => reasoningParts.push(text),
+      ...(rawContent ? { rawContent } : {}),
     });
     return { outcome, text: parts.join(""), reasoning: reasoningParts.join("") };
   }
@@ -448,6 +449,29 @@ describe("streamChat", () => {
       outcome: { status: "done" },
       reasoning: "",
       text: "Use the <think> tag.</think> Done",
+    });
+  });
+
+  test("with rawContent, passes the content on as streamed and only a reasoning field to onReasoning", async () => {
+    const chunks = [
+      reasoningDelta("Plan.", "reasoning_content"),
+      delta("\n\n    <thi"),
+      delta("nk>\n    x\n    </th"),
+      delta("ink>\n<think>y</think>"),
+      delta("", "stop"),
+    ];
+    const raw = routed("chat-raw", () => sse(chunks));
+    expect(await run(raw, undefined, true)).toEqual({
+      outcome: { status: "done" },
+      reasoning: "Plan.",
+      text: "\n\n    <think>\n    x\n    </think>\n<think>y</think>",
+    });
+    // [>]: The same stream without the option, as the chat reads it: the indented block is taken for reasoning.
+    const split = routed("chat-raw-default", () => sse(chunks));
+    expect(await run(split)).toEqual({
+      outcome: { status: "done" },
+      reasoning: "Plan.\n    x\n    ",
+      text: "<think>y</think>",
     });
   });
 

@@ -339,6 +339,7 @@
   "Open a local .html or .htm file in the editor to convert it to Markdown.": "Ouvrez un fichier .html ou .htm local dans l'éditeur pour le convertir en Markdown.",
   "{0} is empty: there is nothing to convert.": "{0} est vide : il n'y a rien à convertir.",
   "{0} is already being converted to Markdown.": "{0} est déjà en cours de conversion en Markdown.",
+  "Two other files are already being converted to Markdown. Convert {0} once one is done.": "Deux autres fichiers sont déjà en cours de conversion en Markdown. Convertissez {0} quand l'un d'eux aura terminé.",
   "{0} is too large to convert: it holds more than 1,000,000 characters.": "{0} est trop volumineux pour être converti : il contient plus de 1 000 000 caractères.",
   "{0} does not fit the context of {1}, which must hold the whole file and leave half for the reply. Set a larger context size in brokeCode.contextSizes, or choose another model.": "{0} ne tient pas dans le contexte de {1}, qui doit contenir le fichier entier et en laisser la moitié pour la réponse. Définissez une taille de contexte plus grande dans brokeCode.contextSizes, ou choisissez un autre modèle.",
   "The model's reply was cut at its output limit. Nothing was opened.": "La réponse du modèle a été coupée à sa limite de sortie. Rien n'a été ouvert.",
