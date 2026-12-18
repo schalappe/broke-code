@@ -26,6 +26,7 @@ import {
   compareNames,
   cutLineRange,
   isInside,
+  isPdfPath,
   locateWorkspacePath,
   type RaceSeam,
   readWorkspaceEntry,
@@ -94,7 +95,7 @@ export const READ_TOOLS: ToolSpec[] = [
   {
     name: "search",
     description:
-      "Search the workspace files with ripgrep for a regular expression (Rust regex syntax). Returns each matching line as path:line:text, long lines cut after 500 characters, at most 2,000 lines. Skips hidden files, files ignored by .gitignore, and symlinks. Stops after 30 seconds and returns what it found so far.",
+      "Search the workspace files with ripgrep for a regular expression (Rust regex syntax). Returns each matching line as path:line:text, long lines cut after 500 characters, at most 2,000 lines. Skips hidden files, files ignored by .gitignore, PDF files (read them with read_file), and symlinks. Stops after 30 seconds and returns what it found so far.",
     args: [
       {
         name: "pattern",
@@ -349,8 +350,16 @@ const RIPGREP_ARGS = [
   "500",
   "--max-columns-preview",
 ];
+
+/**
+ * ripgrep options that leave every PDF (`isPdfPath`: a name ending with `.pdf` in any case, a file named `.pdf`
+ * included) out of a walk, so a PDF's source never reaches the model as text, all-ASCII included. A file type, not a
+ * glob: ripgrep matches types against files only, so a folder named `x.pdf` is still walked. A path given to ripgrep is
+ * searched whatever its type, so `searchScope` refuses a PDF path itself.
+ */
+export const SKIP_PDF_ARGS: readonly string[] = ["--type-add", "pdf:*.[pP][dD][fF]", "--type-not", "pdf"];
 const NO_MATCH =
-  "No match. ripgrep skips hidden files, files ignored by .gitignore, and symlinks; read or list them directly if needed.";
+  "No match. ripgrep skips hidden files, files ignored by .gitignore, PDF files, and symlinks; read or list them directly if needed.";
 
 /**
  * Where `rg` may be, in order: the binaries VSCodium and VS Code ship under their `appRoot` (`vscode.env.appRoot`),
@@ -431,13 +440,15 @@ async function searchTool(
 
 /**
  * The real paths `search` may give ripgrep: every workspace folder when `path` is left out, empty, or `.`, otherwise
- * `path` once it passed the check `read_file` makes. Never a path that did not pass. Output under a workspace folder,
- * a workspace skill's folder included, shows as a mention resolves it; output under a loaded skill's folder outside
- * the workspace keeps its absolute path, the one to read it by.
+ * `path` once it passed the check `read_file` makes and is no PDF file (`isPdfPath`, its real path's name). Never a
+ * path that did not pass. Output under a workspace folder, a workspace skill's folder included, shows as a mention
+ * resolves it; output under a loaded skill's folder outside the workspace keeps its absolute path, the one to read it
+ * by.
  *
- * [!]: ripgrep opens the path by name after the check, so a folder swapped for a symlink out between the two, or a
- * subfolder swapped during the walk, is searched. Accepted, as for mentions: a process that can swap workspace files
- * already runs with the user's rights and can read the outside files itself.
+ * [!]: ripgrep opens the path by name after the check, so a folder swapped for a symlink out between the two, a
+ * subfolder swapped during the walk, or a text file swapped for a PDF after its check, is searched. Accepted, as for
+ * mentions: a process that can swap workspace files already runs with the user's rights and can read the outside
+ * files itself.
  */
 async function searchScope(
   { roots, skillRoots }: ReadAccess,
@@ -469,6 +480,12 @@ async function searchScope(
     // [!]: A FIFO or device given to ripgrep could block until the timeout or read without end.
     const info = await stat(located.realPath);
     if (!info.isFile() && !info.isDirectory()) return refused("search", path, "unreadable", "not a file or folder");
+    if (info.isFile() && isPdfPath(located.realPath)) {
+      return {
+        status: "error",
+        text: `search: ${excerpt(path)}: the path is a PDF file, which search does not read; read its text with read_file.`,
+      };
+    }
     return { cwd: located.realRoot, paths: [located.realPath], excluded: [], prefixes, skipped: [] };
   } catch (error) {
     return refused("search", path, "unreadable", errorCode(error) ?? String(error));
@@ -525,7 +542,7 @@ function runRipgrep(
       // [!]: An argv array and no shell: the pattern and paths reach ripgrep as they are. stdin is closed, so ripgrep
       // never waits on it, and `--` keeps a path from reading as an option.
       const excludes = scope.excluded.flatMap((path) => ["--glob", `!${literalGlob(path)}`]);
-      child = spawn(ripgrep, [...RIPGREP_ARGS, ...excludes, "-e", pattern, "--", ...scope.paths], {
+      child = spawn(ripgrep, [...RIPGREP_ARGS, ...SKIP_PDF_ARGS, ...excludes, "-e", pattern, "--", ...scope.paths], {
         cwd: scope.cwd,
         stdio: ["ignore", "pipe", "pipe"],
       });

@@ -115,10 +115,11 @@ This file specifies mentions (`@file`, `@folder`, and the reserved `@problems`, 
   select that folder, the longest name winning, since a custom name may hold `/`. After resolving symlinks the
   path must be inside a workspace folder, or its status is `outsideWorkspace`. The file is opened, then its path
   resolved again, and the open handle must be the same file (device and inode) as that inside path: this refuses a
-  committed symlink out and a component swapped for one between the first check and the open. A writer swapping
-  again between the later checks is out of scope: it already runs with the user's rights and can read the outside
-  file itself. `search` checks its `path` the same way, then ripgrep opens it by name: a folder swapped for a
-  symlink out after the check, or a subfolder swapped during the walk, is out of scope for the same reason. Other
+  committed symlink out and a component swapped for one between the first check and the open. That path, never the
+  one found before the open, decides whether the file is a PDF. A writer swapping again between the later checks is
+  out of scope: it already runs with the user's rights and can read the outside file itself. `search` checks its
+  `path` the same way, then ripgrep opens it by name: a folder swapped for a symlink out after the check, a subfolder
+  swapped during the walk, or a text file swapped for a PDF after its check, is out of scope for the same reason. Other
   statuses: `missing`, `binary` (NUL byte in the first 8 KiB), `tooLarge` (over 1 MiB),
   `unreadable` (any other failure, such as a permission error or a FIFO), `attached`, and `truncated` (cut to its
   first 2,000 lines, then `[truncated: N more lines not shown]`). A reserved mention adds its own statuses
@@ -131,7 +132,8 @@ This file specifies mentions (`@file`, `@folder`, and the reserved `@problems`, 
   empty line; line breaks become `\n`, and control characters other than tab, and unpaired surrogates, are dropped.
   The reader stops at 2,000 pages or once it has sent 1 MiB + 1 characters, the last page clipped there, and the text
   is cut again at 1 MiB, the page the cap falls in shown up to it. A page line is never split: when the cap falls in
-  it, or leaves no room for any of that page's text after it, the page is left out whole. A clipped page whose read
+  it, or leaves no room for a selectable character of that page's text after it (blanks alone do not count), the
+  page is left out whole. A clipped page whose read
   part holds no text is left out too.
 - Whenever a page is not shown whole, the read carries a cut note that names the pages not shown in full
   (`[PDF text cut: pages A-T of T not shown in full; a PDF read keeps at most 1 MiB of text and 2000 pages]`). The
@@ -174,7 +176,14 @@ This file specifies mentions (`@file`, `@folder`, and the reserved `@problems`, 
   logged to the extension host, never sent to the model.
 - Instructions, skills, and `list_files` never read a PDF's text, and read a path whose real path's name ends with
   `.pdf` as `binary`, whatever its bytes, so a PDF's source never reaches the model as text, through a symlink
-  (`AGENTS.md` linked to a PDF) included. The write tools refuse such a path (`docs/spec/harness.md`).
+  (`AGENTS.md` linked to a PDF) included. A file outside the workspace (`~/.agents/AGENTS.md`, a personal skill's
+  `SKILL.md`) is judged by the real path that names the opened file, resolved again after the open; one its path no
+  longer names once open is `unreadable` (`the file changed while read`). `search` never reads a PDF either: its walk
+  leaves out every file whose name ends with `.pdf` (any case, a file named `.pdf` included; a folder so named is still
+  walked, and symlinks are skipped as always), and a `path` whose real path's name ends with `.pdf` is refused
+  (`search: paper.pdf: the path is a PDF file, which search does not read; read its text with read_file.`), a symlink
+  to a PDF included. PDF bytes under another name are text to every reader, as the name decides. The write tools
+  refuse such a path (`docs/spec/harness.md`).
 - The model receives the user text, then one block per mention: a header `@<path> (<kind>, <count or status>)`,
   then the content in a backtick fence longer than any backtick run inside it, or a one-line notice when nothing
   is attached. The message is sent whatever the statuses. The chat shows each mention as a chip under the

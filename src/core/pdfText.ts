@@ -308,10 +308,10 @@ function parseReaderOutput(stdout: Buffer): ReaderOutput | undefined {
  * `cut`: per page, a `[page N of T]` line then its text, or `[page N of T: no selectable text]`, pages apart by an
  * empty line, text and cut note together under `MAX_PDF_TEXT_BYTES`. When any page is not shown whole (not read,
  * clipped by the reader, or cut by the byte cap), `cutNote` names those pages; the page the cap falls in shows up to
- * it, or not at all when its page line would not fit whole, and a clipped page whose read part holds no text is left
- * out. A PDF read whole with no selectable character is `noSelectableText`; a read that stopped before the end with
- * none is `failed`, its cause saying only the part read has none. Line breaks are `\n`, and control characters other
- * than tab and line break, and unpaired surrogates, are dropped.
+ * it, or not at all when its page line would not fit whole with a non-blank character after it, and a clipped page
+ * whose read part holds no text is left out. A PDF read whole with no selectable character is `noSelectableText`; a
+ * read that stopped before the end with none is `failed`, its cause saying only the part read has none. Line breaks
+ * are `\n`, and control characters other than tab and line break, and unpaired surrogates, are dropped.
  */
 export function pagedText(pageCount: number, pages: readonly string[], cut: boolean): PdfText {
   const texts = pages.map(cleanPageText);
@@ -334,11 +334,11 @@ export function pagedText(pageCount: number, pages: readonly string[], cut: bool
     const body = text === "" ? "" : `${text}\n`;
     const size = encoder.encode(head + body).length;
     if (used + size > budget) {
-      // [!]: The page line goes whole or not at all, with some of the page's text after it: a split one, or one
-      // followed by nothing, would read as a page of its own.
+      // [!]: The page line goes whole or not at all, with some of the page's selectable text after it: a split one,
+      // or one followed by nothing or by blanks alone, would read as a page of its own.
       const room = budget - used - encoder.encode(head).length;
       const kept = cutBetweenCharacters(body, room);
-      if (kept !== "") chunks.push(head + kept);
+      if (/\S/.test(kept)) chunks.push(head + kept);
       break;
     }
     chunks.push(head + body);

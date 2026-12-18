@@ -301,7 +301,7 @@ skills loaded in the conversation (see [Skills](#skills)).
   PDF as its selectable text, as a mention does, so a line range can pick out pages.
 - **list_files** lists the direct children of a folder.
 - **search** searches the workspace with ripgrep, either the copy your editor ships or the `rg` on your `PATH`. It
-  skips hidden files, files that `.gitignore` ignores, and symlinks, and stops after 30 seconds.
+  skips hidden files, files that `.gitignore` ignores, PDF files, and symlinks, and stops after 30 seconds.
 
 The agent also has two write tools. They ask you first, and work inside the workspace folders only, never in a skill
 folder outside them.

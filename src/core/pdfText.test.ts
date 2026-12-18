@@ -135,6 +135,19 @@ describe("pagedText", () => {
         cutNote: `[PDF text cut: pages 2-3 of 3 not shown in full; ${NOTE}`,
       });
     });
+
+    test("leaves out a page the cap cuts inside its leading blanks, and keeps it from its first character", () => {
+      const first = firstPage(pageTwoLine.length + 3);
+      expect(pagedText(3, [first, "   bbb", "ccc"], false)).toEqual({
+        status: "ok",
+        text: `[page 1 of 3]\n${first}\n`,
+        cutNote: `[PDF text cut: pages 2-3 of 3 not shown in full; ${NOTE}`,
+      });
+      const roomy = firstPage(pageTwoLine.length + 4);
+      expect(pagedText(3, [roomy, "   bbb", "ccc"], false)).toMatchObject({
+        text: `[page 1 of 3]\n${roomy}\n${pageTwoLine}   b`,
+      });
+    });
   });
 
   test("names a page the reader clipped even when its cleaned prefix fits under the cap", () => {

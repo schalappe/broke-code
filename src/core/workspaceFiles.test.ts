@@ -448,6 +448,41 @@ describe("readWorkspaceEntry while the path changes", () => {
     });
   });
 
+  test("judges a file swapped for a symlink inside by the name of the file it opened", async () => {
+    const pdf = pdfBytes([["Swapped in"]]);
+    await writeFile(join(app.path, "swap-target.pdf"), pdf);
+    await writeFile(join(app.path, "swap-target.txt"), "plain\n");
+    const swapTo = (name: string, target: string) => async () => {
+      await unlink(join(app.path, name));
+      await symlink(target, join(app.path, name));
+    };
+    const asText = { signal: new AbortController().signal };
+    for (const pdfRead of [undefined, asText]) {
+      // [>]: The last round left a link there: writing through it would replace the PDF.
+      await rm(join(app.path, "swap-notes.txt"), { force: true });
+      await writeFile(join(app.path, "swap-notes.txt"), "plain\n");
+      const read = await readWorkspaceEntry(
+        [app],
+        "swap-notes.txt",
+        { beforeOpen: swapTo("swap-notes.txt", "swap-target.pdf") },
+        [],
+        pdfRead,
+      );
+      expect(read).toEqual(
+        pdfRead
+          ? { status: "ok", kind: "file", text: "[page 1 of 1]\nSwapped in\n" }
+          : { status: "binary", kind: "file" },
+      );
+    }
+    await writeFile(join(app.path, "swap-paper.pdf"), pdf);
+    const beforeOpen = swapTo("swap-paper.pdf", "swap-target.txt");
+    expect(await readWorkspaceEntry([app], "swap-paper.pdf", { beforeOpen }, [], asText)).toEqual({
+      status: "ok",
+      kind: "file",
+      text: "plain\n",
+    });
+  });
+
   test("refuses a folder swapped for a symlink to an outside folder after the check", async () => {
     await mkdir(join(app.path, "listed"));
     const swap = async () => {
@@ -457,6 +492,46 @@ describe("readWorkspaceEntry while the path changes", () => {
     expect(await readWorkspaceEntry([app], "listed/", { beforeOpen: swap })).toEqual({
       status: "outsideWorkspace",
       kind: "folder",
+    });
+  });
+});
+
+describe("readFileOutsideWorkspace while the path changes", () => {
+  test("judges a file swapped for a symlink before the open by the name of the file it opened", async () => {
+    const folder = join(base, "outside-swap");
+    await mkdir(folder);
+    await writeFile(join(folder, "paper.pdf"), pdfBytes([["Body text"]]));
+    await writeFile(join(folder, "AGENTS.md"), "# Notes\n");
+    const swap = async () => {
+      await unlink(join(folder, "AGENTS.md"));
+      await symlink("paper.pdf", join(folder, "AGENTS.md"));
+    };
+    expect(await readFileOutsideWorkspace(join(folder, "AGENTS.md"), { beforeOpen: swap })).toEqual({
+      status: "binary",
+      kind: "file",
+    });
+  });
+
+  test("refuses a file its path no longer names once open", async () => {
+    // [>]: The link moves to another file between the resolve and the open, so the handle holds the old target.
+    const folder = join(base, "outside-relink");
+    await mkdir(folder);
+    await writeFile(join(folder, "first.md"), "first\n");
+    await writeFile(join(folder, "second.md"), "second\n");
+    await symlink("first.md", join(folder, "AGENTS.md"));
+    const relink = async () => {
+      await unlink(join(folder, "AGENTS.md"));
+      await symlink("second.md", join(folder, "AGENTS.md"));
+    };
+    expect(await readFileOutsideWorkspace(join(folder, "AGENTS.md"), { beforeOpen: relink })).toEqual({
+      status: "unreadable",
+      kind: "file",
+      cause: "the file changed while read",
+    });
+    expect(await readFileOutsideWorkspace(join(folder, "AGENTS.md"))).toEqual({
+      status: "ok",
+      kind: "file",
+      text: "second\n",
     });
   });
 });

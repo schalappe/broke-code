@@ -7,8 +7,16 @@ import { dirname, join } from "node:path";
 import { formatMention, readMention } from "./mentions";
 import { lockedPdf, pdfBytes } from "./pdfFixture";
 import { MAX_ACTIVE_PDF_READS, MAX_WAITING_PDF_READS, readPdfText } from "./pdfText";
-import { READ_TOOLS, type ReadToolEnv, ripgrepCandidates, runReadTool, type ToolCall, type ToolResult } from "./tools";
-import type { WorkspaceRoot } from "./workspaceFiles";
+import {
+  READ_TOOLS,
+  type ReadToolEnv,
+  ripgrepCandidates,
+  runReadTool,
+  SKIP_PDF_ARGS,
+  type ToolCall,
+  type ToolResult,
+} from "./tools";
+import { isPdfPath, type WorkspaceRoot } from "./workspaceFiles";
 
 // [>]: `tmpdir()` sits under /var, a symlink to /private/var on macOS: every root here has a real path that differs
 // from its path, as a workspace opened through a symlink would.
@@ -684,6 +692,70 @@ describe("search", () => {
     }
   });
 
+  describe("on PDF files", () => {
+    /** File names under `pdfs/`, each holding the pattern: what `isPdfPath` calls a PDF and its near misses. */
+    const names = [
+      "paper.pdf",
+      "UPPER.PDF",
+      "Mixed.PdF",
+      ".pdf",
+      ".PDF",
+      "x.tar.pdf",
+      "notes.pdf.txt",
+      "a.pdfx",
+      "pdf",
+    ];
+
+    beforeAll(async () => {
+      const folder = await mkdirp(join(app.path, "pdfs"));
+      // [>]: All ASCII, so ripgrep's binary check alone would print its source.
+      const pdf = pdfBytes([["pdfmarker"]]);
+      for (const name of names) await writeFile(join(folder, name), name.includes(".pdf.") ? "pdfmarker\n" : pdf);
+      await writeFile(join(await mkdirp(join(folder, "dir.pdf")), "inner.txt"), "pdfmarker\n");
+      await symlink("paper.pdf", join(folder, "link.txt"));
+      await symlink("notes.pdf.txt", join(folder, "text-link.pdf"));
+    });
+
+    test("leaves out of a walk exactly the files isPdfPath names, never a folder", () => {
+      // [>]: `--hidden` so the type alone decides for `.pdf`; a walk without it skips that file as hidden too.
+      const listed = spawnSync("rg", ["--files", "--hidden", "--no-config", ...SKIP_PDF_ARGS, "pdfs"], {
+        cwd: app.path,
+        encoding: "utf8",
+      });
+      expect(listed.status).toBe(0);
+      const kept = [...names, "dir.pdf/inner.txt"].filter((name) => !isPdfPath(name)).map((name) => `pdfs/${name}`);
+      expect(listed.stdout.split("\n").filter(Boolean).sort()).toEqual(kept.sort());
+    });
+
+    test("never prints a PDF's source from a walk, and skips symlinks either way", async () => {
+      // [>]: The name decides, as for every reader: PDF bytes under another name are text.
+      const source = "BT /F1 12 Tf 14 TL 72 720 Td (pdfmarker) Tj T* ET";
+      expect(sortedLines(await run("search", { pattern: "pdfmarker", path: "pdfs" }))).toEqual([
+        `pdfs/a.pdfx:17:${source}`,
+        "pdfs/dir.pdf/inner.txt:1:pdfmarker",
+        "pdfs/notes.pdf.txt:1:pdfmarker",
+        `pdfs/pdf:17:${source}`,
+      ]);
+    });
+
+    test("refuses a PDF path, through a symlink too, and searches a path that only looks like one", async () => {
+      for (const path of ["pdfs/paper.pdf", "pdfs/UPPER.PDF", "pdfs/.pdf", "pdfs/link.txt"]) {
+        expect(await run("search", { pattern: "pdfmarker", path })).toEqual({
+          status: "error",
+          text: `search: ${path}: the path is a PDF file, which search does not read; read its text with read_file.`,
+        });
+      }
+      expect(await run("search", { pattern: "pdfmarker", path: "pdfs/text-link.pdf" })).toEqual({
+        status: "ok",
+        text: "pdfs/notes.pdf.txt:1:pdfmarker",
+      });
+      expect(await run("search", { pattern: "pdfmarker", path: "pdfs/dir.pdf" })).toEqual({
+        status: "ok",
+        text: "pdfs/dir.pdf/inner.txt:1:pdfmarker",
+      });
+    });
+  });
+
   test("reports a missing path with the mention wording", async () => {
     expect(await run("search", { pattern: "needle", path: "nope" })).toEqual({
       status: "error",
@@ -807,6 +879,10 @@ describe("search", () => {
       "--max-columns",
       "500",
       "--max-columns-preview",
+      "--type-add",
+      "pdf:*.[pP][dD][fF]",
+      "--type-not",
+      "pdf",
       "--glob",
       `!${realApp}/src`,
       "-e",

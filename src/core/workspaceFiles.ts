@@ -118,12 +118,11 @@ async function readEntryAmong(
     const handle = await open(located.realPath, constants.O_RDONLY | constants.O_NONBLOCK);
     try {
       const opened = await handle.stat();
-      if (!(await isInsideFile(located.realRoots, located.realPath, opened))) {
-        return { status: "outsideWorkspace", kind: guessedKind };
-      }
-      if (opened.isDirectory()) return { status: "ok", kind: "folder", entries: await listFolder(located.realPath) };
+      const checked = await insideOpenedPath(located.realRoots, located.realPath, opened);
+      if (checked === undefined) return { status: "outsideWorkspace", kind: guessedKind };
+      if (opened.isDirectory()) return { status: "ok", kind: "folder", entries: await listFolder(checked) };
       if (!opened.isFile()) return notFileOrFolder;
-      if (isPdfPath(located.realPath)) return pdf ? await readPdf(handle, pdf.signal, seam.pdf) : pdfAsBytes;
+      if (isPdfPath(checked)) return pdf ? await readPdf(handle, pdf.signal, seam.pdf) : pdfAsBytes;
       return await readFile(handle);
     } finally {
       await handle.close();
@@ -140,18 +139,24 @@ const notFileOrFolder: WorkspaceEntry = { status: "unreadable", kind: "file", ca
 /**
  * Read the file at absolute `path`, symlinks followed, under the same size cap and binary probe as
  * `readWorkspaceEntry`, with no workspace boundary: for a file the user keeps outside the workspace, such as
- * `~/.agents/AGENTS.md`. Anything but a regular file is `unreadable`, and a PDF (`isPdfPath`) is `binary`. Never
- * rejects.
+ * `~/.agents/AGENTS.md` or a personal skill's `SKILL.md`. Anything but a regular file is `unreadable`, and a PDF
+ * (`isPdfPath`) is `binary`, judged by the real path that names the opened file (`openedRealPath`); a file no longer
+ * named by `path` once open is `unreadable`. Never rejects. `seam`: as for `readWorkspaceEntry`, its `beforeOpen` only.
  */
-export async function readFileOutsideWorkspace(path: string): Promise<WorkspaceEntry> {
+export async function readFileOutsideWorkspace(path: string, seam: RaceSeam = {}): Promise<WorkspaceEntry> {
   const notFile: WorkspaceEntry = { status: "unreadable", kind: "file", cause: "not a file" };
   try {
+    const realPath = await realpath(path);
     // [!]: Opening a FIFO or device could block forever or read without end.
-    if (!(await stat(path)).isFile()) return notFile;
-    if (isPdfPath(await realpath(path))) return pdfAsBytes;
-    const handle = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
+    if (!(await stat(realPath)).isFile()) return notFile;
+    await seam.beforeOpen?.();
+    const handle = await open(realPath, constants.O_RDONLY | constants.O_NONBLOCK);
     try {
-      if (!(await handle.stat()).isFile()) return notFile;
+      const opened = await handle.stat();
+      if (!opened.isFile()) return notFile;
+      const checked = await openedRealPath(path, opened);
+      if (checked === undefined) return { status: "unreadable", kind: "file", cause: "the file changed while read" };
+      if (isPdfPath(checked)) return pdfAsBytes;
       return await readFile(handle);
     } finally {
       await handle.close();
@@ -167,20 +172,29 @@ function isFileOrFolder(info: Stats): boolean {
 }
 
 /**
- * True when the handle described by `opened` is the file at `path`, symlinks resolved again, inside a root. The open
- * goes by name, so any component may have been swapped for a symlink since the boundary check: only the same
- * device and inode as a path still inside proves the handle holds workspace bytes.
- *
- * [!]: This refuses a committed symlink out (a malicious repository) and a swap made before the open, but not a writer
- * that swaps again between the `realpath` and the `stat`: each check goes by name, and Node offers no check by handle.
- * Accepted: a process that can swap workspace files during a read already runs with the user's rights and can read
- * the outside file itself.
+ * `openedRealPath` of `path` when it lies inside a root, otherwise `undefined`: the only path that proves the handle
+ * holds workspace bytes, and the one its file is judged by (`isPdfPath`), never a real path found before the open.
  */
-async function isInsideFile(realRoots: string[], path: string, opened: Stats): Promise<boolean> {
+async function insideOpenedPath(realRoots: string[], path: string, opened: Stats): Promise<string | undefined> {
+  const checked = await openedRealPath(path, opened);
+  return checked !== undefined && realRoots.some((root) => isInside(root, checked)) ? checked : undefined;
+}
+
+/**
+ * The real path of `path`, symlinks resolved again after the open, when it names the file the handle described by
+ * `opened` holds (same device and inode); `undefined` otherwise. The open goes by name, so any component may have
+ * been swapped for a symlink since an earlier check: only a path naming the same device and inode tells what the
+ * handle holds.
+ *
+ * [!]: This catches a committed symlink (a malicious repository) and a swap made before the open, but not a writer
+ * that swaps again between the `realpath` and the `stat`: each check goes by name, and Node offers no check by handle.
+ * Accepted: a process that can swap files during a read already runs with the user's rights and can read the file
+ * itself.
+ */
+async function openedRealPath(path: string, opened: Stats): Promise<string | undefined> {
   const again = await realpath(path);
-  if (!realRoots.some((root) => isInside(root, again))) return false;
   const named = await stat(again);
-  return named.dev === opened.dev && named.ino === opened.ino;
+  return named.dev === opened.dev && named.ino === opened.ino ? again : undefined;
 }
 
 /** One line: its text and the break that ends it, or the last text when no break follows it. Never empty. */
@@ -813,9 +827,10 @@ async function readWriteTarget(
   const handle = await open(realPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const opened = await handle.stat();
-    if (!(await isInsideFile(realRoots, realPath, opened))) return { status: "outsideWorkspace" };
+    const checked = await insideOpenedPath(realRoots, realPath, opened);
+    if (checked === undefined) return { status: "outsideWorkspace" };
     if (!opened.isFile()) return { status: "unreadable", cause: "not a file" };
-    if (isPdfPath(realPath)) return { status: "pdf" };
+    if (isPdfPath(checked)) return { status: "pdf" };
     const bytes = await readTextBytes(handle);
     if (typeof bytes === "string") return { status: bytes };
     try {

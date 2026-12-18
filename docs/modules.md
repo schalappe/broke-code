@@ -120,7 +120,7 @@ This file says which file holds which responsibility. Update it when a module ga
   when given (the eval bench only), `environment`, the child's whole environment in place of the host's, and
   `launcher`, a program and its arguments placed before `<shell> -c <command>`, and
   `commandShell` picks the shell), and the read tools (`tools.ts`: `list_files` over the mention reader, `read_file` over the same read and its own line range, header, and notice, `search`
-  over ripgrep with its candidate paths, bounded `ok` or `error` results, each also reaching the loaded skills' folders
+  over ripgrep with its candidate paths, PDF files left out (`SKIP_PDF_ARGS`, `isPdfPath`), bounded `ok` or `error` results, each also reaching the loaded skills' folders
   by absolute path), the write tools (`writeTools.ts`:
   `write_file` and `edit_file` plan a change `{ path, target, before, after }` and never write; an applier port writes
   it, `fileApplier` straight to disk for the tests and the eval, `approvalApplier` around it in the extension: the

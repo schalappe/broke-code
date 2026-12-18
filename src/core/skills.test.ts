@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, realpath, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pdfBytes } from "./pdfFixture";
 import {
   answerSkillQuery,
   describeSkillDiscovery,
@@ -319,6 +320,17 @@ describe("readSkills", () => {
     const { skills, warnings } = await readSkills(home, []);
     expect(skills.map((skill) => skill.name)).toEqual(["notes"]);
     expect(warnings).toEqual([{ path: "~/.agents/skills/linked/SKILL.md", problem: { kind: "outsideSkillFolder" } }]);
+  });
+
+  test("skips a personal skill whose SKILL.md links to a PDF in its folder as binary", async () => {
+    // [>]: All ASCII, so only the name of the file opened keeps its source out.
+    await mkdir(join(personal, "paper"));
+    await writeFile(join(personal, "paper", "paper.pdf"), pdfBytes([["From a PDF."]]));
+    await symlink("paper.pdf", join(personal, "paper", "SKILL.md"));
+
+    const { skills, warnings } = await readSkills(home, []);
+    expect(skills).toEqual([]);
+    expect(warnings).toEqual([{ path: "~/.agents/skills/paper/SKILL.md", problem: { kind: "binary" } }]);
   });
 
   test("skips a workspace skill whose SKILL.md links elsewhere in its workspace folder; it hides nothing", async () => {
