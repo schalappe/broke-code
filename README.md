@@ -157,6 +157,13 @@ When you send the message, broke-code reads each mention and sends it to the mod
 - broke-code attaches a file whole. Past 2,000 lines, it attaches the first 2,000 with a note that says how many lines
   it left out.
 - A folder attaches the names of its direct children, not their content and not deeper levels.
+- A PDF file attaches its selectable text, each page under a `[page N of T]` line, so the model can cite pages. The
+  text stops at 1 MiB or 2,000 pages. The chip says "truncated", and a note names the pages not shown in full.
+  macOS reads the PDF in a separate process under a sandbox that blocks the network, writes, and reads of file
+  contents under `/Users`, mounted volumes, and temporary folders. Only the extracted text goes to your provider.
+  broke-code attaches nothing for a PDF over 32 MiB, one that needs a password, a damaged one, or one without
+  selectable text, such as a scan. The chip says "no selectable text" for a scan and "could not be read" for the
+  other cases. broke-code does not run text recognition. Stop ends a PDF read.
 - broke-code attaches nothing for a binary file, a file over 1 MiB, a missing path, a path outside the workspace
   folders (symlinks included), or a path it cannot read (no permission, not a regular file). The model gets a note
   that says why, and the message still goes.
@@ -290,7 +297,8 @@ skills loaded in the conversation (see [Skills](#skills)).
 
 - **read_file** reads a file, with the same limits as a mention. It refuses binary files and files over 1 MiB, and
   shows at most 2,000 lines. It can read a range of lines, so the agent reads on past the first 2,000: a cut read
-  tells it the line to read on from, and the step's row shows the range after the path (`big.log 2001-4000`).
+  tells it the line to read on from, and the step's row shows the range after the path (`big.log 2001-4000`). It reads a
+  PDF as its selectable text, as a mention does, so a line range can pick out pages.
 - **list_files** lists the direct children of a folder.
 - **search** searches the workspace with ripgrep, either the copy your editor ships or the `rg` on your `PATH`. It
   skips hidden files, files that `.gitignore` ignores, and symlinks, and stops after 30 seconds.
@@ -298,7 +306,7 @@ skills loaded in the conversation (see [Skills](#skills)).
 The agent also has two write tools. They ask you first, and work inside the workspace folders only, never in a skill
 folder outside them.
 
-- **write_file** creates a file, or replaces a whole file.
+- **write_file** creates a file, or replaces a whole file. Neither write tool changes a PDF file.
 - **edit_file** replaces one exact passage of a file. If the passage appears zero times or more than once, the tool
   refuses the edit and never guesses.
 

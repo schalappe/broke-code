@@ -62,6 +62,41 @@ function run(name: string, args: Record<string, string>, roots = [app]): Promise
 }
 
 describe("write_file", () => {
+  test("refuses to write or edit a PDF, even an all-ASCII one, and still edits a text file that starts with %PDF", async () => {
+    const pdf = "%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n";
+    await writeFile(join(app.path, "ascii.pdf"), pdf);
+    await writeFile(join(app.path, "starts.txt"), "%PDF-1.4\n");
+    const reason =
+      "the path is a PDF file, which the read tools show as its text; the write tools do not change PDF files.";
+    expect(await run("write_file", { path: "ascii.pdf", content: "x" })).toEqual({
+      status: "error",
+      text: `write_file: ascii.pdf: ${reason}`,
+    });
+    expect(await run("edit_file", { path: "ascii.pdf", old: "Catalog", new: "Pages" })).toEqual({
+      status: "error",
+      text: `edit_file: ascii.pdf: ${reason}`,
+    });
+    expect(await run("write_file", { path: "fresh.PDF", content: "x" })).toEqual({
+      status: "error",
+      text: `write_file: fresh.PDF: ${reason}`,
+    });
+    await writeFile(join(app.path, ".pdf"), pdf);
+    expect(await run("edit_file", { path: ".pdf", old: "Catalog", new: "Pages" })).toEqual({
+      status: "error",
+      text: `edit_file: .pdf: ${reason}`,
+    });
+    expect(await run("write_file", { path: "new-dir/.PDF", content: "x" })).toEqual({
+      status: "error",
+      text: `write_file: new-dir/.PDF: ${reason}`,
+    });
+    expect(await readFile(join(app.path, "ascii.pdf"), "utf8")).toBe(pdf);
+    expect(await readFile(join(app.path, ".pdf"), "utf8")).toBe(pdf);
+    expect(existsSync(join(app.path, "fresh.PDF"))).toBe(false);
+    expect(existsSync(join(app.path, "new-dir"))).toBe(false);
+    expect((await run("edit_file", { path: "starts.txt", old: "1.4", new: "1.7" })).status).toBe("ok");
+    expect(await readFile(join(app.path, "starts.txt"), "utf8")).toBe("%PDF-1.7\n");
+  });
+
   test("creates a new file in new subfolders, with the content and one final line break", async () => {
     const result = await run("write_file", { path: "new/deeper/a.txt", content: "hello\nworld" });
     expect(result.status).toBe("ok");

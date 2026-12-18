@@ -9,6 +9,7 @@ import { randomBytes } from "node:crypto";
 import { constants, type Dirent, type Stats } from "node:fs";
 import { type FileHandle, link, lstat, mkdir, open, readdir, realpath, rename, stat, unlink } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { MAX_PDF_BYTES, type PdfEnv, readPdfText } from "./pdfText";
 
 /** A workspace folder: its name in a multi-root workspace and its absolute path. */
 export type WorkspaceRoot = { name: string; path: string };
@@ -17,19 +18,27 @@ export type EntryKind = "file" | "folder";
 
 /**
  * `missing`: no such path. `outsideWorkspace`: the path, symlinks resolved, is in no workspace folder.
- * `binary`: NUL byte in the first 8 KiB. `tooLarge`: over 1 MiB. `unreadable`: any other failure.
+ * `binary`: NUL byte in the first 8 KiB. `tooLarge`: over 1 MiB. `noSelectableText`: a PDF read as text (`readPdfText`)
+ * whose pages, all read, hold no selectable character, such as a scan. `unreadable`: any other failure.
  */
-export type AccessFailure = "missing" | "outsideWorkspace" | "binary" | "tooLarge" | "unreadable";
+export type AccessFailure = "missing" | "outsideWorkspace" | "binary" | "tooLarge" | "noSelectableText" | "unreadable";
 
-/** A file's whole text, a folder's direct children (folders suffixed with `/`), or why neither could be read. */
+/**
+ * A file's whole text, a folder's direct children (folders suffixed with `/`), or why neither could be read.
+ * `cutNote`: a PDF's text that is not whole (`readPdfText`), the line naming the pages not shown in full, kept out of
+ * `text` so its lines are the pages' own; every reader that shows the text says it once.
+ */
 export type WorkspaceEntry =
-  | { status: "ok"; kind: "file"; text: string }
+  | { status: "ok"; kind: "file"; text: string; cutNote?: string }
   | { status: "ok"; kind: "folder"; entries: string[] }
   | { status: Exclude<AccessFailure, "unreadable">; kind: EntryKind }
   | { status: "unreadable"; kind: EntryKind; cause: string };
 
-/** Test seam: `beforeOpen` runs after the boundary check, where a concurrent rename could swap the path. */
-export type RaceSeam = { beforeOpen?: () => Promise<void> };
+/**
+ * Test seam: `beforeOpen` runs after the boundary check, where a concurrent rename could swap the path; `pdf` replaces
+ * the programs the PDF reader runs (`readPdfText`).
+ */
+export type RaceSeam = { beforeOpen?: () => Promise<void>; pdf?: PdfEnv };
 
 const MAX_FILE_BYTES = 1024 * 1024;
 const BINARY_PROBE_BYTES = 8 * 1024;
@@ -47,15 +56,23 @@ const UNRESOLVED_LINK_CODES = new Set(["ENOENT", "ENOTDIR", "ELOOP", "EACCES", "
  * resolved, must stay in the deepest of them it is written in: a symlink to another of them, or to the workspace, is
  * outside. A root inside a workspace folder's real path adds nothing: its paths follow the workspace rules. The write boundary
  * (`locateWriteTarget`) never takes them.
+ *
+ * `pdf`: a file whose real path ends with `.pdf` (`isPdfPath`) reads as its selectable text (`readPdfText`), under
+ * `MAX_PDF_BYTES`; a PDF read whole without selectable text is `noSelectableText`, any other failure `unreadable` with
+ * the cause. Its `signal` (Stop) ends the PDF read, waiting, loading, or running. Only the user's and the model's
+ * reads pass it (`readMention`, `read_file`). Without it a PDF is `binary`, whatever its bytes: instructions, skills,
+ * and `list_files` read text files only, so a PDF's source never reaches the model as text. The write boundary
+ * refuses a PDF (`locateWriteTarget`).
  */
 export function readWorkspaceEntry(
   roots: WorkspaceRoot[],
   path: string,
   seam: RaceSeam = {},
   readOnlyRoots: readonly string[] = [],
+  pdf?: PdfRead,
 ): Promise<WorkspaceEntry> {
   const guessed = path.endsWith("/") ? "folder" : "file";
-  return readEntryAmong(roots, candidatePaths(roots, path, readOnlyRoots), guessed, seam, readOnlyRoots);
+  return readEntryAmong(roots, candidatePaths(roots, path, readOnlyRoots), guessed, seam, readOnlyRoots, pdf);
 }
 
 /**
@@ -65,8 +82,22 @@ export function readWorkspaceEntry(
  * could not be inspected is `file`. Never rejects.
  */
 export function readWorkspaceEntryAt(roots: WorkspaceRoot[], absolutePath: string): Promise<WorkspaceEntry> {
-  return readEntryAmong(roots, [resolve(absolutePath)], "file", {}, []);
+  return readEntryAmong(roots, [resolve(absolutePath)], "file", {}, [], undefined);
 }
+
+/** A read that takes a PDF as its text, stopped by `signal`: see `readWorkspaceEntry`. */
+export type PdfRead = { signal: AbortSignal };
+
+/**
+ * A path the PDF reader reads, the text readers refuse, and the write tools refuse: its real path's name ends with
+ * `.pdf`, in any case, a file named `.pdf` included (`extname` gives none for it).
+ */
+export function isPdfPath(realPath: string): boolean {
+  return basename(realPath).toLowerCase().endsWith(".pdf");
+}
+
+/** A PDF read without the PDF reader: never its bytes as text. */
+const pdfAsBytes: WorkspaceEntry = { status: "binary", kind: "file" };
 
 /** `readWorkspaceEntry` over absolute `candidates`, the first that exists winning. */
 async function readEntryAmong(
@@ -75,6 +106,7 @@ async function readEntryAmong(
   guessedKind: EntryKind,
   seam: RaceSeam,
   readOnlyRoots: readonly string[],
+  pdf: PdfRead | undefined,
 ): Promise<WorkspaceEntry> {
   try {
     const located = await locateCandidates(roots, candidates, readOnlyRoots);
@@ -91,6 +123,7 @@ async function readEntryAmong(
       }
       if (opened.isDirectory()) return { status: "ok", kind: "folder", entries: await listFolder(located.realPath) };
       if (!opened.isFile()) return notFileOrFolder;
+      if (isPdfPath(located.realPath)) return pdf ? await readPdf(handle, pdf.signal, seam.pdf) : pdfAsBytes;
       return await readFile(handle);
     } finally {
       await handle.close();
@@ -107,13 +140,15 @@ const notFileOrFolder: WorkspaceEntry = { status: "unreadable", kind: "file", ca
 /**
  * Read the file at absolute `path`, symlinks followed, under the same size cap and binary probe as
  * `readWorkspaceEntry`, with no workspace boundary: for a file the user keeps outside the workspace, such as
- * `~/.agents/AGENTS.md`. Anything but a regular file is `unreadable`. Never rejects.
+ * `~/.agents/AGENTS.md`. Anything but a regular file is `unreadable`, and a PDF (`isPdfPath`) is `binary`. Never
+ * rejects.
  */
 export async function readFileOutsideWorkspace(path: string): Promise<WorkspaceEntry> {
   const notFile: WorkspaceEntry = { status: "unreadable", kind: "file", cause: "not a file" };
   try {
     // [!]: Opening a FIFO or device could block forever or read without end.
     if (!(await stat(path)).isFile()) return notFile;
+    if (isPdfPath(await realpath(path))) return pdfAsBytes;
     const handle = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
     try {
       if (!(await handle.stat()).isFile()) return notFile;
@@ -352,20 +387,62 @@ async function readFile(handle: FileHandle): Promise<WorkspaceEntry> {
   return { status: "ok", kind: "file", text: new TextDecoder().decode(bytes) };
 }
 
+/**
+ * The selectable text of the PDF behind the checked `handle`: its bytes, never its path, go to the reader, and they
+ * are read only once the read holds a slot (`readPdfText`).
+ */
+async function readPdf(handle: FileHandle, signal: AbortSignal, env?: PdfEnv): Promise<WorkspaceEntry> {
+  const load = async (halted: () => boolean) => (await readCappedBytes(handle, MAX_PDF_BYTES, halted)) ?? "tooLarge";
+  const read = await readPdfText(load, signal, env);
+  if (read.status === "failed") return { status: "unreadable", kind: "file", cause: read.cause };
+  if (read.status === "noSelectableText") return { status: "noSelectableText", kind: "file" };
+  const cutNote = read.cutNote === undefined ? {} : { cutNote: read.cutNote };
+  return { status: "ok", kind: "file", text: read.text, ...cutNote };
+}
+
 /** The bytes of a text file under the size cap, or why it is not one. */
 async function readTextBytes(handle: FileHandle): Promise<Buffer | "tooLarge" | "binary"> {
-  // [>]: Read one byte past the cap rather than trust `stat`: the file may grow after it.
-  const buffer = Buffer.alloc(MAX_FILE_BYTES + 1);
-  let size = 0;
-  while (size < buffer.length) {
-    const { bytesRead } = await handle.read(buffer, size, buffer.length - size, size);
-    if (bytesRead === 0) break;
-    size += bytesRead;
-  }
-  if (size > MAX_FILE_BYTES) return "tooLarge";
-  const bytes = buffer.subarray(0, size);
+  const bytes = await readCappedBytes(handle, MAX_FILE_BYTES);
+  if (bytes === undefined) return "tooLarge";
   if (looksBinary(bytes)) return "binary";
   return bytes;
+}
+
+/** Bytes one `handle.read` asks for at most, so a halted load stops after at most this much more. */
+const READ_CHUNK_BYTES = 1024 * 1024;
+
+/**
+ * The whole content behind `handle`, `undefined` when it is over `max` bytes, or `halted` once `halted()` says so,
+ * asked before each chunk.
+ */
+async function readCappedBytes(handle: FileHandle, max: number): Promise<Buffer | undefined>;
+async function readCappedBytes(
+  handle: FileHandle,
+  max: number,
+  halted: () => boolean,
+): Promise<Buffer | undefined | "halted">;
+async function readCappedBytes(
+  handle: FileHandle,
+  max: number,
+  halted: () => boolean = () => false,
+): Promise<Buffer | undefined | "halted"> {
+  // [>]: Read one byte past the cap rather than trust `stat`: the file may grow after it. The buffer grows with the
+  // file, so a small PDF never takes 32 MiB.
+  let buffer = Buffer.alloc(Math.min(max + 1, 64 * 1024));
+  let size = 0;
+  for (;;) {
+    if (halted()) return "halted";
+    if (size === buffer.length) {
+      if (size > max) return undefined;
+      const grown = Buffer.alloc(Math.min(max + 1, buffer.length * 2));
+      buffer.copy(grown, 0, 0, size);
+      buffer = grown;
+    }
+    const length = Math.min(buffer.length - size, READ_CHUNK_BYTES);
+    const { bytesRead } = await handle.read(buffer, size, length, size);
+    if (bytesRead === 0) return buffer.subarray(0, size);
+    size += bytesRead;
+  }
 }
 
 /** The readers' binary probe: a NUL byte in the first 8 KiB. */
@@ -376,8 +453,9 @@ function looksBinary(bytes: Buffer): boolean {
 /**
  * Why a write cannot go ahead, beyond the read failures. `symlink`: the path is a symbolic link that stays inside the
  * workspace. `folder`: the path is a folder. `notText`: the file is not valid UTF-8, so its text would not round-trip.
+ * `pdf`: the path ends with `.pdf`, which the read tools show as its text (`readWorkspaceEntry`'s `pdf`).
  */
-export type WriteFailure = AccessFailure | "symlink" | "folder" | "notText";
+export type WriteFailure = AccessFailure | "symlink" | "folder" | "notText" | "pdf";
 
 /**
  * Where a write to a path lands. `path`: the absolute path that passed the check, symlinks unresolved, to give back to
@@ -696,13 +774,20 @@ async function checkWriteTarget(
     );
     const realPath = join(ancestor.realPath, ...ancestor.missing, basename(path));
     const target = { status: "ok" as const, path, realPath, realRoots, newFolders };
-    if (newFolders.length > 0) return { ...target, before: undefined, mode: undefined };
+    // [!]: The read tools show a PDF as its text, never its bytes, so a write could not round-trip it, even an
+    // all-ASCII one the binary probe would let through. By name, as the readers decide: a `.txt` holding `%PDF` is text.
+    // Checked last, here for a new file and in `readWriteTarget` for an existing one, so it never hides a symlink, a
+    // folder, or a path outside the workspace.
+    const created = isPdfPath(realPath)
+      ? { status: "pdf" as const }
+      : { ...target, before: undefined, mode: undefined };
+    if (newFolders.length > 0) return created;
 
     const info = await lstat(realPath).catch((error: unknown) => {
       if (MISSING_CODES.has(errorCode(error) ?? "")) return undefined;
       throw error;
     });
-    if (info === undefined) return { ...target, before: undefined, mode: undefined };
+    if (info === undefined) return created;
     if (info.isSymbolicLink()) {
       const linked = await realpath(realPath).catch(() => undefined);
       const stays = linked !== undefined && realRoots.some((root) => isInside(root, linked));
@@ -730,6 +815,7 @@ async function readWriteTarget(
     const opened = await handle.stat();
     if (!(await isInsideFile(realRoots, realPath, opened))) return { status: "outsideWorkspace" };
     if (!opened.isFile()) return { status: "unreadable", cause: "not a file" };
+    if (isPdfPath(realPath)) return { status: "pdf" };
     const bytes = await readTextBytes(handle);
     if (typeof bytes === "string") return { status: bytes };
     try {

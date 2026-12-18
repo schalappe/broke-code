@@ -77,7 +77,7 @@ This file specifies mentions (`@file`, `@folder`, and the reserved `@problems`, 
   count: "src/app.ts 10-12, 3 lines", "src/app.ts 10, 1 line".
 - Two editor entry points fill the message box and never send (Send's rules stay in one place): the command
   `broke-code.addSelectionToChat` ("broke-code: Add selection to chat", Command Palette, and the first entry of the
-  editor's `broke-code` submenu, `editor/context` when `editorHasSelection`, `docs/spec/edit-selection.md`) and the quick fix "Fix with broke-code". Both go through `ChatView.insertDraft`, which runs the
+  editor's `broke-code` submenu, shown when `editorHasSelection`, `docs/spec/edit-selection.md`) and the quick fix "Fix with broke-code". Both go through `ChatView.insertDraft`, which runs the
   view's `brokeCode.chat.focus` command (resolving the view on a first show), then posts `insertDraft { text, mode,
   picked }` (`DraftInsert`) through the `DraftQueue` (`draftQueue.ts`). A draft is queued only once the show succeeded:
   a show that fails queues nothing and is shown as an error, so a retry delivers it once. Queued drafts are posted in
@@ -123,6 +123,58 @@ This file specifies mentions (`@file`, `@folder`, and the reserved `@problems`, 
   `unreadable` (any other failure, such as a permission error or a FIFO), `attached`, and `truncated` (cut to its
   first 2,000 lines, then `[truncated: N more lines not shown]`). A reserved mention adds its own statuses
   (`noProblems`, `noEditor`, `emptySelection`).
+- A mentioned file whose real path's name ends with `.pdf` (any case, a file named `.pdf` included) attaches its PDF
+  text instead of its bytes, after the same boundary checks, read from the checked handle (`readWorkspaceEntry`'s
+  `pdf` option, `pdfText.ts`). The name decides, symlinks resolved: `notes.txt` linked to `paper.pdf` reads as PDF
+  text, and `paper.pdf` linked to `notes.txt`, or a `.txt` file that starts with `%PDF`, reads as text. The PDF text
+  gives each page a `[page N of T]` line, then its text, or `[page N of T: no selectable text]`, pages apart by an
+  empty line; line breaks become `\n`, and control characters other than tab, and unpaired surrogates, are dropped.
+  The reader stops at 2,000 pages or once it has sent 1 MiB + 1 characters, the last page clipped there, and the text
+  is cut again at 1 MiB, the page the cap falls in shown up to it. A page line is never split: when the cap falls in
+  it, or leaves no room for any of that page's text after it, the page is left out whole. A clipped page whose read
+  part holds no text is left out too.
+- Whenever a page is not shown whole, the read carries a cut note that names the pages not shown in full
+  (`[PDF text cut: pages A-T of T not shown in full; a PDF read keeps at most 1 MiB of text and 2000 pages]`). The
+  note is kept out of the text, so the text's lines are the pages' own and a `read_file` range counts the same lines.
+  The mention is then `truncated`, even under 2,000 lines: its header ends with `, truncated`, the note follows the
+  block once, after the `[truncated: N more lines not shown]` line when the 2,000-line cut applies too, and the chip
+  says "truncated to N lines", N the lines attached (`@long.pdf (file, 5 lines, truncated)`, then the block, then the
+  note).
+- A PDF over 32 MiB, encrypted with a password, damaged, or whose read (loading its bytes and running its reader
+  together) takes over 30 seconds is `unreadable`, its cause saying which (`the PDF is encrypted and needs a
+  password`). A page PDFKit cannot give is a damaged PDF, never a page without text. The chip shows only "could not
+  be read": the chip's metadata (`MentionResult`: path, kind, status, line count) holds no cause and no cut note. The
+  model reads both in the message's text, and the saved conversation keeps that text as the user entry's `modelText`
+  (`docs/spec/conversations.md`), so a reopened conversation resends them.
+- A PDF read whole whose pages hold no selectable character, such as a scan, is `noSelectableText` (no text
+  recognition runs): the chip says "no selectable text, not attached" and the model reads `Not attached: the PDF has
+  no selectable text, such as a scanned document; broke-code runs no text recognition.` A read that stopped before
+  the end of the PDF (at 2,000 pages, or once 1 MiB of text was read, which may clip a page) with no selectable text
+  found is `unreadable` instead, since the rest may hold some: its cause names only the part read (`the part of the
+  PDF read before the read stopped, up to page 2000 of 2500, has no selectable text; ...`), never a page range as
+  wholly textless. The text goes to the provider as any file's text; the PDF's bytes never leave the machine.
+- At most 2 PDF reads hold their bytes and a reader at once, across mentions and tools, and at most 8 more wait; a
+  read past those is `unreadable` at once (`too many PDF files are being read at once (at most 10); read fewer
+  together`). A waiting read loads no byte. The turn's Stop ends a waiting read, halts a loading read before its next
+  chunk of at most 1 MiB, and kills a running reader (`the PDF read was stopped`), for mentions, `read_file`, and a
+  script's `read_file` alike; the 30-second deadline halts a load the same way. A chunk already asked of the system
+  cannot be taken back, so a read keeps its place in the bound, and its file stays open, until that chunk returns:
+  the turn itself stops at once, but a stalled disk can hold a place past Stop.
+- The PDF reader is macOS PDFKit, run as `/usr/bin/osascript` with a JavaScript for Automation script under
+  `sandbox-exec` (`PDF_SANDBOX_PROFILE`), with an empty environment and `/` as its folder. The profile allows
+  everything by default and denies the network, every write, reading file contents under `/Users`, `/Volumes`, and
+  the temporary folders, forking, and running any other program. It narrows what a compromised reader could do but
+  does not isolate it: the reader can still read file contents elsewhere (`/etc`, `/Library`, a home folder outside
+  `/Users`), see any file's name and metadata, and talk to the system services every macOS process reaches. The
+  bytes arrive over stdin and the answer leaves as one JSON object over stdout, capped at 8 MiB and checked before
+  use, its page count, page cap, character cap, and clip consistent, or the read fails (`the PDF reader gave an
+  unexpected answer`); past 30 seconds the child is killed. Both programs ship with macOS, so nothing is installed.
+  PDFKit runs no PDF script or action to read text. Without `sandbox-exec`, or when it cannot apply the profile,
+  nothing runs (`the PDF reader failed (exit code 71)`): the cause is stable, and the reader's own error output is
+  logged to the extension host, never sent to the model.
+- Instructions, skills, and `list_files` never read a PDF's text, and read a path whose real path's name ends with
+  `.pdf` as `binary`, whatever its bytes, so a PDF's source never reaches the model as text, through a symlink
+  (`AGENTS.md` linked to a PDF) included. The write tools refuse such a path (`docs/spec/harness.md`).
 - The model receives the user text, then one block per mention: a header `@<path> (<kind>, <count or status>)`,
   then the content in a backtick fence longer than any backtick run inside it, or a one-line notice when nothing
   is attached. The message is sent whatever the statuses. The chat shows each mention as a chip under the

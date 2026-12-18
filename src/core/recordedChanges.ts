@@ -137,7 +137,8 @@ function refusal(status: WriteFailure | "changed", cause: string | undefined): U
     case "unreadable":
       return { status: "skipped", reason: "failed", cause: cause ?? "unreadable" };
     default:
-      // [>]: `changed`, `missing`, `folder`, `binary`, `tooLarge`, `notText`: the file holds something else now.
+      // [>]: `changed`, `missing`, `folder`, `binary`, `tooLarge`, `notText`: the file holds something else now. `pdf`:
+      // never reached, since a turn never writes a PDF.
       return { status: "skipped", reason: "changed" };
   }
 }

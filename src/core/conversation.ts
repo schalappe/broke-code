@@ -226,6 +226,7 @@ const MENTION_STATUSES: readonly MentionStatus[] = [
   "outsideWorkspace",
   "binary",
   "tooLarge",
+  "noSelectableText",
   "unreadable",
   ...NOTHING_TO_ATTACH,
   ...RESERVED_FAILURES,

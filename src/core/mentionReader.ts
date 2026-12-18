@@ -25,12 +25,12 @@ const RESERVED_READERS: Record<ReservedMention, (sources: MentionSources) => Pro
   selection: (sources) => readSelection(sources.roots(), sources.selection),
 };
 
-/** Reads `@<path>`: exactly a reserved name reads its source; anything else, the workspace path. */
+/** Reads `@<path>`: exactly a reserved name reads its source; anything else, the workspace path, a PDF as its text. */
 export function mentionReader(sources: MentionSources): MentionReader {
   return {
-    read: (path) => {
+    read: (path, signal) => {
       const reserved = reservedMention(path);
-      return reserved ? RESERVED_READERS[reserved](sources) : readMention(sources.roots(), path);
+      return reserved ? RESERVED_READERS[reserved](sources) : readMention(sources.roots(), path, {}, [], { signal });
     },
   };
 }

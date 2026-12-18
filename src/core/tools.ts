@@ -55,7 +55,7 @@ export const READ_TOOLS: ToolSpec[] = [
   {
     name: "read_file",
     description:
-      "Read a text file of the workspace. Returns its content in a fenced block under a header with its line count, or with the lines shown and the file's line count when only part of it shows. Binary files and files over 1 MiB are refused. At most 2,000 lines are shown: a longer read is cut, with a note giving the start_line to read on from. For a folder, use list_files.",
+      "Read a text file of the workspace. Returns its content in a fenced block under a header with its line count, or with the lines shown and the file's line count when only part of it shows. Binary files and text files over 1 MiB are refused. A PDF file (.pdf) reads as its selectable text instead, each page under a [page N of T] line: a PDF up to 32 MiB is read, and its text is cut at 1 MiB or 2,000 pages, with a [PDF text cut: ...] line naming the pages not shown in full. A PDF with no selectable text, such as a scan, is refused, and no text recognition runs. At most 2,000 lines are shown: a longer read is cut, with a note giving the start_line to read on from. For a folder, use list_files.",
     args: [
       {
         name: "path",
@@ -177,7 +177,7 @@ async function runTool(
   forScript: boolean,
 ): Promise<ToolResult> {
   try {
-    if (call.name === "read_file") return await readFileTool(access, call.args, forScript);
+    if (call.name === "read_file") return await readFileTool(access, call.args, forScript, signal);
     if (call.name === "list_files") return await listFilesTool(access, call.args.path);
     return await searchTool(access, call.args.pattern ?? "", call.args.path, env, signal, ripgrepRuns);
   } catch (error) {
@@ -190,18 +190,21 @@ async function runTool(
 /**
  * `read_file`: lines `start_line` to `end_line` of the file, at most 2,000. A read that shows the whole file is
  * formatted as a mention; a part gets the `lines A-B of T` header, and a read the cap stopped short of the line asked
- * for ends with the `start_line` to read on from.
+ * for ends with the `start_line` to read on from. A PDF's text that is not whole (`cutNote`) is said once per result:
+ * below the block for the model, every time; as the last line of a script's text, only when it reaches the text's last
+ * line, so parts read one after the other carry it once, where the text stops.
  */
 async function readFileTool(
   { roots, skillRoots, seam }: ReadAccess,
   args: Record<string, string>,
   forScript: boolean,
+  signal: AbortSignal,
 ): Promise<ToolResult> {
   const path = args.path ?? "";
   const range = lineRangeOf(args);
   if (typeof range === "string") return { status: "error", text: `read_file: ${range}` };
 
-  const entry = await readWorkspaceEntry(roots, path, seam, skillRoots);
+  const entry = await readWorkspaceEntry(roots, path, seam, skillRoots, { signal });
   if (entry.status !== "ok") {
     return refused("read_file", path, entry.status, entry.status === "unreadable" ? entry.cause : undefined);
   }
@@ -211,6 +214,7 @@ async function readFileTool(
   }
 
   const shown = displayPath(path);
+  const { cutNote } = entry;
   const cut = cutLineRange(entry.text, range.start, range.end, MAX_MENTION_LINES);
   // [>]: An empty file has no line 1, yet reading it from the start is the whole file.
   if (range.start > Math.max(cut.total, 1)) {
@@ -221,23 +225,34 @@ async function readFileTool(
     const whole: ReadMention = {
       path: shown,
       kind: "file",
-      status: "attached",
+      status: cutNote === undefined ? "attached" : "truncated",
       lines: cut.total,
       content: entry.text,
       omitted: 0,
+      ...(cutNote === undefined ? {} : { cutNote }),
     };
     const result: ToolResult = { status: "ok", text: formatMention(whole) };
-    return forScript ? { ...result, forScript: { status: "ok", text: entry.text } } : result;
+    return forScript ? { ...result, forScript: { status: "ok", text: withCutNote(entry.text, cutNote) } } : result;
   }
   const lines = range.start === cut.last ? `line ${cut.last}` : `lines ${range.start}-${cut.last}`;
   const block = fencedBlock(`@${shown} (file, ${lines} of ${cut.total})`, cut.text);
   const notice = `[truncated: ${cut.omitted} more lines not shown; read on with start_line ${cut.last + 1}]`;
-  const result: ToolResult = { status: "ok", text: cut.omitted > 0 ? `${block}\n${notice}` : block };
+  const below = [...(cut.omitted > 0 ? [notice] : []), ...(cutNote === undefined ? [] : [cutNote])];
+  const result: ToolResult = { status: "ok", text: [block, ...below].join("\n") };
   if (!forScript) return result;
-  if (cut.omitted === 0) return { ...result, forScript: { status: "ok", text: cut.text } };
+  if (cut.omitted === 0) {
+    const text = cut.last === cut.total ? withCutNote(cut.text, cutNote) : cut.text;
+    return { ...result, forScript: { status: "ok", text } };
+  }
   const parts = `read it in parts of at most ${MAX_MENTION_LINES} lines with start_line and end_line, such as start_line ${range.start} and end_line ${cut.last}`;
   const text = `read_file: ${excerpt(path)}: the lines asked for are more than a read returns (${MAX_MENTION_LINES}); ${parts}.`;
   return { ...result, forScript: { status: "error", text } };
+}
+
+/** A script's `text` ending with `cutNote` as a line of its own, when there is one. */
+function withCutNote(text: string, cutNote: string | undefined): string {
+  if (cutNote === undefined) return text;
+  return `${text}${text === "" || text.endsWith("\n") ? "" : "\n"}${cutNote}\n`;
 }
 
 /**

@@ -287,6 +287,8 @@ function writeFailureReason(failure: WriteFailure, cause?: string): string {
       return "the path is a folder";
     case "notText":
       return "the file is not UTF-8 text";
+    case "pdf":
+      return "the path is a PDF file, which the read tools show as its text; the write tools do not change PDF files";
     default:
       return accessFailureReason(failure, cause);
   }

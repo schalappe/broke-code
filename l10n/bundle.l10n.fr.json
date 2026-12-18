@@ -96,6 +96,7 @@
   "outside the workspace": "hors de l'espace de travail",
   "binary file, not attached": "fichier binaire, non joint",
   "over 1 MiB, not attached": "plus de 1 Mio, non joint",
+  "no selectable text, not attached": "aucun texte sélectionnable, non joint",
   "could not be read": "illisible",
   "No match": "Aucun résultat",
   "Could not list the workspace files": "Impossible de lister les fichiers de l'espace de travail",

@@ -58,8 +58,23 @@ This file specifies the agent loop: the body tool calls, the tools, the approval
     (`read_file: big.log: start_line 3001 is past the last line; the file has 3000 lines.`); an empty file reads from
     line 1 as without a range and refuses a later `start_line` with 0 lines. A folder and every refusal of a path
     (missing, outside, binary, over 1 MiB, unreadable) answer as without a range.
+  - A `.pdf` file reads as its PDF text, as a mention attaches it (`docs/spec/mentions.md`): its lines are the PDF
+    text's, so a range reads pages by their `[page N of T]` lines, and a script's `read_file` gets the same text. The
+    cut note of a PDF text that is not whole is never one of its lines. The model reads it once per result, below
+    the block (after the `start_line` notice when there is one), for a range too; a whole read's header also ends with
+    `, truncated`. A script's text ends with the note as its own last line only when the lines read reach the text's
+    last line, so parts read in turn and joined hold it once, where the text stops. A PDF
+    read whole without selectable text is refused as such (`read_file: scan.pdf: the PDF has no selectable text, such
+    as a scanned document; broke-code runs no text recognition.`); any other PDF that gives no text is `unreadable`
+    with its cause (`read_file: broken.pdf: the path could not be read (the PDF is damaged or not a PDF).`). A loaded skill's PDF
+    outside the workspace reads the same way. Stop ends the PDF read, waiting, loading, or running.
   - The chat's step row shows the range after the path as the model wrote it: `big.log 2001-4000`, `big.log 2001-`
     without `end_line`, `big.log 1-50` without `start_line`.
+- `write_file` and `edit_file` refuse a path whose real path's name ends with `.pdf` (any case, a file named `.pdf`
+  included), existing or new, all-ASCII included, since the read tools show a PDF as its text, never its bytes (`write_file: a.pdf: the path is a PDF file,
+  which the read tools show as its text; the write tools do not change PDF files.`). The other checks come first, so
+  a `.pdf` path that is a symlink, a folder, or outside the workspace is refused for that reason. A `.txt` file that
+  starts with `%PDF` is text and stays writable.
 - `edit_file` replaces exact text only, compared byte for byte, line endings included. If the text matches zero
   times or more than once (overlapping matches count), return an error to the model. Never guess the location.
 - `ask_user(question, options?)` asks the user one question inside the turn (#142, #143). `question` comes first, may span

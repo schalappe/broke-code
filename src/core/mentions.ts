@@ -16,6 +16,7 @@ import {
   type AccessFailure,
   bytePrefix,
   type EntryKind,
+  type PdfRead,
   type RaceSeam,
   readWorkspaceEntry,
   truncateLines,
@@ -29,7 +30,8 @@ export const MAX_MENTION_LINES = 2000;
 export const MAX_MENTION_BYTES = 1024 * 1024;
 
 /**
- * `attached`: content sent whole. `truncated`: content cut to its first lines. Any other status: nothing
+ * `attached`: content sent whole. `truncated`: content cut to its first lines, or a PDF's text that is not whole
+ * (`ReadMention.cutNote`). Any other status: nothing
  * attached; the model gets a notice instead, `NothingToAttach` ones saying what was absent rather than what failed.
  */
 export type MentionStatus = "attached" | "truncated" | AccessFailure | NothingToAttach | ReservedFailure;
@@ -57,12 +59,14 @@ export type FolderFailure = { folder: string; cause: string };
 
 /**
  * A mention read at send time. `content`: attached text, empty when nothing is attached. `omitted`: lines cut
- * by truncation. `cause`: error code or message of an `unreadable` path. `folderFailures`: the folders `failedFolders`
- * counts, each said to the model below the block.
+ * by truncation. `cutNote`: a PDF's text that is not whole, the line naming the pages not shown in full, said to the
+ * model below the block (`WorkspaceEntry`). `cause`: error code or message of an `unreadable` path. `folderFailures`:
+ * the folders `failedFolders` counts, each said to the model below the block.
  */
 export type ReadMention = MentionResult & {
   content: string;
   omitted: number;
+  cutNote?: string;
   cause?: string;
   folderFailures?: readonly FolderFailure[];
 };
@@ -71,7 +75,7 @@ export type ReadMention = MentionResult & {
 export type PathMention = ReadMention & { kind: EntryKind; status: "attached" | "truncated" | AccessFailure };
 
 /** Reads a mentioned path at send time. Must not reject. */
-export type MentionReader = { read(path: string): Promise<ReadMention> };
+export type MentionReader = { read(path: string, signal: AbortSignal): Promise<ReadMention> };
 
 const TRAILING_PUNCTUATION = ".,;:!?)";
 
@@ -115,7 +119,8 @@ const COUNT_UNITS: Record<MentionKind, readonly [string, string]> = {
 
 /**
  * Model-facing block of one mention: header `@<path> (<kind>, <count or status>)`, the count led by the range when the
- * mention has one (`src/app.ts lines 10-12, 3 lines`), then content or notice, then one line per failed folder.
+ * mention has one (`src/app.ts lines 10-12, 3 lines`), then content or notice, then the line cut's notice, the PDF
+ * cut note, and one line per failed folder.
  */
 export function formatMention(mention: ReadMention): string {
   const { path, kind, status } = mention;
@@ -132,7 +137,11 @@ export function formatMention(mention: ReadMention): string {
   const failures = (mention.folderFailures ?? []).map(
     ({ folder, cause }) => `Not attached for ${folder}: the ${kind} could not be read (${cause}).`,
   );
-  return [block, ...(status === "truncated" ? [truncationNotice(mention.omitted)] : []), ...failures].join("\n");
+  const cuts = [
+    ...(status === "truncated" && mention.omitted > 0 ? [truncationNotice(mention.omitted)] : []),
+    ...(mention.cutNote === undefined ? [] : [mention.cutNote]),
+  ];
+  return [block, ...cuts, ...failures].join("\n");
 }
 
 /**
@@ -205,6 +214,8 @@ export function accessFailureReason(failure: AccessFailure, cause?: string): str
       return "the file is binary";
     case "tooLarge":
       return "the file is larger than 1 MiB";
+    case "noSelectableText":
+      return "the PDF has no selectable text, such as a scanned document; broke-code runs no text recognition";
     case "unreadable":
       return `the path could not be read (${cause ?? "unknown error"})`;
   }
@@ -244,21 +255,24 @@ export function plural(count: number, one: string, many: string): string {
 /**
  * Read mentioned `path` inside `roots`: whole or truncated content, or the reason nothing is attached. `seam`: for
  * tests, see `readWorkspaceEntry`. `readOnlyRoots`: for the read tools only, see `readWorkspaceEntry`; a mention never
- * gets them.
+ * gets them. `pdf`: a PDF reads as its selectable text, see `readWorkspaceEntry`; `list_files` leaves it out, since it
+ * only needs to know the path is a file.
  */
 export async function readMention(
   roots: WorkspaceRoot[],
   path: string,
   seam: RaceSeam = {},
   readOnlyRoots: readonly string[] = [],
+  pdf?: PdfRead,
 ): Promise<PathMention> {
-  const entry = await readWorkspaceEntry(roots, path, seam, readOnlyRoots);
+  const entry = await readWorkspaceEntry(roots, path, seam, readOnlyRoots, pdf);
   if (entry.status !== "ok") {
     const cause = entry.status === "unreadable" ? { cause: entry.cause } : {};
     return { path, kind: entry.kind, status: entry.status, content: "", omitted: 0, ...cause };
   }
   const whole = entry.kind === "file" ? entry.text : entry.entries.join("\n");
+  const cutNote = entry.kind === "file" && entry.cutNote !== undefined ? { cutNote: entry.cutNote } : {};
   const cut = truncateLines(whole, MAX_MENTION_LINES);
-  const status = cut.omitted > 0 ? "truncated" : "attached";
-  return { path, kind: entry.kind, status, lines: cut.lines, content: cut.text, omitted: cut.omitted };
+  const status = cut.omitted > 0 || "cutNote" in cutNote ? "truncated" : "attached";
+  return { path, kind: entry.kind, status, lines: cut.lines, content: cut.text, omitted: cut.omitted, ...cutNote };
 }
