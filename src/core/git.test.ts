@@ -430,7 +430,7 @@ describe("gitDiffReader", () => {
   test("fails a list of changed files past its own cap", async () => {
     const root = join(scratch, "many");
     mkdirSync(root);
-    const body = `case "$*" in *name-only*) head -c ${MAX_NAMES_BYTES + 1} /dev/zero | tr '\\0' x;; esac`;
+    const body = `case "$*" in *name-only*) exec head -c ${MAX_NAMES_BYTES + 1} /dev/zero;; esac`;
     await expect(diffWithoutPdfs(fakeGit("git-many", body), root, ["HEAD"], ".", live)).rejects.toThrow(
       "the list of changed files is larger than 8 MiB",
     );
@@ -477,7 +477,7 @@ describe("gitDiffReader", () => {
   test("fails a diff whose output passes the cap rather than hold more", async () => {
     const root = join(scratch, "huge");
     mkdirSync(root);
-    const gitPath = fakeGit("git-huge", `head -c ${MAX_DIFF_BYTES + 1} /dev/zero | tr '\\0' x`);
+    const gitPath = fakeGit("git-huge", `exec head -c ${MAX_DIFF_BYTES + 1} /dev/zero`);
     await expect(diffWithoutPdfs(gitPath, root, ["HEAD"], ".", live)).rejects.toThrow("the diff is larger than 64 MiB");
   });
 
