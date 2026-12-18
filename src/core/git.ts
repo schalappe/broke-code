@@ -187,7 +187,7 @@ export const MAX_NAMES_BYTES = 8 * 1024 * 1024;
 type OutputCap = { bytes: number; what: string };
 const DIFF_OUTPUT: OutputCap = { bytes: MAX_DIFF_BYTES, what: "the diff" };
 const NAMES_OUTPUT: OutputCap = { bytes: MAX_NAMES_BYTES, what: "the list of changed files" };
-/** How long one git run may last before it is killed and the read fails; Stop and Cancel kill it at once. */
+/** Time before `execFile` signals the direct Git child. Stop and Cancel use the same signal. */
 export const GIT_TIMEOUT_MS = 30_000;
 /** Names of left-out PDFs the note lists; the rest are counted. */
 const MAX_NOTED_PDFS = 20;
@@ -237,8 +237,8 @@ export function noteLeftOutPdfs(pdfs: readonly string[]): string {
 
 /**
  * The stdout of `git <args>` run in `cwd`, never through a shell, at most `cap.bytes` of it. When `signal` aborts or
- * after `GIT_TIMEOUT_MS`, `execFile` sends SIGTERM to its direct child only. Git started by a wrapper set as `git.path`
- * receives no signal and may continue running. `GIT_OPTIONAL_LOCKS=0` keeps git from
+ * after `GIT_TIMEOUT_MS`, `execFile` sends SIGTERM to its direct child only. Descendants are not signalled directly
+ * and may continue running. `GIT_OPTIONAL_LOCKS=0` keeps git from
  * refreshing the index the Source Control view also writes; the pathspec variables are dropped so the PDF rule always
  * applies.
  */

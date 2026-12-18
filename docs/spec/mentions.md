@@ -52,7 +52,7 @@ This file specifies mentions (`@file`, `@folder`, and the reserved `@problems`, 
   attached as soon as one folder has a diff. Nothing to attach: no tracked file differs from `HEAD` in any repository,
   `noChanges` (neutral), "Not attached: no tracked file differs from HEAD."; no folder in a repository (or no folder),
   `noRepository`, "Not attached: no workspace folder is a git repository."; the Git extension missing or disabled,
-  `gitUnavailable`, "Not attached: git is not available in VS Code."; Stop during the read kills every git it started
+  `gitUnavailable`, "Not attached: git is not available in VS Code."; Stop during the read signals each direct Git child
   and the mention is `unreadable` with `the diff read was stopped`, never a failed folder (the turn is stopped, so
   nothing sends it); a reader that rejects, or, with no folder
   holding a diff, a folder's diff that fails (a repository without a commit included), `unreadable` with the cause
@@ -82,8 +82,8 @@ This file specifies mentions (`@file`, `@folder`, and the reserved `@problems`, 
   would change how the exclude reads. Each git run has its own cap, so a read holds at most both: the patch's output
   past 64 MiB fails the read (`the diff is larger than 64 MiB`), and the names' past 8 MiB (`the list of changed files
   is larger than 8 MiB`). After 30 seconds, the Git call times out (`git ran longer than 30 seconds`). Timeout, Stop,
-  and the commit message's Cancel send SIGTERM to the direct child only. A Git process started by a wrapper script
-  set as `git.path` receives no signal and may continue running. The Source
+  and the commit message's Cancel send SIGTERM to the direct child only. They do not signal descendants directly.
+  If a wrapper starts Git as a separate process, Git may continue running unless the wrapper forwards the signal. The Source
   Control view, the Git extension, and `run_command` are unchanged: a command the user approves prints what it prints.
 - `@selection` attaches the text of `window.activeTextEditor`'s primary selection as it stands when the message is
   sent; the other selections of a multi-cursor are left out. `activeTextEditor` is the editor with the focus, else the one
