@@ -44,6 +44,11 @@ describe("cleanMarkdownReply", () => {
     expect(cleanMarkdownReply("    indented code\n")).toBe("    indented code\n");
   });
 
+  test("keeps Unicode space characters at the edges and in a one-line document", () => {
+    expect(cleanMarkdownReply(" \t\n\u00a0\n# Heading\n\u2003\n\t")).toBe("\u00a0\n# Heading\n\u2003\n");
+    expect(cleanMarkdownReply("\u00a0\n")).toBe("\u00a0\n");
+  });
+
   test("keeps a bare </think> line and everything around it: the stream already split the reasoning", () => {
     const xml = "# Tags\n\n```xml\n<think>\n</think>\n```";
     expect(cleanMarkdownReply(xml)).toBe(`${xml}\n`);

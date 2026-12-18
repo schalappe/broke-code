@@ -86,7 +86,8 @@ A progress notification ("Converting {0} to Markdown…") with Cancel shows duri
   in the content, at its start, indented, or split across chunks, is kept on purpose: the HTML may hold such text,
   and no rule can tell it from reasoning a model writes inline, which therefore stays in the result too.
   `cleanMarkdownReply`, a pure function, then only reads its line breaks as LF and drops its leading and
-  trailing blank lines. The rest is opaque Markdown and stays as written: a bare `</think>` line, which may be part of
+  trailing blank lines (empty or made of ASCII spaces and tabs only). The rest is opaque Markdown and stays as
+  written: a bare `</think>` line, which may be part of
   an XML example, and every fence, a `markdown` or `md` fence around the whole reply included, which may be the
   document's sole code example. The prompt asks for no wrapping fence. Nothing left: "The model's reply held no
   Markdown.", nothing opens.

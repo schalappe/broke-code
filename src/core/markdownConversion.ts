@@ -61,9 +61,10 @@ export function composeConversionRequest(html: string, contextSize: number, rati
  */
 export function cleanMarkdownReply(reply: string): string | undefined {
   const lines = reply.replace(/\r\n?/g, "\n").split("\n");
-  const first = lines.findIndex((line) => line.trim() !== "");
+  const hasContent = (line: string) => /[^ \t]/.test(line);
+  const first = lines.findIndex(hasContent);
   if (first === -1) return undefined;
-  const last = lines.findLastIndex((line) => line.trim() !== "");
+  const last = lines.findLastIndex(hasContent);
   return `${lines.slice(first, last + 1).join("\n")}\n`;
 }
 
