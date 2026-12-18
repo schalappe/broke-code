@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { type DiffReader, type FolderDiff, readDiff } from "./diff";
+import { DIFF_STOPPED, type DiffReader, type FolderDiff, readDiff as readDiffUnder } from "./diff";
 import { formatMention } from "./mentions";
 import type { WorkspaceRoot } from "./workspaceFiles";
 
@@ -18,6 +18,10 @@ const PATCH = [
   "-c",
   "",
 ].join("\n");
+
+/** `readDiff` under a signal that never aborts. */
+const readDiff = (roots: WorkspaceRoot[], reader: DiffReader) =>
+  readDiffUnder(roots, reader, new AbortController().signal);
 
 /** A port answering `folders` for whatever roots it is asked about. */
 const port = (...folders: FolderDiff[]): DiffReader => ({ read: async () => ({ kind: "read", folders }) });
@@ -72,6 +76,24 @@ describe("readDiff", () => {
     const mention = await readDiff([app], { read: async () => ({ kind: "gitUnavailable" }) });
     expect(mention).toMatchObject({ status: "gitUnavailable" });
     expect(formatMention(mention)).toBe("@diff (diff, gitUnavailable)\nNot attached: git is not available in VS Code.");
+  });
+
+  test("passes Stop to the reader, and a stopped read is neither a failed folder nor a diff", async () => {
+    const stop = new AbortController();
+    const seen: AbortSignal[] = [];
+    const stopping: DiffReader = {
+      read: async (_roots, signal) => {
+        seen.push(signal);
+        stop.abort();
+        return { kind: "read", folders: [{ kind: "failed", cause: "killed" }] };
+      },
+    };
+    const stopped = { status: "unreadable", cause: DIFF_STOPPED };
+    expect(await readDiffUnder([app], stopping, stop.signal)).toMatchObject(stopped);
+    expect(seen).toEqual([stop.signal]);
+    expect(await readDiffUnder([app], { read: async () => ({ kind: "stopped" }) }, stop.signal)).toMatchObject(stopped);
+    const rejecting: DiffReader = { read: async () => Promise.reject(new Error("killed")) };
+    expect(await readDiffUnder([app], rejecting, stop.signal)).toMatchObject(stopped);
   });
 
   test("reports a folder whose diff fails unreadable with its cause when no folder has a diff", async () => {

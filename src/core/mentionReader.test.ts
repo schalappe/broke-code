@@ -3,7 +3,8 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mentionReader } from "./mentionReader";
-import { findMentions, type ReadMention } from "./mentions";
+import { findMentions, formatMention, type ReadMention } from "./mentions";
+import { pdfBytes } from "./pdfFixture";
 import type { Diagnostic } from "./problems";
 import type { WorkspaceRoot } from "./workspaceFiles";
 
@@ -15,6 +16,8 @@ describe("mentionReader", () => {
     await writeFile(join(root.path, "problems"), "a file named problems\n");
     await writeFile(join(root.path, "diff"), "a file named diff\n");
     await writeFile(join(root.path, "selection"), "a file named selection\n");
+    await writeFile(join(root.path, "paper.pdf"), pdfBytes([["Abstract"], ["Results"]]));
+    await writeFile(join(root.path, "scan.pdf"), pdfBytes([[]]));
   });
   afterAll(() => rm(root.path, { recursive: true, force: true }));
 
@@ -28,7 +31,7 @@ describe("mentionReader", () => {
   };
 
   /** Each mention of `text`, read as the controller reads them: found first, then one read per path. */
-  async function readAll(text: string): Promise<ReadMention[]> {
+  async function readAll(text: string, signal = new AbortController().signal): Promise<ReadMention[]> {
     const reader = mentionReader({
       roots: () => [root],
       diagnostics: {
@@ -48,7 +51,7 @@ describe("mentionReader", () => {
         }),
       },
     });
-    return Promise.all(findMentions(text).map((path) => reader.read(path)));
+    return Promise.all(findMentions(text).map((path) => reader.read(path, signal)));
   }
 
   test("reads @problems and @problems. as the reserved mention, not the workspace file of that name", async () => {
@@ -112,5 +115,25 @@ describe("mentionReader", () => {
     const [mention] = await readAll("see @./selection");
     expect(mention).toMatchObject({ path: "./selection", kind: "file", status: "attached" });
     expect(mention!.content).toBe("a file named selection\n");
+  });
+
+  test("attaches a mentioned PDF as its selectable text, page by page, and says why a scan attaches nothing", async () => {
+    const [paper, scan] = await readAll("summarize @paper.pdf and @scan.pdf");
+    expect(paper).toEqual({
+      path: "paper.pdf",
+      kind: "file",
+      status: "attached",
+      lines: 5,
+      content: "[page 1 of 2]\nAbstract\n\n[page 2 of 2]\nResults\n",
+      omitted: 0,
+    });
+    expect(formatMention(scan!)).toBe(
+      "@scan.pdf (file, noSelectableText)\nNot attached: the PDF has no selectable text, such as a scanned document; broke-code runs no text recognition.",
+    );
+  });
+
+  test("hands the turn's Stop to a PDF read, which then reads nothing", async () => {
+    const [paper] = await readAll("summarize @paper.pdf", AbortSignal.abort());
+    expect(paper).toMatchObject({ status: "unreadable", content: "", cause: "the PDF read was stopped" });
   });
 });

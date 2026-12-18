@@ -4,8 +4,19 @@ import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { READ_TOOLS, type ReadToolEnv, ripgrepCandidates, runReadTool, type ToolCall, type ToolResult } from "./tools";
-import type { WorkspaceRoot } from "./workspaceFiles";
+import { formatMention, readMention } from "./mentions";
+import { lockedPdf, pdfBytes } from "./pdfFixture";
+import { MAX_ACTIVE_PDF_READS, MAX_WAITING_PDF_READS, readPdfText } from "./pdfText";
+import {
+  READ_TOOLS,
+  type ReadToolEnv,
+  ripgrepCandidates,
+  runReadTool,
+  SKIP_PDF_ARGS,
+  type ToolCall,
+  type ToolResult,
+} from "./tools";
+import { isPdfPath, type WorkspaceRoot } from "./workspaceFiles";
 
 // [>]: `tmpdir()` sits under /var, a symlink to /private/var on macOS: every root here has a real path that differs
 // from its path, as a workspace opened through a symlink would.
@@ -133,6 +144,212 @@ describe("read_file", () => {
   test("reads from the folder named by the first segment in a multi-root workspace", async () => {
     const result = await run("read_file", { path: "lib/x.ts" }, [app, lib]);
     expect(result).toEqual({ status: "ok", text: "@lib/x.ts (file, 1 line)\n```\nlib needle\n```" });
+  });
+});
+
+describe("read_file on a PDF", () => {
+  // [>]: Under their own folder, so the listings above keep their entries. A real PDF holds binary bytes; these are
+  // ASCII, so a read that skipped the PDF reader would show their source instead of failing.
+  let docs: WorkspaceRoot;
+  beforeAll(async () => {
+    docs = { name: "docs", path: join(base, "docs") };
+    await mkdir(docs.path);
+    await writeFile(join(docs.path, "report.PDF"), pdfBytes([["Intro line", "Second line"], [], ["Last page"]]));
+    await writeFile(join(docs.path, "scan.pdf"), pdfBytes([[], []]));
+    await writeFile(join(docs.path, "broken.pdf"), "%PDF-1.4\ngarbage\n");
+    await writeFile(join(docs.path, "locked.pdf"), lockedPdf(pdfBytes([["Secret text"]])));
+    await writeFile(join(base, "outside.pdf"), pdfBytes([["secret outside"]]));
+    await symlink(join(base, "outside.pdf"), join(docs.path, "link-out.pdf"));
+    await writeFile(join(docs.path, "notes.txt"), "%PDF-like text\n");
+  });
+
+  const report =
+    "[page 1 of 3]\nIntro line\nSecond line\n\n[page 2 of 3: no selectable text]\n\n[page 3 of 3]\nLast page\n";
+
+  test("reads a PDF's selectable text page by page, as a text file reads, and gives a script the same text", async () => {
+    expect(await run("read_file", { path: "report.PDF" }, [docs])).toEqual({
+      status: "ok",
+      text: `@report.PDF (file, 8 lines)\n\`\`\`\n${report}\`\`\``,
+    });
+    const scripted = await runReadTool(
+      { name: "read_file", args: { path: "report.PDF" } },
+      [docs],
+      env,
+      new AbortController().signal,
+      { forScript: true },
+    );
+    expect(scripted.forScript).toEqual({ status: "ok", text: report });
+  });
+
+  test("reads one page's lines by line range, under the page line that names it", async () => {
+    expect(await run("read_file", { path: "report.PDF", start_line: "7", end_line: "8" }, [docs])).toEqual({
+      status: "ok",
+      text: "@report.PDF (file, lines 7-8 of 8)\n```\n[page 3 of 3]\nLast page\n```",
+    });
+  });
+
+  test("refuses a PDF without selectable text, a damaged one, and an encrypted one, each with why", async () => {
+    const cases: Record<string, string> = {
+      "scan.pdf": "the PDF has no selectable text, such as a scanned document; broke-code runs no text recognition",
+      "broken.pdf": "the path could not be read (the PDF is damaged or not a PDF)",
+      "locked.pdf": "the path could not be read (the PDF is encrypted and needs a password)",
+    };
+    for (const [path, reason] of Object.entries(cases)) {
+      expect(await run("read_file", { path }, [docs])).toEqual({
+        status: "error",
+        text: `read_file: ${path}: ${reason}.`,
+      });
+    }
+  });
+
+  test("refuses a PDF outside the workspace, through a symlink or by path, before reading it", async () => {
+    for (const path of ["link-out.pdf", "../outside.pdf", join(base, "outside.pdf")]) {
+      const result = await run("read_file", { path }, [docs]);
+      expect(result).toEqual({
+        status: "error",
+        text: `read_file: ${path}: the path is outside the workspace folders.`,
+      });
+      expect(result.text).not.toContain("secret");
+    }
+  });
+
+  test("keeps reading a text file as text, whatever it starts with", async () => {
+    expect(await run("read_file", { path: "notes.txt" }, [docs])).toEqual({
+      status: "ok",
+      text: "@notes.txt (file, 1 line)\n```\n%PDF-like text\n```",
+    });
+  });
+
+  test("reads a loaded skill's PDF outside the workspace, which a mention never reads", async () => {
+    const skill = join(base, "pdf-skill");
+    await mkdir(skill);
+    await writeFile(join(skill, "guide.pdf"), pdfBytes([["Skill guide"]]));
+    const skillRoot = await realpath(skill);
+    const path = join(skillRoot, "guide.pdf");
+    const signal = new AbortController().signal;
+    expect(
+      await runReadTool({ name: "read_file", args: { path } }, [docs], env, signal, { skillRoots: [skillRoot] }),
+    ).toEqual({
+      status: "ok",
+      text: `@${path} (file, 2 lines)\n\`\`\`\n[page 1 of 1]\nSkill guide\n\`\`\``,
+    });
+    expect(await readMention([docs], path, {}, [], { signal })).toMatchObject({
+      status: "outsideWorkspace",
+      content: "",
+    });
+  });
+
+  test("Stop takes a read_file, direct or a script's, out of the PDF queue", async () => {
+    const slow = join(base, "slow-sandbox-exec");
+    await writeFile(slow, "#!/bin/sh\nexec sleep 30\n");
+    await chmod(slow, 0o755);
+    const load = async () => pdfBytes([["x"]]);
+    const hold = new AbortController();
+    // [>]: Every slot but one taken, so the read_file takes the last place in the queue.
+    const held = Array.from({ length: MAX_ACTIVE_PDF_READS + MAX_WAITING_PDF_READS - 1 }, () =>
+      readPdfText(load, hold.signal, { sandboxExec: slow }),
+    );
+    try {
+      for (const forScript of [false, true]) {
+        const stop = new AbortController();
+        const call: ToolCall = { name: "read_file", args: { path: "report.PDF" } };
+        const read = runReadTool(call, [docs], env, stop.signal, { forScript });
+        await Bun.sleep(50);
+        const refused = await readPdfText(load, new AbortController().signal);
+        expect(refused).toMatchObject({ status: "failed", cause: expect.stringContaining("too many PDF files") });
+        stop.abort();
+        expect(await read).toEqual({ status: "error", text: "read_file: stopped before it finished." });
+        // [>]: Its place is free again: one more read waits rather than being refused.
+        const probe = new AbortController();
+        const waiting = readPdfText(load, probe.signal, { sandboxExec: slow });
+        expect(await Promise.race([waiting, Bun.sleep(50).then(() => "waiting")])).toBe("waiting");
+        probe.abort();
+        expect(await waiting).toEqual({ status: "failed", cause: "the PDF read was stopped" });
+      }
+    } finally {
+      hold.abort();
+      await Promise.all(held);
+    }
+  });
+
+  test("reads a file named .pdf as a PDF, never as its source", async () => {
+    await mkdir(join(docs.path, "dot"));
+    await writeFile(join(docs.path, "dot", ".pdf"), pdfBytes([["Dot text"]]));
+    expect(await run("read_file", { path: "dot/.pdf" }, [docs])).toEqual({
+      status: "ok",
+      text: "@dot/.pdf (file, 2 lines)\n```\n[page 1 of 1]\nDot text\n```",
+    });
+  });
+
+  describe("cut at 1 MiB in fewer than 2,000 lines", () => {
+    const note =
+      "[PDF text cut: pages 2-3 of 3 not shown in full; a PDF read keeps at most 1 MiB of text and 2000 pages]";
+    const first = "x".repeat(600_000);
+    const second = "y".repeat(1024 * 1024 + 1 - 600_000);
+    let seam: { pdf: { sandboxExec: string } };
+    beforeAll(async () => {
+      // [>]: PDFKit clips text past a page's edge, so a stand-in reader gives two long pages, as the real one would.
+      await writeFile(join(docs.path, "long.pdf"), pdfBytes([["x"]]));
+      const answer = join(base, "long-answer.json");
+      await writeFile(answer, JSON.stringify({ status: "ok", pageCount: 3, pages: [first, second], cut: true }));
+      const reader = join(base, "long-reader");
+      await writeFile(reader, `#!/bin/sh\ncat >/dev/null\ncat '${answer}'\n`);
+      await chmod(reader, 0o755);
+      seam = { pdf: { sandboxExec: reader } };
+    });
+
+    /** `read_file` on long.pdf with `args`, its result for the model and for a script. */
+    async function readLong(args: Record<string, string>): Promise<ToolResult[]> {
+      const call: ToolCall = { name: "read_file", args: { path: "long.pdf", ...args } };
+      const signal = new AbortController().signal;
+      return Promise.all([
+        runReadTool(call, [docs], env, signal, { seam }),
+        runReadTool(call, [docs], env, signal, { seam, forScript: true }),
+      ]);
+    }
+
+    /** How many times `text` holds the cut note. */
+    const notes = (text: string) => text.split("[PDF text cut:").length - 1;
+
+    test("a whole read is truncated in its header and says the note once, below the block", async () => {
+      const [model, script] = await readLong({});
+      expect(model!.text.startsWith("@long.pdf (file, 5 lines, truncated)\n```\n[page 1 of 3]\nxxx")).toBe(true);
+      expect(model!.text.endsWith(`yyy\n\`\`\`\n${note}`)).toBe(true);
+      expect(notes(model!.text)).toBe(1);
+      expect(script!.forScript?.text.endsWith(`yyy\n${note}\n`)).toBe(true);
+      expect(script!.forScript?.text.startsWith("[page 1 of 3]\n")).toBe(true);
+      expect(notes(script!.forScript?.text ?? "")).toBe(1);
+    });
+
+    test("a range keeps the pages' own line numbers and says the note once; a script's part only where the text stops", async () => {
+      const [model, script] = await readLong({ start_line: "1", end_line: "1" });
+      expect(model).toEqual({
+        status: "ok",
+        text: `@long.pdf (file, line 1 of 5)\n\`\`\`\n[page 1 of 3]\n\`\`\`\n${note}`,
+      });
+      expect(script!.forScript).toEqual({ status: "ok", text: "[page 1 of 3]\n" });
+      const [, end] = await readLong({ start_line: "4" });
+      expect(end!.forScript?.text.startsWith("[page 2 of 3]\nyyy")).toBe(true);
+      expect(end!.forScript?.text.endsWith(`yyy\n${note}\n`)).toBe(true);
+    });
+
+    test("a mention is truncated, its chip counting the lines attached, and says the note once", async () => {
+      const signal = new AbortController().signal;
+      const mention = await readMention([docs], "long.pdf", seam, [], { signal });
+      expect(mention).toMatchObject({ status: "truncated", lines: 5, omitted: 0, cutNote: note });
+      const block = formatMention(mention);
+      expect(block.startsWith("@long.pdf (file, 5 lines, truncated)\n")).toBe(true);
+      expect(block.endsWith(`\`\`\`\n${note}`)).toBe(true);
+      expect(notes(block)).toBe(1);
+      expect(block).not.toContain("[truncated:");
+    });
+  });
+
+  test("list_files refuses a PDF as a file without reading its text", async () => {
+    expect(await run("list_files", { path: "locked.pdf" }, [docs])).toEqual({
+      status: "error",
+      text: "list_files: locked.pdf: the path is a file. Use read_file to read it.",
+    });
   });
 });
 
@@ -475,6 +692,70 @@ describe("search", () => {
     }
   });
 
+  describe("on PDF files", () => {
+    /** File names under `pdfs/`, each holding the pattern: what `isPdfPath` calls a PDF and its near misses. */
+    const names = [
+      "paper.pdf",
+      "UPPER.PDF",
+      "Mixed.PdF",
+      ".pdf",
+      ".PDF",
+      "x.tar.pdf",
+      "notes.pdf.txt",
+      "a.pdfx",
+      "pdf",
+    ];
+
+    beforeAll(async () => {
+      const folder = await mkdirp(join(app.path, "pdfs"));
+      // [>]: All ASCII, so ripgrep's binary check alone would print its source.
+      const pdf = pdfBytes([["pdfmarker"]]);
+      for (const name of names) await writeFile(join(folder, name), name.includes(".pdf.") ? "pdfmarker\n" : pdf);
+      await writeFile(join(await mkdirp(join(folder, "dir.pdf")), "inner.txt"), "pdfmarker\n");
+      await symlink("paper.pdf", join(folder, "link.txt"));
+      await symlink("notes.pdf.txt", join(folder, "text-link.pdf"));
+    });
+
+    test("leaves out of a walk exactly the files isPdfPath names, never a folder", () => {
+      // [>]: `--hidden` so the type alone decides for `.pdf`; a walk without it skips that file as hidden too.
+      const listed = spawnSync("rg", ["--files", "--hidden", "--no-config", ...SKIP_PDF_ARGS, "pdfs"], {
+        cwd: app.path,
+        encoding: "utf8",
+      });
+      expect(listed.status).toBe(0);
+      const kept = [...names, "dir.pdf/inner.txt"].filter((name) => !isPdfPath(name)).map((name) => `pdfs/${name}`);
+      expect(listed.stdout.split("\n").filter(Boolean).sort()).toEqual(kept.sort());
+    });
+
+    test("never prints a PDF's source from a walk, and skips symlinks either way", async () => {
+      // [>]: The name decides, as for every reader: PDF bytes under another name are text.
+      const source = "BT /F1 12 Tf 14 TL 72 720 Td (pdfmarker) Tj T* ET";
+      expect(sortedLines(await run("search", { pattern: "pdfmarker", path: "pdfs" }))).toEqual([
+        `pdfs/a.pdfx:17:${source}`,
+        "pdfs/dir.pdf/inner.txt:1:pdfmarker",
+        "pdfs/notes.pdf.txt:1:pdfmarker",
+        `pdfs/pdf:17:${source}`,
+      ]);
+    });
+
+    test("refuses a PDF path, through a symlink too, and searches a path that only looks like one", async () => {
+      for (const path of ["pdfs/paper.pdf", "pdfs/UPPER.PDF", "pdfs/.pdf", "pdfs/link.txt"]) {
+        expect(await run("search", { pattern: "pdfmarker", path })).toEqual({
+          status: "error",
+          text: `search: ${path}: the path is a PDF file, which search does not read; read its text with read_file.`,
+        });
+      }
+      expect(await run("search", { pattern: "pdfmarker", path: "pdfs/text-link.pdf" })).toEqual({
+        status: "ok",
+        text: "pdfs/notes.pdf.txt:1:pdfmarker",
+      });
+      expect(await run("search", { pattern: "pdfmarker", path: "pdfs/dir.pdf" })).toEqual({
+        status: "ok",
+        text: "pdfs/dir.pdf/inner.txt:1:pdfmarker",
+      });
+    });
+  });
+
   test("reports a missing path with the mention wording", async () => {
     expect(await run("search", { pattern: "needle", path: "nope" })).toEqual({
       status: "error",
@@ -598,6 +879,10 @@ describe("search", () => {
       "--max-columns",
       "500",
       "--max-columns-preview",
+      "--type-add",
+      "pdf:*.[pP][dD][fF]",
+      "--type-not",
+      "pdf",
       "--glob",
       `!${realApp}/src`,
       "-e",

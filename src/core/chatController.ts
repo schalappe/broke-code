@@ -1040,7 +1040,7 @@ export class ChatController {
       // reply still goes. Stop ends the wait at once, even if a read, the key lookup, or the save never settles.
       const prepared = await unlessAborted(
         Promise.all([
-          start.kind === "send" ? this.readMentions(start.content, start.picked) : undefined,
+          start.kind === "send" ? this.readMentions(start.content, start.picked, signal) : undefined,
           this.accessOf(provider),
           this.readInstructions(),
           this.readSkills(),
@@ -2055,11 +2055,14 @@ export class ChatController {
     }
   }
 
-  /** Each mention of `text`, read in parallel. A reader that rejects despite its contract yields `unreadable`. */
-  private readMentions(text: string, picked: readonly string[]): Promise<ReadMention[]> {
+  /**
+   * Each mention of `text`, read in parallel; `signal` (Stop) ends the reads that can stop, such as a PDF's. A reader
+   * that rejects despite its contract yields `unreadable`.
+   */
+  private readMentions(text: string, picked: readonly string[], signal: AbortSignal): Promise<ReadMention[]> {
     return Promise.all(
       findMentions(text, picked).map((path) =>
-        this.mentions.read(path).catch((error: unknown): ReadMention => {
+        this.mentions.read(path, signal).catch((error: unknown): ReadMention => {
           console.error("broke-code: could not read mention", path, error);
           const kind = reservedMention(path) ?? (path.endsWith("/") ? "folder" : "file");
           return { path, kind, status: "unreadable", content: "", omitted: 0, cause: String(error) };

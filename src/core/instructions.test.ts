@@ -3,6 +3,7 @@ import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readInstructionFiles } from "./instructions";
+import { pdfBytes } from "./pdfFixture";
 
 let base: string;
 let home: string;
@@ -113,6 +114,15 @@ describe("readInstructionFiles", () => {
     await writeFile(join(dotfiles, "AGENTS.md"), "Linked.");
     await symlink(join(dotfiles, "AGENTS.md"), join(home, ".agents", "AGENTS.md"));
     expect(await readInstructionFiles(home, [])).toEqual([{ label: "~/.agents/AGENTS.md", text: "Linked." }]);
+  });
+
+  test("leaves out a home file linked to a PDF, never its source as text", async () => {
+    // [>]: All ASCII, so only the name of the file opened keeps its source out.
+    await writeFile(join(base, "rules.pdf"), pdfBytes([["Rules"]]));
+    await symlink(join(base, "rules.pdf"), join(home, ".agents", "AGENTS.md"));
+    const { result, logged } = await quietly(() => readInstructionFiles(home, []));
+    expect(result).toEqual([]);
+    expect(logged.map((call) => call.join(" "))).toEqual([expect.stringContaining("~/.agents/AGENTS.md (binary)")]);
   });
 
   test("cuts a file over 2,000 lines with the truncation notice", async () => {

@@ -775,18 +775,24 @@ describe("ChatController mentions", () => {
     expect(state().entries.at(-4)).toMatchObject({ role: "user", mentions: [] });
   });
 
-  test("sends nothing when the reply is stopped while mentions are read", async () => {
+  test("sends nothing when the reply is stopped while mentions are read, and stops the reads", async () => {
     let release: () => void = () => {};
+    const signals: AbortSignal[] = [];
     const slow: MentionReader = {
-      read: (path) =>
+      read: (path, signal) =>
         new Promise((resolve) => {
+          signals.push(signal);
           release = () => resolve({ path, kind: "file", status: "missing", content: "", omitted: 0 });
         }),
     };
     const stopProvider: Provider = { name: "Stop", baseUrl: `http://localhost:${server.port}/mentions-stop/v1` };
     const { controller } = await ready(stopProvider, slow);
-    const sent = controller.send("read @slow.ts");
-    controller.setProviders({ providers: [], skipped: [] });
+    const sent = controller.send("read @slow.ts and @other.pdf");
+    for (let waited = 0; signals.length < 2 && waited < 2000; waited += 5) await Bun.sleep(5);
+    expect(signals.map((signal) => signal.aborted)).toEqual([false, false]);
+    controller.stop();
+    // [>]: The turn's own signal reaches every read, so a PDF read waiting or running ends with the turn.
+    expect(signals.every((signal) => signal.aborted)).toBe(true);
     release();
     await sent;
 

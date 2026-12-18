@@ -14,7 +14,7 @@ import {
   type RepositoryLookup,
 } from "../core/commitMessage";
 import type { ProviderSupport } from "../core/providerSupport";
-import { type GitRepository, lookUpGit } from "./git";
+import { diffWithoutPdfs, type GitRepository, lookUpGit } from "./git";
 import { withCancellableProgress } from "./progress";
 
 export const GENERATE_COMMIT_MESSAGE_COMMAND = "broke-code.generateCommitMessage";
@@ -64,9 +64,9 @@ async function findRepository(target: unknown): Promise<RepositoryLookup> {
   const root = rootUriOf(target);
   if (root) {
     const match = api.repositories.find((repository) => repository.rootUri.toString() === root.toString());
-    return match ? { kind: "found", repository: commitRepository(match) } : { kind: "noRepository" };
+    return match ? { kind: "found", repository: commitRepository(api.git.path, match) } : { kind: "noRepository" };
   }
-  const repositories = api.repositories.map(commitRepository);
+  const repositories = api.repositories.map((repository) => commitRepository(api.git.path, repository));
   const [only] = repositories;
   if (!only) return { kind: "noRepository" };
   if (repositories.length === 1) return { kind: "found", repository: only };
@@ -83,7 +83,8 @@ function rootUriOf(target: unknown): vscode.Uri | undefined {
   return target.rootUri instanceof vscode.Uri ? target.rootUri : undefined;
 }
 
-function commitRepository(repository: GitRepository): CommitRepository {
+/** `repository` as the command uses it, its staged diff read with `git`, the Git extension's git, PDFs left out. */
+function commitRepository(git: string, repository: GitRepository): CommitRepository {
   const root = repository.rootUri.fsPath;
   return {
     root,
@@ -92,6 +93,6 @@ function commitRepository(repository: GitRepository): CommitRepository {
     writeInputBox: (message) => {
       repository.inputBox.value = message;
     },
-    stagedDiff: () => repository.diff(true),
+    stagedDiff: (signal) => diffWithoutPdfs(git, root, ["--cached"], ".", signal),
   };
 }

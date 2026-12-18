@@ -15,27 +15,43 @@ export type FolderDiff = { kind: "diff"; text: string } | { kind: "noRepository"
 
 /**
  * `read`: one result per folder asked, in the same order. `gitUnavailable`: the Git extension is missing or disabled.
+ * `stopped`: `signal` aborted, the reads it started ended; not a failure of any folder.
  */
-export type DiffRead = { kind: "read"; folders: readonly FolderDiff[] } | { kind: "gitUnavailable" };
+export type DiffRead =
+  | { kind: "read"; folders: readonly FolderDiff[] }
+  | { kind: "gitUnavailable" }
+  | { kind: "stopped" };
 
-/** Reads the diff of each of `roots`. May reject. */
-export type DiffReader = { read(roots: readonly WorkspaceRoot[]): Promise<DiffRead> };
+/** Reads the diff of each of `roots`, ending every read once `signal` (Stop) aborts. May reject. */
+export type DiffReader = { read(roots: readonly WorkspaceRoot[], signal: AbortSignal): Promise<DiffRead> };
+
+/** The cause of an `@diff` that Stop ended; its turn is stopped, so nothing sends it. */
+export const DIFF_STOPPED = "the diff read was stopped";
 
 /**
  * `@diff` read now: each folder's diff, led by a `# <folder name>` line in a multi-root workspace, folders with no
  * repository or no change left out, cut to the mention caps; a folder whose diff failed beside them is counted in
  * `failedFolders` and named in `folderFailures`. With no diff to attach: `unreadable` with the cause when a folder's
  * diff failed (led by its folder name in a multi-root workspace) or the reader rejects, `gitUnavailable`, `noChanges`
- * when some folder is in a repository, else `noRepository`. Never rejects.
+ * when some folder is in a repository, else `noRepository`. Once `signal` (Stop) aborted, `unreadable` with
+ * `DIFF_STOPPED`, whatever the folders said. Never rejects.
  */
-export async function readDiff(roots: readonly WorkspaceRoot[], reader: DiffReader): Promise<ReadMention> {
+export async function readDiff(
+  roots: readonly WorkspaceRoot[],
+  reader: DiffReader,
+  signal: AbortSignal,
+): Promise<ReadMention> {
   const base = { path: "diff", kind: "diff", content: "", omitted: 0 } as const;
+  const stopped = { ...base, status: "unreadable", cause: DIFF_STOPPED } as const;
+  if (signal.aborted) return stopped;
   let read: DiffRead;
   try {
-    read = await reader.read(roots);
+    read = await reader.read(roots, signal);
   } catch (error) {
+    if (signal.aborted) return stopped;
     return { ...base, status: "unreadable", cause: error instanceof Error ? error.message : String(error) };
   }
+  if (read.kind === "stopped" || signal.aborted) return stopped;
   if (read.kind === "gitUnavailable") return { ...base, status: "gitUnavailable" };
 
   const multiRoot = roots.length > 1;

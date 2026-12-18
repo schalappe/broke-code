@@ -38,13 +38,13 @@ This file specifies mentions (`@file`, `@folder`, and the reserved `@problems`, 
   workspace folder inside a git repository. The host's `DiffReader` (`gitDiffs`) runs the shared Git API lookup
   (`lookUpGit`, the commit message's: the same missing and disabled checks and the same wait, at most 10 seconds, for
   `initialized`; Stop during it ends the turn as during any mention read), then, per folder in workspace order,
-  `getRepository(<folder URI>)`, the deepest open repository holding the folder, and `diffWith("HEAD", <path>)`, which
-  runs `git diff HEAD -- <path>` in the repository root; `<path>` is `:(literal)` then the folder relative to the
-  repository's real root, `.` for the root itself (an absolute path equal to the root becomes an empty pathspec, which
-  git refuses). The literal pathspec keeps a folder a repository names `app*`, `[x]`, `?`, or `:e` from matching paths
-  outside it, such as `app-private`; `diffWith` turns each `\` of the path into `/`, so a folder whose path holds one
-  fails, "its path holds a backslash, which the Git extension reads as a folder separator", and git is not run. Never
-  `diffWithHEAD(path)`: it runs `git diff -- <path>`, unstaged only. Untracked files are left out, and a repository
+  `getRepository(<folder URI>)`, the deepest open repository holding the folder, and `diffWithoutPdfs` (`git.ts`),
+  which runs the Git extension's git (`git.path` of its API) in the repository's real root, never through a shell:
+  `git diff --no-ext-diff --no-textconv --submodule=short --no-color HEAD -- <path> ":(exclude,icase,glob)**/*.pdf"`.
+  `<path>` is `:(literal)` then
+  the folder relative to the repository's real root, `.` for the root itself; the literal pathspec keeps a folder a
+  repository names `app*`, `[x]`, `?`, `:e`, or with a `\` from matching paths outside it, such as `app-private`.
+  Untracked files are left out, and a repository
   nested in a folder that is not itself in one is not looked for; nor is a repository the Git extension has not
   opened, such as one above the folder that `git.openRepositoryInParentFolders` keeps closed. `readDiff` builds the
   block: the header counts lines (`@diff (diff, 9 lines)`, `1 line`), and in a multi-root workspace each folder's diff
@@ -52,7 +52,9 @@ This file specifies mentions (`@file`, `@folder`, and the reserved `@problems`, 
   attached as soon as one folder has a diff. Nothing to attach: no tracked file differs from `HEAD` in any repository,
   `noChanges` (neutral), "Not attached: no tracked file differs from HEAD."; no folder in a repository (or no folder),
   `noRepository`, "Not attached: no workspace folder is a git repository."; the Git extension missing or disabled,
-  `gitUnavailable`, "Not attached: git is not available in VS Code."; a reader that rejects, or, with no folder
+  `gitUnavailable`, "Not attached: git is not available in VS Code."; Stop during the read signals each direct Git child
+  and the mention is `unreadable` with `the diff read was stopped`, never a failed folder (the turn is stopped, so
+  nothing sends it); a reader that rejects, or, with no folder
   holding a diff, a folder's diff that fails (a repository without a commit included), `unreadable` with the cause
   (git's own `stderr` when it has one, led by the folder's name in a multi-root workspace). A folder whose diff fails
   beside a folder with a diff is a partial success (maintainer decision, 2026-11-11): the diffs read are attached as
@@ -60,6 +62,29 @@ This file specifies mentions (`@file`, `@folder`, and the reserved `@problems`, 
   "Not attached for <folder>: the diff could not be read (<cause>)."; the mention result's optional `failedFolders`
   counts them, and the chip shows the line count then ", N folders failed" (`1 folder failed`) in the error color.
   Never silent, and never confused with the full failure. The message is still sent.
+- No diff bound for a provider holds a PDF's contents: `@diff` and the commit message's staged diff
+  (`docs/spec/commit-message.md`) are read by `diffWithoutPdfs` alone. Its exclude pathspec leaves out every path whose
+  name ends with `.pdf` (any case, at any depth, a file named `.pdf` included; `glob` keeps `*` from crossing a `/`, so
+  the files of a folder named `x.pdf` stay in), whatever git would print for it: text or `Binary files differ`. The
+  name decides, as for every reader: a PDF renamed to `x.txt` diffs as a new text file, and
+  only the other side of a rename into or out of `.pdf` shows. The changed PDFs left out are named on a line before
+  the diff, from a second `git diff --name-only -z --no-renames` over the same scope and revisions, so a change to PDFs
+  alone is never "no change": `[Changed PDF files left out of this diff, their contents never sent: "docs/a.pdf"]`,
+  each name in JSON quotes, at most 20, then `and N more`. The patch and the names are two git runs, the names read
+  after the patch, not one snapshot: a change staged or written between them can be named and not shown, or shown and
+  not named. Only the note can differ, since the patch leaves every PDF out whatever the moment. Three flags override a
+  repository's configuration that would put other text in the patch: `--no-ext-diff` keeps a configured external
+  diff from running, `--no-textconv` keeps a `textconv` filter (`.gitattributes` `diff=<driver>` with
+  `diff.<driver>.textconv`) from running and printing its output in place of a file's, and `--submodule=short` keeps
+  `diff.submodule=diff` or `log` from printing a submodule's own files or commits, where the exclude pathspec does not
+  reach: a submodule shows as the `Subproject commit <hash>` lines it moved between. git runs with `GIT_OPTIONAL_LOCKS=0`, so it never refreshes the index the Source Control view writes, and
+  without `GIT_LITERAL_PATHSPECS`, `GIT_GLOB_PATHSPECS`, `GIT_NOGLOB_PATHSPECS`, and `GIT_ICASE_PATHSPECS`, which
+  would change how the exclude reads. Each git run has its own cap, so a read holds at most both: the patch's output
+  past 64 MiB fails the read (`the diff is larger than 64 MiB`), and the names' past 8 MiB (`the list of changed files
+  is larger than 8 MiB`). After 30 seconds, the Git call times out (`git ran longer than 30 seconds`). Timeout, Stop,
+  and the commit message's Cancel send SIGTERM to the direct child only. They do not signal descendants directly.
+  If a wrapper starts Git as a separate process, Git may continue running unless the wrapper forwards the signal. The Source
+  Control view, the Git extension, and `run_command` are unchanged: a command the user approves prints what it prints.
 - `@selection` attaches the text of `window.activeTextEditor`'s primary selection as it stands when the message is
   sent; the other selections of a multi-cursor are left out. `activeTextEditor` is the editor with the focus, else the one
   whose input changed last, so it stays defined while the chat has the focus. The host's `SelectionReader` returns the raw record (the document's URI scheme and file
@@ -115,14 +140,83 @@ This file specifies mentions (`@file`, `@folder`, and the reserved `@problems`, 
   select that folder, the longest name winning, since a custom name may hold `/`. After resolving symlinks the
   path must be inside a workspace folder, or its status is `outsideWorkspace`. The file is opened, then its path
   resolved again, and the open handle must be the same file (device and inode) as that inside path: this refuses a
-  committed symlink out and a component swapped for one between the first check and the open. A writer swapping
-  again between the later checks is out of scope: it already runs with the user's rights and can read the outside
-  file itself. `search` checks its `path` the same way, then ripgrep opens it by name: a folder swapped for a
-  symlink out after the check, or a subfolder swapped during the walk, is out of scope for the same reason. Other
-  statuses: `missing`, `binary` (NUL byte in the first 8 KiB), `tooLarge` (over 1 MiB),
+  committed symlink out and a component swapped for one between the first check and the open. That path, never the
+  one found before the open, decides whether the file is a PDF. A writer swapping again between the later checks is
+  out of scope: it already runs with the user's rights and can read the outside file itself. `search` checks its
+  `path` the same way, then ripgrep opens it by name: a folder swapped for a symlink out after the check, a subfolder
+  swapped during the walk, or a text file swapped for a PDF after its check, is out of scope for the same reason. Other
+  statuses: `missing`, `binary` (NUL byte in the first 8 KiB), `tooLarge` (over 1 MiB, a PDF excepted: it is read up
+  to 32 MiB and its extracted text cut at 1 MiB, below),
   `unreadable` (any other failure, such as a permission error or a FIFO), `attached`, and `truncated` (cut to its
   first 2,000 lines, then `[truncated: N more lines not shown]`). A reserved mention adds its own statuses
   (`noProblems`, `noEditor`, `emptySelection`).
+- A mentioned file whose real path's name ends with `.pdf` (any case, a file named `.pdf` included) attaches its PDF
+  text instead of its bytes, after the same boundary checks, read from the checked handle (`readWorkspaceEntry`'s
+  `pdf` option, `pdfText.ts`). The name decides, symlinks resolved: `notes.txt` linked to `paper.pdf` reads as PDF
+  text, and `paper.pdf` linked to `notes.txt`, or a `.txt` file that starts with `%PDF`, reads as text. The PDF text
+  gives each page a `[page N of T]` line, then its text, or `[page N of T: no selectable text]`, pages apart by an
+  empty line; line breaks become `\n`, and control characters other than tab, and unpaired surrogates, are dropped.
+  The reader stops at 2,000 pages or once it has sent 1 MiB + 1 characters, the last page clipped there, and the text
+  is cut again at 1 MiB, the page the cap falls in shown up to it. A page line is never split: when the cap falls in
+  it, or leaves no room for a selectable character of that page's text after it (blanks alone do not count), the
+  page is left out whole. A clipped page whose read
+  part holds no text is left out too.
+- Whenever a page is not shown whole, the read carries a cut note that names the pages not shown in full
+  (`[PDF text cut: pages A-T of T not shown in full; a PDF read keeps at most 1 MiB of text and 2000 pages]`). The
+  note is kept out of the text, so the text's lines are the pages' own and a `read_file` range counts the same lines.
+  It names only the pages the PDF read did not keep whole (its 1 MiB and 2,000-page caps), never the lines the 2,000-line
+  cut of a mention or a `read_file` result leaves out: that cut applies to the PDF text on its own, after the read,
+  and says so in its own notice, so pages past line 2,000 of a PDF text under 1 MiB carry no cut note.
+  The mention is then `truncated`, even under 2,000 lines: its header ends with `, truncated`, the note follows the
+  block once, after the `[truncated: N more lines not shown]` line when the 2,000-line cut applies too, and the chip
+  says "truncated to N lines", N the lines attached (`@long.pdf (file, 5 lines, truncated)`, then the block, then the
+  note).
+- A PDF over 32 MiB, encrypted with a password, damaged, or whose read (loading its bytes and running its reader
+  together) takes over 30 seconds is `unreadable`, its cause saying which (`the PDF is encrypted and needs a
+  password`). A page PDFKit cannot give is a damaged PDF, never a page without text. The chip shows only "could not
+  be read": the chip's metadata (`MentionResult`: path, kind, status, line count) holds no cause and no cut note. The
+  model reads both in the message's text, and the saved conversation keeps that text as the user entry's `modelText`
+  (`docs/spec/conversations.md`), so a reopened conversation resends them.
+- A PDF read whole whose pages hold no selectable character, such as a scan, is `noSelectableText` (no text
+  recognition runs): the chip says "no selectable text, not attached" and the model reads `Not attached: the PDF has
+  no selectable text, such as a scanned document; broke-code runs no text recognition.` A read that stopped before
+  the end of the PDF (at 2,000 pages, or once 1 MiB of text was read, which may clip a page) with no selectable text
+  found is `unreadable` instead, since the rest may hold some: its cause names only the part read (`the part of the
+  PDF read before the read stopped, up to page 2000 of 2500, has no selectable text; ...`), never a page range as
+  wholly textless. The text goes to the provider as any file's text; the PDF's bytes never leave the machine.
+- At most 2 PDF reads hold their bytes and a reader at once, across mentions and tools, and at most 8 more wait; a
+  read past those is `unreadable` at once (`too many PDF files are being read at once (at most 10); read fewer
+  together`). A waiting read loads no byte. The turn's Stop ends a waiting read, halts a loading read before its next
+  chunk of at most 1 MiB, and kills a running reader (`the PDF read was stopped`), for mentions, `read_file`, and a
+  script's `read_file` alike; the 30-second deadline halts a load the same way. A chunk already asked of the system
+  cannot be taken back, so a read keeps its place in the bound, and its file stays open, until that chunk returns:
+  the turn itself stops at once, but a stalled disk can hold a place past Stop.
+- The PDF reader is macOS PDFKit, run as `/usr/bin/osascript` with a JavaScript for Automation script under
+  `sandbox-exec` (`PDF_SANDBOX_PROFILE`), with an empty environment and `/` as its folder. The profile allows
+  everything by default and denies the network, every write, reading file contents under `/Users`, `/Volumes`, and
+  the temporary folders, forking, and running any other program. It narrows what a compromised reader could do but
+  does not isolate it: the reader can still read file contents elsewhere (`/etc`, `/Library`, a home folder outside
+  `/Users`), see any file's name and metadata, and talk to the system services every macOS process reaches. The
+  bytes arrive over stdin and the answer leaves as one JSON object over stdout, capped at 8 MiB and checked before
+  use, its page count, page cap, character cap, and clip consistent, or the read fails (`the PDF reader gave an
+  unexpected answer`); past 30 seconds the child is killed. The 1 MiB + 1 character cap bounds what crosses into the
+  script and what it prints, not PDFKit's own work: PDFKit builds a page's whole text natively before the script
+  clips it and it crosses the JavaScript bridge, and nothing caps the reader's memory. On macOS 27.3, the version
+  tested, `setrlimit` refuses an address-space, data, or resident-memory limit, so a hostile page within 32 MiB can
+  make PDFKit allocate much more than 1 MiB until the 30-second deadline kills the reader. Both programs ship with macOS, so nothing is installed.
+  PDFKit runs no PDF script or action to read text. Without `sandbox-exec`, or when it cannot apply the profile,
+  nothing runs (`the PDF reader failed (exit code 71)`): the cause is stable, and the reader's own error output is
+  logged to the extension host, never sent to the model.
+- Instructions, skills, and `list_files` never read a PDF's text, and read a path whose real path's name ends with
+  `.pdf` as `binary`, whatever its bytes, so a PDF's source never reaches the model as text, through a symlink
+  (`AGENTS.md` linked to a PDF) included. A file outside the workspace (`~/.agents/AGENTS.md`, a personal skill's
+  `SKILL.md`) is judged by the real path that names the opened file, resolved again after the open; one its path no
+  longer names once open is `unreadable` (`the file changed while read`). `search` never reads a PDF either: its walk
+  leaves out every file whose name ends with `.pdf` (any case, a file named `.pdf` included; a folder so named is still
+  walked, and symlinks are skipped as always), and a `path` whose real path's name ends with `.pdf` is refused
+  (`search: paper.pdf: the path is a PDF file, which search does not read; read its text with read_file.`), a symlink
+  to a PDF included. PDF bytes under another name are text to every reader, as the name decides. The write tools
+  refuse such a path (`docs/spec/harness.md`).
 - The model receives the user text, then one block per mention: a header `@<path> (<kind>, <count or status>)`,
   then the content in a backtick fence longer than any backtick run inside it, or a one-line notice when nothing
   is attached. The message is sent whatever the statuses. The chat shows each mention as a chip under the

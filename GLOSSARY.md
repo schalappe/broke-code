@@ -202,6 +202,12 @@ warnings VS Code holds for the workspace files), `@diff` (the uncommitted change
 from a path, and a file of that name is mentioned as `@./<name>`.
 _Avoid_: context item, attachment, reference
 
+**PDF text**:
+The selectable text of a `.pdf` file, page by page under `[page N of T]` lines, that a mention or `read_file` reads in
+place of the file's bytes. macOS PDFKit extracts it in a child process under a sandbox that limits it; a scan has
+none, since no text recognition runs, and its mention shows "no selectable text" (`noSelectableText`).
+_Avoid_: OCR, PDF conversion, PDF content
+
 **Draft**:
 The text in the chat's message box, not sent yet, with the paths picked in it. "Add selection to chat" and the quick fix
 "Fix with broke-code" edit it from the editor and never send it. Quote appends the text selected in an answer to it as

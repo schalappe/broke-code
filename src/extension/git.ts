@@ -6,7 +6,7 @@
 import * as vscode from "vscode";
 import { type GitLookup, gitDiffReader, lookUpGit as lookUpGitIn } from "../core/git";
 
-export type { GitRepository } from "../core/git";
+export { diffWithoutPdfs, type GitRepository } from "../core/git";
 
 /** Look the Git API up now, in the installed Git extension. Never rejects. */
 export function lookUpGit(): Promise<GitLookup> {

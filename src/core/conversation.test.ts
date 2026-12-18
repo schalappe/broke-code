@@ -102,6 +102,22 @@ describe("conversation record", () => {
     expect(parseConversation(serializeConversation(withProblems))).toEqual({ ok: true, record: withProblems });
   });
 
+  test("reads back a PDF mention with no selectable text, the record still at version 2", () => {
+    const scan = record({
+      entries: [
+        {
+          role: "user",
+          content: "summarize @scan.pdf",
+          mentions: [{ path: "scan.pdf", kind: "file", status: "noSelectableText" }],
+          modelText: "summarize @scan.pdf",
+        },
+      ],
+    });
+    const serialized = serializeConversation(scan);
+    expect(JSON.parse(serialized).version).toBe(2);
+    expect(parseConversation(serialized)).toEqual({ ok: true, record: scan });
+  });
+
   test("reads back @diff mentions: attached with their line count, noChanges, noRepository, and gitUnavailable", () => {
     const statuses = ["noChanges", "noRepository", "gitUnavailable"] as const;
     const withDiff = record({

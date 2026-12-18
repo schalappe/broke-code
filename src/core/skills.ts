@@ -206,6 +206,8 @@ async function readSkill(
   const entry = await (seam.aroundRead ? seam.aroundRead(read) : read());
   if (entry.status === "missing") return undefined;
   if (entry.status === "unreadable") return warn({ kind: "unreadable", cause: entry.cause });
+  // [>]: Skills are read as text, never as a PDF's, so this never comes; a PDF without text is not text either way.
+  if (entry.status === "noSelectableText") return warn({ kind: "binary" });
   if (entry.status !== "ok") return warn({ kind: entry.status });
   if (entry.kind !== "file") return warn({ kind: "unreadable", cause: "not a file" });
 
