@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { EDIT_PRESETS, EDIT_SCHEME } from "./core/editSelection";
+import { CONVERT_TO_MARKDOWN_COMMAND } from "./core/markdownConversion";
 
 type MenuItem = { command?: string; submenu?: string; when?: string; group?: string };
 type Manifest = {
@@ -14,23 +15,25 @@ type Manifest = {
 
 const manifest: Manifest = await Bun.file(join(import.meta.dir, "..", "package.json")).json();
 const { commands, menus, submenus = [], keybindings = [] } = manifest.contributes;
+const HTML_FILE = "resourceScheme == file && resourceExtname =~ /^\\.html?$/i";
 
 describe("the editor's broke-code submenu", () => {
   const entry = menus["editor/context"]?.find((item) => item.submenu !== undefined);
 
-  test("is in the editor's context menu when the editor has a selection", () => {
-    expect(entry?.when).toBe("editorHasSelection");
+  test("is in the editor's context menu when the editor has a selection or shows a local HTML file", () => {
+    expect(entry?.when).toBe(`editorHasSelection || ${HTML_FILE}`);
     expect(submenus.find((submenu) => submenu.id === entry?.submenu)?.label).toBe("broke-code");
   });
 
-  test("holds Add selection to chat, Edit selection, then its presets, in that order; a read-only editor hides the edits", () => {
+  test("holds the selection's entries, then Convert to Markdown, in that order; a read-only editor hides the edits", () => {
     const items = menus[entry?.submenu ?? ""] ?? [];
     expect(items.map((item) => [item.command, item.group?.split("@")[1], item.when])).toEqual([
-      ["broke-code.addSelectionToChat", "1", undefined],
-      ["broke-code.editSelection", "2", "!editorReadonly"],
-      ["broke-code.refactorSelection", "3", "!editorReadonly"],
-      ["broke-code.documentSelection", "4", "!editorReadonly"],
-      ["broke-code.typeSelection", "5", "!editorReadonly"],
+      ["broke-code.addSelectionToChat", "1", "editorHasSelection"],
+      ["broke-code.editSelection", "2", "editorHasSelection && !editorReadonly"],
+      ["broke-code.refactorSelection", "3", "editorHasSelection && !editorReadonly"],
+      ["broke-code.documentSelection", "4", "editorHasSelection && !editorReadonly"],
+      ["broke-code.typeSelection", "5", "editorHasSelection && !editorReadonly"],
+      [CONVERT_TO_MARKDOWN_COMMAND, "6", HTML_FILE],
     ]);
     expect(new Set(items.map((item) => item.group?.split("@")[0])).size).toBe(1);
   });
@@ -65,5 +68,14 @@ describe("Edit selection", () => {
       expect(title?.when).toBe(`resourceScheme == ${EDIT_SCHEME}`);
       expect(title?.group?.startsWith("navigation")).toBe(true);
     }
+  });
+});
+
+describe("Convert to Markdown", () => {
+  test("is in the Command Palette for a local HTML file only, with no default keybinding", () => {
+    const command = commands.find((each) => each.command === CONVERT_TO_MARKDOWN_COMMAND);
+    expect(command?.category).toBe("broke-code");
+    expect(menus.commandPalette?.find((item) => item.command === CONVERT_TO_MARKDOWN_COMMAND)?.when).toBe(HTML_FILE);
+    expect(keybindings.some((binding) => binding.command === CONVERT_TO_MARKDOWN_COMMAND)).toBe(false);
   });
 });

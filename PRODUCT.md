@@ -25,7 +25,8 @@ broke-code is a VS Code extension that runs a coding agent against LLM services 
 model writes each tool call in the text of its reply; the extension parses and runs it. Success is an agent turn
 that reads, edits, and runs commands in the workspace on such a service, with small open models (Qwen, Gemma, GLM).
 
-The v1 goal is narrow: the agent loop over the reply text, skills, and slash commands, in a minimal chat panel.
+broke-code is a coding agent harness. Its core is the agent loop over the reply text, with skills and slash commands,
+in a minimal chat panel; new harness capabilities are built on that core.
 
 ## Positioning
 
@@ -66,10 +67,6 @@ provider that supports them (ADR 0001), so one contract covers the internal serv
 - No telemetry; the extension contacts only the configured providers.
 - The webview's Content Security Policy allows the bundled stylesheet only: no inline style, no icon font, no
   component kit, no Tailwind. Every color comes from the active VS Code theme (see `DESIGN.md`).
-- Out of scope for v1, by maintainer decision: inline completion, multi-agent modes, MCP, code indexing and
-  embeddings, a browser tool, git checkpoints, hybrid tool calling (native and body calls in one reply), skill directories other than
-  `.agents`, `CLAUDE.md`, `/clear`, `/help`. "Edit selection" is not inline completion: nothing is suggested while
-  the user types (ADR 0007).
 - The domain vocabulary is in `GLOSSARY.md`; the decisions are in `docs/adr/`.
 
 ## Brand Commitments
@@ -96,7 +93,7 @@ provider that supports them (ADR 0001), so one contract covers the internal serv
 3. **Never silent.** A failure, a refusal, and a partial success each say what happened, in words.
 4. **Native to the editor.** The panel takes the theme's colors and the user's fonts, and uses VS Code's own UI
    where it has one.
-5. **Narrow on purpose.** A feature outside the v1 scope is refused, not half-built.
+5. **Whole, not half-built.** A feature ships complete, with its failure states, or not at all.
 
 ## Accessibility & Inclusion
 

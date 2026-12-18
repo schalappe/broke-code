@@ -4,6 +4,7 @@ import {
   buildChatRequest,
   type ChatMessage,
   type ChatOutcome,
+  collectReply,
   cutRedacted,
   lateReasoning,
   listModels,
@@ -358,7 +359,7 @@ describe("listModels", () => {
 describe("streamChat", () => {
   const messages = [{ role: "user" as const, content: "Hi" }];
 
-  async function run(access: ProviderAccess, signal?: AbortSignal) {
+  async function run(access: ProviderAccess, signal?: AbortSignal, rawContent?: true) {
     const parts: string[] = [];
     const reasoningParts: string[] = [];
     const outcome = await streamChat(access, {
@@ -368,6 +369,7 @@ describe("streamChat", () => {
       support: new ProviderSupport(),
       onContent: (text) => parts.push(text),
       onReasoning: (text) => reasoningParts.push(text),
+      ...(rawContent ? { rawContent } : {}),
     });
     return { outcome, text: parts.join(""), reasoning: reasoningParts.join("") };
   }
@@ -447,6 +449,29 @@ describe("streamChat", () => {
       outcome: { status: "done" },
       reasoning: "",
       text: "Use the <think> tag.</think> Done",
+    });
+  });
+
+  test("with rawContent, passes the content on as streamed and only a reasoning field to onReasoning", async () => {
+    const chunks = [
+      reasoningDelta("Plan.", "reasoning_content"),
+      delta("\n\n    <thi"),
+      delta("nk>\n    x\n    </th"),
+      delta("ink>\n<think>y</think>"),
+      delta("", "stop"),
+    ];
+    const raw = routed("chat-raw", () => sse(chunks));
+    expect(await run(raw, undefined, true)).toEqual({
+      outcome: { status: "done" },
+      reasoning: "Plan.",
+      text: "\n\n    <think>\n    x\n    </think>\n<think>y</think>",
+    });
+    // [>]: The same stream without the option, as the chat reads it: the indented block is taken for reasoning.
+    const split = routed("chat-raw-default", () => sse(chunks));
+    expect(await run(split)).toEqual({
+      outcome: { status: "done" },
+      reasoning: "Plan.\n    x\n    ",
+      text: "<think>y</think>",
     });
   });
 
@@ -561,6 +586,23 @@ describe("streamChat", () => {
   test("accepts a stream that ends after a finish_reason without [DONE]", async () => {
     const access = routed("chat-finish", () => sse([delta("Hi"), delta("", "stop")]));
     expect(await run(access)).toEqual({ outcome: { status: "done" }, text: "Hi", reasoning: "" });
+  });
+
+  test("marks a reply the content filter ended as filtered, and collectReply carries it", async () => {
+    const events = [delta("# Partial"), delta("", "content_filter"), "data: [DONE]\n\n"];
+    const access = routed("chat-filtered", () => sse(events));
+    expect(await run(access)).toEqual({
+      outcome: { status: "done", filtered: true },
+      text: "# Partial",
+      reasoning: "",
+    });
+    const collected = await collectReply(
+      streamChat,
+      access,
+      { model: "m", messages, signal: new AbortController().signal, support: new ProviderSupport() },
+      { t: (message) => message },
+    );
+    expect(collected).toEqual({ kind: "reply", text: "# Partial", filtered: true });
   });
 
   test("classifies a stream that ends before completion as cut off, keeping the partial text", async () => {

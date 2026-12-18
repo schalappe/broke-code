@@ -9,8 +9,10 @@ the chat.
 - The command `broke-code.editSelection` ("broke-code: Edit selection") is in the Command Palette and in the
   `broke-code` submenu of the editor's context menu. It has no default keybinding.
 - The submenu (`broke-code.editor`, label "broke-code") is the `editor/context` entry, group `broke-code`, shown when
-  `editorHasSelection`. It holds "Add selection to chat" (`broke-code@1`), "Edit selection" (`broke-code@2`, also
-  `!editorReadonly`), and the three presets (`broke-code@3` to `@5`, see Presets). "Add selection to chat" is no longer a direct entry of the context menu
+  `editorHasSelection`, or in a local HTML file for "Convert to Markdown" (`broke-code@6`,
+  `docs/spec/markdown-conversion.md`). Its selection entries each carry `editorHasSelection`: "Add selection to chat"
+  (`broke-code@1`), "Edit selection" (`broke-code@2`, also `!editorReadonly`), and the three presets (`broke-code@3`
+  to `@5`, see Presets). "Add selection to chat" is no longer a direct entry of the context menu
   (`docs/spec/mentions.md`).
 - "Accept edit" (`broke-code.acceptEdit`, `$(check)`) and "Reject edit" (`broke-code.rejectEdit`, `$(close)`) are in `editor/title`,
   group `navigation`, `when` `resourceScheme == broke-code-edit`: only on an edit's diff tab, never on an ordinary
@@ -31,7 +33,7 @@ English whatever the display language:
 - Each is in the Command Palette with the category `broke-code`, where the category leads the title, and in the
   `broke-code` submenu, where the title shows alone. One command has one title in both places: the context menu does
   not render a short title. None has a default keybinding.
-- The submenu's five entries carry an explicit order, since VS Code otherwise sorts a group by title, differently in
+- The submenu's five selection entries carry an explicit order, since VS Code otherwise sorts a group by title, differently in
   each language: Add selection to chat (`broke-code@1`), Edit selection (`@2`), Refactor selection (`@3`), Add
   documentation comments (`@4`), Add types (`@5`). The four edit entries are hidden in a read-only editor
   (`!editorReadonly`).

@@ -3,7 +3,8 @@
  * Activation entry point: wires settings, API keys, mentions (and the diagnostics `@problems`, the git diffs `@diff`,
  * and the selection `@selection` read), read tools, write tools and commands behind their approval, each turn's
  * written files recorded for "Undo changes" and listed in "Changed files" with their diffs, instruction files, skills, turn limits, file index, saved conversations, chat controller, chat view, `broke-code.setApiKey`,
- * `broke-code.addProvider`, `broke-code.generateCommitMessage`, `broke-code.editSelection` and its presets, the notifications of a turn that ended or waits while
+ * `broke-code.addProvider`, `broke-code.generateCommitMessage`, `broke-code.editSelection` and its presets,
+ * `broke-code.convertToMarkdown`, the notifications of a turn that ended or waits while
  * the chat is not in view, Code Mode (the experimental setting, its script runtime, and its per-window probe), and the
  * editor's entry points into the chat: `broke-code.addSelectionToChat` and the quick fix "Fix with broke-code"
  * (`broke-code.fixDiagnostic`).
@@ -41,6 +42,7 @@ import { askContextSize, LIMIT_SETTINGS, readCommandTimeoutSeconds, readLimits }
 import { registerEditSelectionCommand } from "./editSelection";
 import { WorkspaceFileIndex } from "./fileIndex";
 import { gitDiffs } from "./git";
+import { registerMarkdownConversionCommand } from "./markdownConversion";
 import { turnNotifier } from "./notifications";
 import { registerTurnDiffs } from "./turnDiffs";
 
@@ -142,8 +144,8 @@ export function activate(context: vscode.ExtensionContext): void {
     addProvider: () => addProvider(),
   });
 
-  // [>]: The chat's provider and model, its key, context size, and reasoning effort, read when a commit message or edit
-  // run starts.
+  // [>]: The chat's provider and model, its key, context size, and reasoning effort, read when a commit message, edit,
+  // or Markdown conversion run starts.
   const chatModel = async (): Promise<ChatModel | undefined> => {
     const { provider: name, model, reasoningEffort } = controller.snapshot;
     const provider = readProviders().providers.find((entry) => entry.name === name);
@@ -206,6 +208,7 @@ export function activate(context: vscode.ExtensionContext): void {
     fileIndex,
     registerCommitMessageCommand(chatModel, providerSupport),
     registerEditSelectionCommand(chatModel, providerSupport, workspaceRoots),
+    registerMarkdownConversionCommand(chatModel, providerSupport),
     // [>]: Stop first, so an open approval request is cancelled before its diff closes with the others. Nothing queued
     // is sent. The changed files' diffs close too: the held turn does not survive a reload.
     {
