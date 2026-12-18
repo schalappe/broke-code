@@ -90,6 +90,11 @@
         "category": "broke-code"
       },
       {
+        "command": "broke-code.convertToMarkdown",
+        "title": "%command.convertToMarkdown.title%",
+        "category": "broke-code"
+      },
+      {
         "command": "broke-code.acceptEdit",
         "title": "%command.acceptEdit.title%",
         "category": "broke-code",
@@ -179,39 +184,49 @@
         {
           "command": "broke-code.newChat",
           "when": "broke-code.hasEntries"
+        },
+        {
+          "command": "broke-code.convertToMarkdown",
+          "when": "resourceScheme == file && resourceExtname =~ /^\\.html?$/i"
         }
       ],
       "editor/context": [
         {
           "submenu": "broke-code.editor",
-          "when": "editorHasSelection",
+          "when": "editorHasSelection || resourceScheme == file && resourceExtname =~ /^\\.html?$/i",
           "group": "broke-code"
         }
       ],
       "broke-code.editor": [
         {
           "command": "broke-code.addSelectionToChat",
+          "when": "editorHasSelection",
           "group": "broke-code@1"
         },
         {
           "command": "broke-code.editSelection",
-          "when": "!editorReadonly",
+          "when": "editorHasSelection && !editorReadonly",
           "group": "broke-code@2"
         },
         {
           "command": "broke-code.refactorSelection",
-          "when": "!editorReadonly",
+          "when": "editorHasSelection && !editorReadonly",
           "group": "broke-code@3"
         },
         {
           "command": "broke-code.documentSelection",
-          "when": "!editorReadonly",
+          "when": "editorHasSelection && !editorReadonly",
           "group": "broke-code@4"
         },
         {
           "command": "broke-code.typeSelection",
-          "when": "!editorReadonly",
+          "when": "editorHasSelection && !editorReadonly",
           "group": "broke-code@5"
+        },
+        {
+          "command": "broke-code.convertToMarkdown",
+          "when": "resourceScheme == file && resourceExtname =~ /^\\.html?$/i",
+          "group": "broke-code@6"
         }
       ],
       "editor/title": [

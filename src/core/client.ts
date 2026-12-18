@@ -71,10 +71,11 @@ export type ModelListing = { ok: true; models: string[] } | { ok: false; error: 
  * `usage`: the counts the reply reported, when it reported valid ones. `toolCall`: for a native request, the native call
  * of the lowest index the reply made, with an `id`; absent when it made none, and the others never reported, since one
  * call runs per reply (ADR 0009). `truncated`: the reply ended on its output limit (`finish_reason: "length"`), so its
- * call may be cut.
+ * call may be cut. `filtered`: the provider's content filter ended the reply (`finish_reason: "content_filter"`), so
+ * its answer may be cut or withheld; the chat ignores it, a request outside the chat refuses the answer.
  */
 export type ChatOutcome =
-  | { status: "done"; usage?: ReportedUsage; toolCall?: NativeToolCall; truncated?: true }
+  | { status: "done"; usage?: ReportedUsage; toolCall?: NativeToolCall; truncated?: true; filtered?: true }
   | { status: "stopped" }
   | { status: "failed"; error: ProviderError };
 
@@ -208,8 +209,14 @@ export type StreamChatOptions = {
   network?: NetworkOptions;
 };
 
-/** One reply read whole: its answer, a stop (abort or Cancel), or a provider error in the chat's wording. */
-export type CollectedReply = { kind: "reply"; text: string } | { kind: "stopped" } | { kind: "error"; text: ErrorText };
+/**
+ * One reply read whole: its answer, a stop (abort or Cancel), or a provider error in the chat's wording. `truncated`
+ * and `filtered`: as on `ChatOutcome`, the answer may be cut.
+ */
+export type CollectedReply =
+  | { kind: "reply"; text: string; truncated?: true; filtered?: true }
+  | { kind: "stopped" }
+  | { kind: "error"; text: ErrorText };
 
 /**
  * Send one request through `stream` (`streamChat`, or a test double) and collect its answer whole, for a request
@@ -232,7 +239,12 @@ export async function collectReply(
   });
   if (options.signal.aborted || outcome.status === "stopped") return { kind: "stopped" };
   if (outcome.status === "failed") return { kind: "error", text: describeProviderError(outcome.error, l10n) };
-  return { kind: "reply", text: reply };
+  return {
+    kind: "reply",
+    text: reply,
+    ...(outcome.truncated ? { truncated: true as const } : {}),
+    ...(outcome.filtered ? { filtered: true as const } : {}),
+  };
 }
 
 /**
@@ -278,6 +290,7 @@ async function readReply(
 
   let finished = false;
   let truncated = false;
+  let filtered = false;
   let length = 0;
   let usage: ReportedUsage | undefined;
   // [!]: Only a request that sent tools reads `tool_calls`: a body request ignores the field, malformed or not.
@@ -290,6 +303,7 @@ async function readReply(
       ...(usage === undefined ? {} : { usage }),
       ...(toolCall ? { toolCall } : {}),
       ...(truncated ? { truncated: true as const } : {}),
+      ...(filtered ? { filtered: true as const } : {}),
     };
   };
   try {
@@ -309,6 +323,7 @@ async function readReply(
       if (chunk.content) splitter.push(chunk.content);
       if (chunk.finishReason !== "") finished = true;
       if (chunk.finishReason === "length") truncated = true;
+      if (chunk.finishReason === "content_filter") filtered = true;
     }
   } catch (error) {
     if (signal.aborted) return { status: "stopped" };

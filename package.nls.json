@@ -10,6 +10,7 @@
   "command.refactorSelection.title": "Refactor selection",
   "command.documentSelection.title": "Add documentation comments",
   "command.typeSelection.title": "Add types",
+  "command.convertToMarkdown.title": "Convert to Markdown",
   "command.acceptEdit.title": "Accept edit",
   "command.rejectEdit.title": "Reject edit",
   "command.fixDiagnostic.title": "Fix with broke-code",

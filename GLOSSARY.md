@@ -264,3 +264,9 @@ types, or the fixed instruction of a preset: "Refactor selection", "Add document
 above the end of the selection since the command started. It is no
 agent turn and belongs to no conversation.
 _Avoid_: inline edit, inline completion, quick edit
+
+**Markdown conversion**:
+The Markdown the model selected in the chat writes from the whole text of a local `.html` or `.htm` file, at the user's
+"Convert to Markdown", in one request. It opens in a new unsaved editor for the user to read and save; the HTML file
+is never changed. It is no agent turn and belongs to no conversation.
+_Avoid_: HTML import, HTML export, web clipping

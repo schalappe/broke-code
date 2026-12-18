@@ -4,6 +4,7 @@ import {
   buildChatRequest,
   type ChatMessage,
   type ChatOutcome,
+  collectReply,
   cutRedacted,
   lateReasoning,
   listModels,
@@ -561,6 +562,23 @@ describe("streamChat", () => {
   test("accepts a stream that ends after a finish_reason without [DONE]", async () => {
     const access = routed("chat-finish", () => sse([delta("Hi"), delta("", "stop")]));
     expect(await run(access)).toEqual({ outcome: { status: "done" }, text: "Hi", reasoning: "" });
+  });
+
+  test("marks a reply the content filter ended as filtered, and collectReply carries it", async () => {
+    const events = [delta("# Partial"), delta("", "content_filter"), "data: [DONE]\n\n"];
+    const access = routed("chat-filtered", () => sse(events));
+    expect(await run(access)).toEqual({
+      outcome: { status: "done", filtered: true },
+      text: "# Partial",
+      reasoning: "",
+    });
+    const collected = await collectReply(
+      streamChat,
+      access,
+      { model: "m", messages, signal: new AbortController().signal, support: new ProviderSupport() },
+      { t: (message) => message },
+    );
+    expect(collected).toEqual({ kind: "reply", text: "# Partial", filtered: true });
   });
 
   test("classifies a stream that ends before completion as cut off, keeping the partial text", async () => {

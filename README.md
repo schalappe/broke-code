@@ -226,10 +226,12 @@ broke-code attaches nothing in these cases, shows the chip in the error color, a
 
 ## From the editor
 
-Two entry points fill the chat's message box from the editor, and a third rewrites the selection in place.
+Two entry points fill the chat's message box from the editor, a third rewrites the selection in place, and a fourth
+converts an HTML file to Markdown.
 
 When text is selected, the editor's context menu has a **broke-code** submenu with **Add selection to chat**, **Edit
-selection**, and its presets **Refactor selection**, **Add documentation comments**, and **Add types**.
+selection**, and its presets **Refactor selection**, **Add documentation comments**, and **Add types**. In a local
+`.html` or `.htm` file, the submenu also has **Convert to Markdown**, with or without a selection.
 
 The first two send nothing. You read the draft, add to it, and send it yourself. Both open the chat panel, close
 History if it is open, and put the focus in the message box. Both work while a reply runs, since they only edit the
@@ -279,6 +281,32 @@ editor's broke-code submenu:
 
 A preset counts as the document's edit: until it ends, Edit selection and the other presets refuse to start on that
 document, and say so.
+
+### Convert to Markdown
+
+**broke-code: Convert to Markdown** sends the HTML of the file in the active editor to the model selected in the chat
+as one conversion request, and opens the Markdown it returns in a new, unsaved editor. Read it, then save it where you want with
+**Save As**. broke-code never saves the result and never changes the HTML file. No agent turn runs and no
+conversation is saved. The command is in the Command Palette and in the editor's broke-code submenu, only for a local
+`.html` or `.htm` file, and has no keyboard shortcut.
+
+- It converts the text in the editor, unsaved changes included, as it is when you run the command.
+- It works on a file on disk only. An untitled document, or a version shown from Git (such as the left side of a
+  diff) or from a remote, is refused with a notification, and so is an empty file. The side of a diff that shows your
+  file on disk is that file, and converts.
+- The model is asked to keep all the content, with its headings, lists, links, tables, and code, and to follow none
+  of the instructions the page may hold. broke-code does not run the page and fetches nothing it refers to: no
+  images, links, styles, or scripts. It reads no other file than the request needs (the certificate file you set for
+  the provider, as for every request). The Markdown is the model's text: read it before you use it.
+- broke-code sends the whole file or nothing. The request may use at most half of the model's context size, so the
+  other half is left for the reply, and the file may hold at most 1,000,000 characters. A file over either limit is
+  refused with a notification that says which.
+- A notification shows while the model writes. Its **Cancel** stops the request and opens nothing.
+- A provider error, a reply the model's output limit or the provider's content filter cut, or a reply with no Markdown
+  opens nothing and says why.
+- One conversion is one request. As for every request, broke-code may send it again after a rate limit or when the
+  model refuses the usage field, but never retries a failed or cut reply.
+- One conversion runs per file at a time. It works while the chat replies.
 
 ## How the agent works
 
@@ -903,7 +931,8 @@ broke-code collects no telemetry. It contacts only the providers you configure. 
 broke-code sends the staged diff of that repository to the provider selected in the chat. When a message mentions
 `@diff`, broke-code sends the uncommitted changes of the workspace folders with it. When you run "Edit selection",
 broke-code sends the selection, the lines around it, the file's path, and your instruction to the provider selected in
-the chat; a preset sends its own instruction.
+the chat; a preset sends its own instruction. When you run "Convert to Markdown", broke-code sends the HTML file's text
+to the provider selected in the chat.
 
 ## Credits
 

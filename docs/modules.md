@@ -39,7 +39,12 @@ This file says which file holds which responsibility. Update it when a module ga
   order, the caller's instruction, the change watch of the document from the read to the run's end, the document read
   again before the request, one run per document, Accept's check of the watch and of the text through the range's end
   and one edit, Reject, a closed tab,
-  and dispose), the chat controller (conversation state, the agent turn loop with its tool runner, a reply read as a body or a native call (`readBodyReply`, `readNativeReply`), instruction reader, and
+  and dispose), "Convert to Markdown" (`markdownConversion.ts`: `CONVERSION_PROMPT`; `composeConversionRequest`,
+  the HTML sent whole within half the model's context, or refused; `cleanMarkdownReply`, line breaks and blank edges
+  only, the rest kept as written; `isConvertible`, a `file` document named `.html` or `.htm`; and
+  `MarkdownConverter`, the command over its provider request and user interface ports: the checks in order, the
+  length within `SOURCE_MAX_LENGTH` before the text is copied, one run per document, the filtered or truncated reply
+  refused, Cancel and dispose opening nothing), the chat controller (conversation state, the agent turn loop with its tool runner, a reply read as a body or a native call (`readBodyReply`, `readNativeReply`), instruction reader, and
   skill reader ports, its limits source and step limits, the context budget check, the usage display with the last reported usage (`ContextUsage.reported`), streaming, Stop, saving, reopen, delete,
   the queue of messages sent while a reply is in flight, with `mayStartTurn`, the one check a send, `/compact`, the
   queue, Retry, Continue, and "Implement in ... mode" share, Retry and Continue (`retry`, `continueTurn`, over `startTurn` and `removeFrom`), leaving Plan from a plan's final answer (`implementPlan`, over `startTurn`), a
@@ -196,7 +201,11 @@ This file says which file holds which responsibility. Update it when a module ga
   `DraftQueue` to the view's focus command and `postMessage` (`insertDraft`); `extension.ts` registers `broke-code.focusChat`, `broke-code.addSelectionToChat`,
   `broke-code.fixDiagnostic`, the chat's palette commands (`CHAT_COMMANDS`), and the code action provider of the quick fix; `commitMessage.ts` registers `broke-code.generateCommitMessage`, its git port over the
   built-in Git extension's API, the repository Quick Pick, the replace question, the progress notification, and the
-  notifications; `progress.ts` holds the cancellable progress notification both run their request under; `editSelection.ts` registers `broke-code.editSelection`, its presets `broke-code.refactorSelection`,
+  notifications; `progress.ts` holds the cancellable progress notification the commands outside the chat run their
+  request under; `markdownConversion.ts` registers `broke-code.convertToMarkdown`: the active editor's document, its
+  size checked using its line count and end offset before copying its text, unsaved changes included, any argument
+  ignored, the progress notification, and the result opened as a new
+  untitled Markdown document; `editSelection.ts` registers `broke-code.editSelection`, its presets `broke-code.refactorSelection`,
   `broke-code.documentSelection`, and `broke-code.typeSelection`, and the diff's `broke-code.acceptEdit` and
   `broke-code.rejectEdit`: the active editor read with the writable check, the instruction's input box, the progress
   notification, the diff's content provider of `EDIT_SCHEME`, the closing of its tabs and the watch of
@@ -231,7 +240,7 @@ This file says which file holds which responsibility. Update it when a module ga
   (`splitInlineCode`).
 - `src/l10n.test.ts`: checks that every `l10n.t` message has a French translation and that the
   `package.nls*.json` files match. `src/manifest.test.ts`: checks the manifest's editor menus: the `broke-code`
-  submenu and the order of its five entries, the presets in the Command Palette, and Accept and Reject on the edit
+  submenu and the order and conditions of its six entries, the presets and Convert to Markdown in the Command Palette, and Accept and Reject on the edit
   diff's title bar only.
 - `l10n/bundle.l10n.fr.json`, `package.nls.json`, `package.nls.fr.json`: French strings for the host and
   webview, and the English and French manifest strings. English messages are the keys of `l10n.t`.
