@@ -20,6 +20,8 @@ export function describeHalt(reason: HaltReason, summary: boolean, l10n: Transla
   switch (reason) {
     case "malformedCalls":
       return l10n.t("Stopped: the model sent three malformed tool calls in a row.");
+    case "repeatedErrors":
+      return l10n.t("Stopped: the model repeated the same failing tool call three times in a row.");
     case "stepLimit":
       return l10n.t("Stopped: the agent turn reached its tool step limit.");
     case "contextFull":

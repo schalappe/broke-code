@@ -15,7 +15,8 @@ This file specifies what the chat panel does around a turn: the rate limit wait,
 ## Turn folding
 
 - A turn runs from a user message to the entry before the next one or the next summary (`/compact`); it has ended unless it is the last turn and a
-  reply is in flight. An ended turn keeps its last reply, and any tool step after it (a `stepLimit` or `malformedCalls`
+  reply is in flight. An ended turn keeps its last reply, and any tool step after it (a `stepLimit`, `malformedCalls`,
+  or `repeatedErrors`
   halt), in view, and folds every entry between its user message and that reply under one row when the fold holds at
   least 2 tool steps (`foldTurns`); any other turn renders as before, with no wrapper. The row is an uncontrolled
   `<details>`, closed when the turn ends, like the reasoning block, whose row says what the steps did (below). The turn in flight never folds, so a running step and
@@ -225,7 +226,8 @@ inner steps included. The live rows and the saved ones are the same markup.
   or when a completed `/compact` summary follows the user entry (`historyStart` past it at a summary that is not
   automatic; maintainer decision: that summary is kept, so nothing is offered); otherwise Retry, under the turn's last
   reply that is not a summary (else the summary that took its only reply), whatever its status, and Continue too when
-  the last entry is no summary and that reply ended `stopped`, or `halted` on `stepLimit` or `malformedCalls`
+  the last entry is no summary and that reply ended `stopped`, or `halted` on `stepLimit`, `malformedCalls`, or
+  `repeatedErrors`
   (`contextFull` would halt again: it keeps pointing to `/compact` and New chat). The panel renders them before "Undo
   changes" in one row, after "Changed files" and the undo's outcome (see `docs/spec/harness.md`), enabled when Send would act (`sendWouldAct`, the composer's one check). Each request carries
   what the panel showed (`ShownEntries`: `retry { shown }`, `continueTurn { shown }`, `shown` being `{ conversationId,
@@ -247,7 +249,7 @@ inner steps included. The live rows and the saved ones are the same markup.
   nothing: it appends a user entry whose typed text is `label` (the host passes `l10n.t("Continue")`, since the
   controller imports nothing from `vscode`) and whose model text is `CONTINUE_TEXT` (`Continue from where you
   stopped.`), no mention, no skill, and runs it as a send (`TurnStart` `continue`: a new step budget). After a
-  `stepLimit` or `malformedCalls` halt, the last tool result and `CONTINUE_TEXT` go as one `user` message, joined after
+  `stepLimit`, `malformedCalls`, or `repeatedErrors` halt, the last tool result and `CONTINUE_TEXT` go as one `user` message, joined after
   a blank line, as a typed message there does. Both go through `startTurn`, `send`'s turn start: Stop, saving, folding, and the queue (Send
   queues meanwhile; ending `done` sends the first queued message, so a Retry resumes a paused queue) work as for any
   turn. Files written and commands run by the removed steps are not reverted: when `unrevertedEffects(entries, user +

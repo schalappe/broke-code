@@ -556,8 +556,11 @@ choice is read once per send, with the tools; everything after a call is read (t
   script makes, see Code Mode) as `halted` with reason `stepLimit`. The turn keeps one count (`StepCount`), read once
   when it starts: a reply's call takes its step before it runs, and the turn halts after the step that reaches the
   limit; three malformed calls in a row (`MAX_MALFORMED_IN_A_ROW`) halt it with reason
-  `malformedCalls`, and a call that parses, or a call Plan refuses, resets that count. Known cost, accepted: a model
-  that insists on writing in Plan uses requests up to the step limit. Stop ends the turn at once, during a reply or a tool
+  `malformedCalls`, and a call that parses, or a call Plan refuses, resets that count. Consecutive `error` steps for
+  the same tool repeating either the same trimmed error text or the same arguments (`FailureLoopTracker` in
+  `failureLoop.ts`) append a short redirect note (`REPEATED_ERROR_NUDGE`) on the second failure (when the turn is not
+  already halting on `stepLimit`) and halt the turn with reason `repeatedErrors` on the third (`MAX_REPEATED_ERRORS`);
+  any `ok` or `malformed` step resets the streak. Stop ends the turn at once, during a reply or a tool
   run: the step in flight is dropped, nothing later runs, and the record is saved as it stands. A failed reply ends
   the turn `failed`; so does an unexpected exception inside the turn (a bug), with an `internal` error giving its
   message, logged with its stack, so the composer never stays locked. Truncate tool results longer than about 2,000 lines and say so in the result.

@@ -214,7 +214,7 @@ export function conversationsOverLimit(summaries: readonly ConversationSummary[]
 }
 
 const REPLY_STATUSES: readonly ReplyStatus[] = ["waiting", "streaming", "done", "stopped", "failed", "halted"];
-const HALT_REASONS: readonly HaltReason[] = ["malformedCalls", "stepLimit", "contextFull"];
+const HALT_REASONS: readonly HaltReason[] = ["malformedCalls", "repeatedErrors", "stepLimit", "contextFull"];
 const TOOL_STEP_STATUSES: readonly ToolStepStatus[] = ["ok", "error", "malformed"];
 const STEP_APPROVALS: readonly StepApproval[] = ["accepted", "rejected", "auto"];
 const MENTION_KINDS: readonly MentionKind[] = ["file", "folder", ...RESERVED_MENTIONS];

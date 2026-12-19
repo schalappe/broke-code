@@ -43,7 +43,10 @@ export function lastTurnActions(entries: readonly ChatEntry[]): LastTurnActions 
   const ended = answer === undefined ? undefined : (entries[answer] as Assistant);
   const stopped =
     ended?.status === "stopped" ||
-    (ended?.status === "halted" && (ended.haltReason === "stepLimit" || ended.haltReason === "malformedCalls"));
+    (ended?.status === "halted" &&
+      (ended.haltReason === "stepLimit" ||
+        ended.haltReason === "malformedCalls" ||
+        ended.haltReason === "repeatedErrors"));
   const endsOnSummary = last.role === "assistant" && last.summary === true;
   return { user, reply, continues: stopped && !endsOnSummary };
 }
