@@ -172,7 +172,10 @@ describe("the notification of each event", () => {
   });
 
   test("each halt reason warns with the chat's sentence", async () => {
-    const halted = (reason: "stepLimit" | "malformedCalls" | "contextFull", summary = false): TurnEvent => ({
+    const halted = (
+      reason: "stepLimit" | "malformedCalls" | "repeatedErrors" | "contextFull",
+      summary = false,
+    ): TurnEvent => ({
       kind: "turnEnded",
       status: "halted",
       reason,
@@ -187,6 +190,11 @@ describe("the notification of each event", () => {
     expect(await notificationOf(halted("malformedCalls"))).toEqual({
       severity: "warning",
       message: "Stopped: the model sent three malformed tool calls in a row.",
+      button,
+    });
+    expect(await notificationOf(halted("repeatedErrors"))).toEqual({
+      severity: "warning",
+      message: "Stopped: the model repeated the same failing tool call three times in a row.",
       button,
     });
     expect(await notificationOf(halted("contextFull"))).toEqual({

@@ -40,8 +40,8 @@ describe("lastTurnActions", () => {
     }
   });
 
-  test("offers Continue after a step-limit or malformed-calls halt, under the halted reply before its step", () => {
-    for (const reason of ["stepLimit", "malformedCalls"] as const) {
+  test("offers Continue after a step-limit, malformed-calls, or repeated-errors halt, under the halted reply before its step", () => {
+    for (const reason of ["stepLimit", "malformedCalls", "repeatedErrors"] as const) {
       expect(lastTurnActions([user("A"), reply("halted", reason), step("read_file")])).toEqual({
         user: 0,
         reply: 1,
