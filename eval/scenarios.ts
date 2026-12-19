@@ -48,6 +48,7 @@ export function fileAt<T>(files: Record<string, T>, path: string): T | undefined
  */
 export type FailureCategory =
   | "malformed"
+  | "repeatedErrors"
   | "wrongTool"
   | "wrongAnswer"
   | "stepLimit"

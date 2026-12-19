@@ -33,6 +33,7 @@ import { RUN_COMMAND_TOOL } from "./commands";
 import { type ConversationRecord, newConversationId, serializeSummary } from "./conversation";
 import { type MemoryFiles, memoryFiles } from "./conversationFixture";
 import { ConversationStore } from "./conversationStore";
+import { REPEATED_ERROR_NUDGE } from "./failureLoop";
 import { INNER_STEP_CHARS, SUMMARY_REQUEST } from "./history";
 import { unrevertedEffects } from "./lastTurn";
 import { estimateTokens, parseLimits } from "./limits";
@@ -2317,6 +2318,96 @@ describe("ChatController agent turn", () => {
 
     expect(sent()).toHaveLength(6);
     expect(state().entries.at(-1)).toEqual({ role: "assistant", reasoning: "", content: "Done.", status: "done" });
+  });
+
+  const missingRunner = (): ToolRunner => ({
+    tools: READ_TOOLS,
+    run: async (call) =>
+      call.args.path === "missing.ts"
+        ? { status: "error", text: "read_file: missing.ts: not found" }
+        : { status: "ok", text: `result of ${call.name} ${call.args.path ?? ""}`.trim() },
+  });
+
+  test("nudges on a second consecutive identical failing tool call and lets the model recover", async () => {
+    const { controller, state, sent } = await scripted(
+      [
+        { content: readCall("missing.ts") },
+        { content: readCall("missing.ts") },
+        { content: "I could not find missing.ts." },
+      ],
+      missingRunner(),
+    );
+    await controller.send("go");
+
+    expect(sent()).toHaveLength(3);
+    expect(state().entries[2]).toMatchObject({ role: "tool", name: "read_file", status: "error" });
+    expect((state().entries[2] as ChatEntry & { role: "tool" }).text).not.toContain(REPEATED_ERROR_NUDGE);
+    expect(state().entries[4]).toMatchObject({ role: "tool", name: "read_file", status: "error" });
+    expect((state().entries[4] as ChatEntry & { role: "tool" }).text).toContain(REPEATED_ERROR_NUDGE);
+    expect(sent()[2]!.messages.at(-1)?.content).toContain(REPEATED_ERROR_NUDGE);
+    expect(state().entries.at(-1)).toEqual({
+      role: "assistant",
+      reasoning: "",
+      content: "I could not find missing.ts.",
+      status: "done",
+    });
+  });
+
+  test("halts with repeatedErrors on three consecutive identical failing tool calls", async () => {
+    const { controller, state, sent, saved } = await scripted(
+      [
+        { content: readCall("missing.ts") },
+        { content: readCall("missing.ts") },
+        { content: readCall("missing.ts") },
+        { content: "never sent" },
+      ],
+      missingRunner(),
+    );
+    await controller.send("go");
+
+    expect(sent()).toHaveLength(3);
+    expect(state().entries.at(-2)).toMatchObject({
+      role: "assistant",
+      status: "halted",
+      haltReason: "repeatedErrors",
+    });
+    expect(state().entries.at(-1)).toMatchObject({ role: "tool", name: "read_file", status: "error" });
+    expect((state().entries.at(-1) as ChatEntry & { role: "tool" }).text).not.toContain(REPEATED_ERROR_NUDGE);
+    expect(isReplying(state())).toBe(false);
+    await settledSave(saved, 7);
+    expect(saved()?.entries.at(-2)).toMatchObject({ status: "halted", haltReason: "repeatedErrors" });
+  });
+
+  test("an ok tool step resets the repeated-error streak", async () => {
+    const { controller, state, sent } = await scripted(
+      [
+        { content: readCall("missing.ts") },
+        { content: readCall("missing.ts") },
+        { content: readCall("a.ts") },
+        { content: readCall("missing.ts") },
+        { content: readCall("missing.ts") },
+        { content: "Done." },
+      ],
+      missingRunner(),
+    );
+    await controller.send("go");
+
+    expect(sent()).toHaveLength(6);
+    expect(state().entries.at(-1)).toEqual({ role: "assistant", reasoning: "", content: "Done.", status: "done" });
+  });
+
+  test("does not append the repeated-error nudge when the second failure reaches the step limit", async () => {
+    const { controller, state, sent } = await scripted(
+      [{ content: readCall("missing.ts") }, { content: readCall("missing.ts") }, { content: "never sent" }],
+      missingRunner(),
+      undefined,
+      fixedLimits({ steps: 2 }),
+    );
+    await controller.send("go");
+
+    expect(sent()).toHaveLength(2);
+    expect(state().entries.at(-2)).toMatchObject({ role: "assistant", status: "halted", haltReason: "stepLimit" });
+    expect((state().entries.at(-1) as ChatEntry & { role: "tool" }).text).not.toContain(REPEATED_ERROR_NUDGE);
   });
 
   test("the step limit counts empty answers", async () => {

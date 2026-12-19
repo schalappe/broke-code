@@ -127,6 +127,7 @@
   "ok": "ok",
   "error, {0}": "erreur, {0}",
   "Stopped: the model sent three malformed tool calls in a row.": "Tour de l'agent arrêté : le modèle a envoyé trois appels d'outil malformés d'affilée.",
+  "Stopped: the model repeated the same failing tool call three times in a row.": "Tour de l'agent arrêté : le modèle a répété le même appel d'outil en échec trois fois d'affilée.",
   "Stopped: the agent turn reached its tool step limit.": "Tour de l'agent arrêté : la limite d'étapes d'outil est atteinte.",
   "stopped, no result": "arrêté, sans résultat",
   "no result": "sans résultat",
