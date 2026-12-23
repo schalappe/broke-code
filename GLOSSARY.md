@@ -34,13 +34,15 @@ under the last reply while no `/compact` summary follows the last user message.
 _Avoid_: regenerate, redo, rerun
 
 **Final answer**:
-The last entry of a conversation when it is a reply that is not a summary, ended `done`, and holds text. While Plan is
+The last entry of a conversation, or the one before it when the **check command** ran on it, when that entry is a
+reply that is not a summary, ended `done`, and holds text. While Plan is
 on, it carries the "Implement in ... mode" button (see **Mode**).
 _Avoid_: last reply, plan entry
 
 **Continue**:
 A new user message, shown as "Continue", that asks the model to carry on from where its last agent turn stopped:
-offered after **Stop**, the step limit, or three malformed calls, never after a context-full stop. It removes nothing.
+offered after **Stop**, the step limit, three malformed calls, or a repeated failing call or read, never after a
+context-full stop. It removes nothing.
 _Avoid_: resume, keep going
 
 **Edit**:
@@ -59,6 +61,14 @@ under one row that says what the steps did ("Read 3 files, changed 1 file, ran 1
 steps; the last reply, and a step after it, stay in view. Each step there has one kind (read, listed, searched, loaded,
 edited, ran, or other); paths count once after a lexical cleanup (`a.ts` and `./a.ts` are one file). The row wraps in a narrow panel.
 _Avoid_: tool use, action, iteration
+
+**Check command**:
+A shell command the user sets for the workspace, such as `bun test`, which an agent turn that wrote a file runs on its
+own once it reaches its final answer, without a click and in the **sandbox**. Each run is a **tool step** named
+`check_command`, though no call asked for it and the model cannot call it. A failure goes back to the model and the
+turn goes on; it runs at most twice per turn, and the chat says so when the turn ends with it still failing. Kept in the
+workspace's storage, never in a setting, so a repository cannot ship one. Off until set.
+_Avoid_: hook, verify command, test command, post-turn command
 
 **Code Mode**:
 The experimental user setting `brokeCode.codeMode`, off by default: a send offers the `run_script` tool, so the model
@@ -92,8 +102,24 @@ _Avoid_: plan (that is the answer in Plan **mode**), todo list, checklist
 The user's Accept (Run, for a command) or Reject of a tool call that changes the workspace or runs a command, given in
 the chat while the agent turn waits; a rejection, with its optional reason, goes back to the model as the call's
 result. A write shows its line counts and Show change, which brings its diff back. The Command Palette offers the same
-decisions; in the panel, ⌘Enter accepts or runs and ⌘Backspace rejects. The mode can approve writes without asking, and, in Full access, commands too, run in the sandbox.
+decisions; in the panel, ⌘Enter accepts or runs and ⌘Backspace rejects. The mode can approve writes without asking, and, in Full access, commands too, run in the sandbox. "Always run"
+approves one command now and from then on (**always-run command**).
 _Avoid_: confirmation, permission, consent
+
+**Always-run command**:
+A command the user chose "Always run" for: its exact text and the folder it runs in, remembered for the workspace. In
+Ask and Auto-edit it runs without asking, in the **sandbox**, the clicked run included; any other text or folder asks,
+and so does one a **denied command** matches. "Manage always-run commands" in the Command Palette removes it.
+_Avoid_: allowlist, trusted command, whitelisted command
+
+**Error report**:
+The errors VS Code reports for a file after `write_file` or `edit_file` changed it, added to the call's result: those
+new since the change, one line each, and how many were already there. When the errors from before the change are not
+known, it lists the file's errors without calling any new. TypeScript and JavaScript files are checked on demand; for
+the others it depends on the language's extension, and some, such as JSON's, report only for files open in a tab. Left
+out when it has no error to list or VS Code reports nothing in time, so its absence never means that the file is clean.
+A script's writes get none.
+_Avoid_: diagnostics check, lint feedback, problems (that is `@problems`)
 
 **Question**:
 One question the model asks the user inside an agent turn with the `ask_user` tool, when only the user can settle a
@@ -124,21 +150,33 @@ What an agent turn may do, shown and picked in the message box: **Ask** waits fo
 and refuses a **denied command**; **Plan** offers the tools that change nothing (the read tools and `ask_user`, the **question**), so the model answers
 with a plan and nothing is written or run. Ask, Auto-edit, and Full access are the user setting `brokeCode.mode`, so they apply to every
 window; Plan is kept per workspace and wins over the setting while on. A turn reads Plan when it starts. Commands wait
-for Run in Ask and Auto-edit. Under a plan's **final answer**, "Implement in <mode> mode" leaves Plan for the mode the setting holds, without writing the setting, and sends "Implement the plan
+for Run in Ask and Auto-edit, but for an **always-run command**. Under a plan's **final answer**, "Implement in <mode> mode" leaves Plan for the mode the setting holds, without writing the setting, and sends "Implement the plan
 above."
 _Avoid_: agent mode, approval mode, permission mode
 
 **Sandbox**:
-The macOS `sandbox-exec` profile a command runs in when Full access runs it without a click: every write outside the
+The macOS `sandbox-exec` profile a command runs in when it runs without a click, in Full access, as an **always-run
+command**, or as the **check command** in any mode, and at the click on "Always run": every write outside the
 workspace folders, the temporary folders, and the cache folders fails with "Operation not permitted"; reads and the
 network stay open. A command the user clicked Run on never runs in it.
 _Avoid_: jail, container
 
 **Denied command**:
-An entry Full access refuses a command for, without running it: a built-in one (`sudo`, `git push --force`, ...) or one
+An entry Full access refuses a command for, and any mode the **check command**, without running it: a built-in one (`sudo`, `git push --force`, ...) or one
 of the user setting `brokeCode.deniedCommands`. It catches a known risky command early and is never the guard, since a
-command can be spelled to slip past it; the sandbox is.
+command can be spelled to slip past it; the sandbox is. In Ask and Auto-edit, a command it matches waits for Run and
+can never be an **always-run command**.
 _Avoid_: blocklist, blacklist, forbidden command
+
+**Command output folder**:
+The window's private temporary folder that holds what a command wrote when its result shows only the start and the end.
+The read tools may read it, the write tools may not, and it is removed when the window closes.
+_Avoid_: log folder, output cache
+
+**Result budget**:
+The most characters one tool result may hold: a fifth of the model's context at the model's characters per token. The
+2,000-line and byte caps still apply. A mention, a loaded skill, and the result of an **inner call** have none.
+_Avoid_: result cap, output limit
 
 **Queued message**:
 A message the user sends while a reply is in flight (an agent turn or a summary). It waits, under the message box,

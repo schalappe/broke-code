@@ -9,9 +9,12 @@ import type { HaltReason } from "./protocol";
 import { describeProviderError, type ProviderError } from "./providerError";
 import { describeEmptySummary, describeHalt } from "./turnEndText";
 
-/** How a turn ended, for the ends that are reported; a turn that ends `stopped` reports nothing. */
+/**
+ * How a turn ended, for the ends that are reported; a turn that ends `stopped` reports nothing. `checkFailed`: the turn
+ * gave its answer, but its last check command failed or did not run.
+ */
 export type TurnEnd =
-  | { status: "done" }
+  | { status: "done"; checkFailed?: true }
   | { status: "failed"; error: ProviderError }
   | { status: "halted"; reason: HaltReason };
 
@@ -95,6 +98,10 @@ function describeTurnEvent(event: TurnEvent, l10n: Translator): Notification {
   }
   switch (event.status) {
     case "done":
+      if (event.checkFailed) {
+        const message = l10n.t("broke-code finished its turn, but the check command did not pass.");
+        return { severity: "warning", message, button };
+      }
       if (!event.summary) return { severity: "information", message: l10n.t("broke-code finished its turn."), button };
       if (event.empty) return { severity: "warning", message: describeEmptySummary(l10n), button };
       return { severity: "information", message: l10n.t("broke-code summarized the conversation."), button };

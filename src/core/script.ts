@@ -14,9 +14,10 @@ import { access } from "node:fs/promises";
 import { SANDBOX_EXEC } from "./fullAccess";
 import { StepCount } from "./limits";
 import { MAX_MENTION_LINES, truncationNotice } from "./mentions";
+import { firstLines, fitResult, withoutBreak } from "./resultBudget";
 import type { ToolSpec } from "./toolCalls";
 import { excerpt, stopped, type ToolCall, type ToolResult } from "./tools";
-import { truncateLines } from "./workspaceFiles";
+import { cutLineRange } from "./workspaceFiles";
 
 const TOOL = "run_script";
 
@@ -361,12 +362,14 @@ export function scriptLaunch(
  * missing or cannot apply the profile, the result is an `error` naming the cause, and the script never runs outside
  * the sandbox. An abort of `signal` kills the child and gives the stopped error; so do the limits (the step limit and
  * `MAX_QUEUED_ARGUMENT_CHARS` refuse the call instead) and a protocol error, each with its own message.
+ * `budget`: the most characters the result may hold (`ToolContext.resultBudget`), what the script printed cut to fit.
  */
 export async function runScript(
   code: string,
   inner: InnerCalls,
   signal: AbortSignal,
   env: ScriptEnv,
+  budget = Number.POSITIVE_INFINITY,
 ): Promise<ToolResult> {
   if (signal.aborted) return stopped(TOOL);
   if (code.trim() === "") return { status: "error", text: `${TOOL}: the code is empty.` };
@@ -383,7 +386,7 @@ export async function runScript(
   }
   if (signal.aborted) return stopped(TOOL);
   const callable = inner.tools.filter((tool) => !NOT_CALLABLE.includes(tool.name));
-  return runChild(code, callable, inner, signal, env);
+  return runChild(code, callable, inner, signal, env, budget);
 }
 
 /**
@@ -437,6 +440,7 @@ function runChild(
   inner: InnerCalls,
   signal: AbortSignal,
   env: ScriptEnv,
+  budget: number,
 ): Promise<ToolResult> {
   const blocked = inner.blocked ?? {};
   return new Promise((resolve) => {
@@ -504,6 +508,7 @@ function runChild(
           stderr,
           runMs,
           cpuSeconds: env.cpuSeconds ?? SCRIPT_CPU_SECONDS,
+          budget,
         }),
       );
     };
@@ -711,6 +716,7 @@ function scriptResult(run: {
   stderr: string;
   runMs: number;
   cpuSeconds: number;
+  budget: number;
 }): ToolResult {
   const { ending, done, exit } = run;
   if (ending?.kind === "stopped") return stopped(TOOL);
@@ -722,7 +728,7 @@ function scriptResult(run: {
   if (ending?.kind === "killed") {
     return { status: "error", text: `${TOOL}: the script was stopped, since ${ending.detail}.` };
   }
-  if (done !== undefined) return doneResult(done);
+  if (done !== undefined) return doneResult(done, run.budget);
   if (run.startFailure !== undefined) {
     return { status: "error", text: `${TOOL}: the script runtime could not start (${run.startFailure}).` };
   }
@@ -732,14 +738,34 @@ function scriptResult(run: {
 /**
  * The result of the child's done frame, the one place its limits hold, since the child is untrusted and writes the
  * frame itself: an output over `MAX_SCRIPT_OUTPUT` characters is cut to its first `MAX_SCRIPT_OUTPUT` and ends the
- * script on `OUTPUT_OVERFLOW`, as the child cuts and ends it; the output is then cut to its first 2,000 lines with the usual notice; the error is cut to
- * `MAX_ERROR_CHARS`, ending with `…`.
+ * script on `OUTPUT_OVERFLOW`, as the child cuts and ends it; the output is then cut to its first 2,000 lines, fewer when the result would pass `budget`,
+ * with the usual notice, or to the start of a first line that alone passes it, the notice then giving that line's
+ * length; the error is cut to `MAX_ERROR_CHARS`, ending with `…`.
  */
-function doneResult(done: Done): ToolResult {
+function doneResult(done: Done, budget: number): ToolResult {
   const overflowed = done.output.length > MAX_SCRIPT_OUTPUT;
-  const cut = truncateLines(overflowed ? done.output.slice(0, MAX_SCRIPT_OUTPUT) : done.output, MAX_MENTION_LINES);
-  const output = cut.omitted > 0 ? `${cut.text}\n${truncationNotice(cut.omitted)}` : cut.text;
+  const printed = overflowed ? done.output.slice(0, MAX_SCRIPT_OUTPUT) : done.output;
+  // [>]: The lines keep their breaks: `firstLines` splits them again, and a blank last line without its own is lost.
+  const cut = cutLineRange(printed, 1, Number.POSITIVE_INFINITY, MAX_MENTION_LINES);
   const error = overflowed ? OUTPUT_OVERFLOW : done.error;
+  return fitResult(budget, (room) => {
+    const kept = firstLines(cut.text, room);
+    const output = printedText(kept, cut.omitted + cut.last - kept.lines);
+    return { result: endedResult(output, error), shown: kept.text.length };
+  });
+}
+
+/** The lines `kept` of what a script printed, then the notice of what was cut; `omitted`: the lines not shown. */
+function printedText(kept: ReturnType<typeof firstLines>, omitted: number): string {
+  if (kept.partOf !== undefined) {
+    const more = omitted > 0 ? `; ${omitted} more lines not shown` : "";
+    return `${kept.text}\n[truncated: line 1 is cut after ${kept.text.length} of its ${kept.partOf} characters${more}]`;
+  }
+  return omitted > 0 ? `${withoutBreak(kept.text)}\n${truncationNotice(omitted)}` : kept.text;
+}
+
+/** The result of a script that ended by itself: its `output`, then the `error` it stopped on, if any. */
+function endedResult(output: string, error: string | undefined): ToolResult {
   if (error === undefined) return { status: "ok", text: output === "" ? NO_OUTPUT : output };
   const shown = error.length > MAX_ERROR_CHARS ? `${error.slice(0, MAX_ERROR_CHARS)}…` : error;
   const line = `${TOOL}: the script stopped on an error: ${shown}`;
