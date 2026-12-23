@@ -486,6 +486,9 @@ The agent turn ends when the model answers with text and no tool call. It also e
 
 - you click **Stop**, at any step;
 - the model writes three malformed tool calls in a row, and a message says so;
+- the same tool call fails three times with nothing but successful reads between the failures, or the same tool fails
+  three times in a row with the same error, and a message says so;
+- the model repeats the same read five times in a row and gets the same result each time, and a message says so;
 - the turn reaches 50 tool steps (or the limit you set), and a message says the turn reached the step limit;
 - the next request would fill the model's context even with its older tool results left out (below), and a message
   asks you to start a new chat.
@@ -574,7 +577,8 @@ The setting may change or be removed in a later version.
 ### Retry or continue a turn
 
 Once no reply is in flight, the chat shows **Retry** under the last reply of the conversation. It also shows
-**Continue** when you stopped the turn with **Stop**, or when the turn reached the step limit or three malformed calls.
+**Continue** when you stopped the turn with **Stop**, or when the turn reached the step limit, three malformed calls,
+or a repeated failing call or read.
 Both buttons are disabled while **Send** would not act, for example with no model, or while a mode change or an undo
 runs.
 

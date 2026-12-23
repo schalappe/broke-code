@@ -24,12 +24,13 @@ export type ModelsState =
 export type ReplyStatus = "waiting" | "streaming" | "done" | "stopped" | "failed" | "halted";
 
 /**
- * `malformedCalls`: three malformed calls in a row. `repeatedErrors`: three consecutive matching failing tool calls.
+ * `malformedCalls`: three malformed calls in a row. `repeatedErrors`: three matching failing tool calls, with at most
+ * reads between them. `repeatedReads`: five identical reads in a row, with the same result.
  * `stepLimit`: the turn reached its tool step limit. `contextFull`: the next request's estimate left less than one
  * eighth of the model's context for the reply, even with every older tool result that may go left out, so it was not
  * sent.
  */
-export type HaltReason = "malformedCalls" | "repeatedErrors" | "stepLimit" | "contextFull";
+export type HaltReason = "malformedCalls" | "repeatedErrors" | "repeatedReads" | "stepLimit" | "contextFull";
 
 /** The body tool call a reply's answer holds: tool name, raw argument values, and where its block sits in `content`. */
 export type ReplyCall = { name: string; args: Record<string, string>; start: number; end: number };

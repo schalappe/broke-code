@@ -355,8 +355,8 @@ least, so a long queue never pushes a waiting decision out of view.
   "Conversation not summarized" when it failed, stopped, halted, or came back empty. A summary is never folded, and the
   turn before it folds by the usual rule.
 - The turn's actions (`.turn-actions`): one row of secondary buttons after how the turn ended, wrapping when narrow:
-  under the last turn's reply, Retry (after "Implement in ... mode", below, when it shows), then Continue when the turn was stopped or halted on the step limit or on
-  malformed calls, both disabled when Send would not act; then, while Plan is on and the conversation ends on its
+  under the last turn's reply, Retry (after "Implement in ... mode", below, when it shows), then Continue when the turn was stopped or halted on anything but a
+  full context, both disabled when Send would not act; then, while Plan is on and the conversation ends on its
   final answer, "Implement in Ask mode" or "Implement in Auto-edit mode" leads the row, before Retry, in weight 600
   (`.next-step`), since carrying the plan out is the step the user came for, named after the mode the setting holds
   and disabled like Retry (secondary still: only the decision block has a primary button); then, under the last reply of

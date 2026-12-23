@@ -30,10 +30,10 @@ import {
 } from "./chatController";
 import { CodeModeSwitch } from "./codeMode";
 import { RUN_COMMAND_TOOL } from "./commands";
-import { type ConversationRecord, newConversationId, serializeSummary } from "./conversation";
+import { type ConversationRecord, newConversationId, parseConversation, serializeSummary } from "./conversation";
 import { type MemoryFiles, memoryFiles } from "./conversationFixture";
 import { ConversationStore } from "./conversationStore";
-import { REPEATED_ERROR_NUDGE } from "./failureLoop";
+import { REPEATED_ERROR_NUDGE, REPEATED_READ_NUDGE } from "./failureLoop";
 import { INNER_STEP_CHARS, SUMMARY_REQUEST } from "./history";
 import { unrevertedEffects } from "./lastTurn";
 import { estimateTokens, parseLimits } from "./limits";
@@ -2378,22 +2378,105 @@ describe("ChatController agent turn", () => {
     expect(saved()?.entries.at(-2)).toMatchObject({ status: "halted", haltReason: "repeatedErrors" });
   });
 
-  test("an ok tool step resets the repeated-error streak", async () => {
+  const loopEditCall = (old: string) => `<edit_file>\n<path>a.ts</path>\n<old>${old}</old>\n<new>y</new>\n</edit_file>`;
+
+  /** Runner whose edits apply only to the passage `present`, and whose reads always give the same text. */
+  const editRunner = (): ToolRunner => ({
+    tools: [...READ_TOOLS, ...WRITE_TOOLS],
+    run: async ({ name, args }) =>
+      name === "edit_file" && args.old !== "present"
+        ? { status: "error", text: "edit_file: a.ts: old not found" }
+        : { status: "ok", text: `result of ${name}` },
+  });
+
+  test("an ok write resets the repeated-error streak", async () => {
     const { controller, state, sent } = await scripted(
       [
-        { content: readCall("missing.ts") },
-        { content: readCall("missing.ts") },
-        { content: readCall("a.ts") },
-        { content: readCall("missing.ts") },
-        { content: readCall("missing.ts") },
+        { content: loopEditCall("gone") },
+        { content: loopEditCall("gone") },
+        { content: loopEditCall("present") },
+        { content: loopEditCall("gone") },
+        { content: loopEditCall("gone") },
         { content: "Done." },
       ],
-      missingRunner(),
+      editRunner(),
     );
     await controller.send("go");
 
     expect(sent()).toHaveLength(6);
     expect(state().entries.at(-1)).toEqual({ role: "assistant", reasoning: "", content: "Done.", status: "done" });
+  });
+
+  test("the same failing edit halts the turn on its third failure, reads between them or not", async () => {
+    const { controller, state, sent } = await scripted(
+      [
+        { content: loopEditCall("gone") },
+        { content: readCall("a.ts") },
+        { content: loopEditCall("gone") },
+        { content: readCall("a.ts") },
+        { content: loopEditCall("gone") },
+        { content: "never sent" },
+      ],
+      editRunner(),
+    );
+    await controller.send("go");
+
+    expect(sent()).toHaveLength(5);
+    expect(sent()[3]!.messages.at(-1)?.content).toContain(REPEATED_ERROR_NUDGE);
+    expect(state().entries.at(-2)).toMatchObject({ status: "halted", haltReason: "repeatedErrors" });
+    expect(state().entries.at(-1)).toMatchObject({ role: "tool", name: "edit_file", status: "error" });
+  });
+
+  test("an edit corrected after each read goes on, though the error text is the same", async () => {
+    const { controller, state, sent } = await scripted(
+      [
+        { content: loopEditCall("first") },
+        { content: readCall("a.ts") },
+        { content: loopEditCall("second") },
+        { content: readCall("a.ts") },
+        { content: loopEditCall("third") },
+        { content: readCall("a.ts") },
+        { content: loopEditCall("present") },
+        { content: "Done." },
+      ],
+      editRunner(),
+    );
+    await controller.send("go");
+
+    expect(sent()).toHaveLength(8);
+    expect(JSON.stringify(sent().at(-1))).not.toContain(REPEATED_ERROR_NUDGE);
+    expect(state().entries.at(-1)).toEqual({ role: "assistant", reasoning: "", content: "Done.", status: "done" });
+  });
+
+  test("notes the third identical read and halts with repeatedReads on the fifth, saved and read back", async () => {
+    const { controller, state, sent, saved } = await scripted([
+      ...Array.from({ length: 5 }, () => ({ content: readCall("a.ts") })),
+      { content: "never sent" },
+    ]);
+    await controller.send("go");
+
+    expect(sent()).toHaveLength(5);
+    const texts = state().entries.flatMap((entry) => (entry.role === "tool" ? [entry.text] : []));
+    expect(texts).toEqual(["read a.ts", "read a.ts", `read a.ts\n\n${REPEATED_READ_NUDGE}`, "read a.ts", "read a.ts"]);
+    expect(sent()[3]!.messages.at(-1)?.content).toContain(REPEATED_READ_NUDGE);
+    expect(state().entries.at(-2)).toMatchObject({ status: "halted", haltReason: "repeatedReads" });
+    expect(isReplying(state())).toBe(false);
+    await settledSave(saved, 11);
+    const loaded = parseConversation(JSON.stringify(saved()));
+    expect(loaded.ok && loaded.record.entries.at(-2)).toMatchObject({ status: "halted", haltReason: "repeatedReads" });
+  });
+
+  test("does not append the repeated-read note when the third read reaches the step limit", async () => {
+    const { controller, state } = await scripted(
+      Array.from({ length: 4 }, () => ({ content: readCall("a.ts") })),
+      okRunner().runner,
+      undefined,
+      fixedLimits({ steps: 3 }),
+    );
+    await controller.send("go");
+
+    expect(state().entries.at(-2)).toMatchObject({ status: "halted", haltReason: "stepLimit" });
+    expect(state().entries.at(-1)).toMatchObject({ role: "tool", text: "read a.ts" });
   });
 
   test("does not append the repeated-error nudge when the second failure reaches the step limit", async () => {
@@ -4568,6 +4651,22 @@ describe("ChatController agent turn", () => {
       expect(sent()).toHaveLength(4);
       expect(state().entries.filter((entry) => entry.role === "tool")).toHaveLength(3);
       expect(state().entries.at(-2)).toMatchObject({ status: "halted", haltReason: "stepLimit" });
+    });
+
+    test("the same read made again after each summary replaced its result never counts as a repeated read", async () => {
+      const { controller, state, sent } = await scripted(
+        [
+          ...Array.from({ length: 5 }, () => [{ content: readCall("big.ts") }, { content: "S." }]).flat(),
+          { content: "Done." },
+        ],
+        bigRunner().runner,
+        undefined,
+        on(),
+      );
+      await controller.send("go");
+      expect(sent()).toHaveLength(11);
+      expect(state().entries.at(-1)).toMatchObject({ content: "Done.", status: "done" });
+      expect(JSON.stringify(state().entries)).not.toContain(REPEATED_READ_NUDGE);
     });
 
     test("still over the threshold after the summary, the reply ends contextFull with no second summary", async () => {
