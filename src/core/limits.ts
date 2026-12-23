@@ -26,8 +26,8 @@ export const DEFAULT_MAX_TOOL_STEPS = 50;
  * one step, whoever makes it (a reply's call, Plan's refused call, or malformed call; a `run_script` call; each call
  * its script makes). `take` counts one step and returns true, or, once the count has reached `limit`, counts nothing
  * and returns false. A reply's call takes its step before it runs, so a script's calls count after the script's own,
- * against what is left; the script host takes a step for each call it admits, before the call queues, and refuses the
- * call when none is left. The turn halts on `stepLimit` once the count is `reached`, after the step that reached it.
+ * against what is left; a later read of a run takes its own once it has run, only when it leaves a step; the script
+ * host takes a step for each call it admits, before the call queues, and refuses the call when none is left. The turn halts on `stepLimit` once the count is `reached`, after the step that reached it.
  * Every per-turn bound of a script's calls (their steps, the files the undo record keeps) is this limit.
  */
 export class StepCount {

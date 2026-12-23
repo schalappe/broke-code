@@ -131,6 +131,11 @@ This file describes `bun run eval`: what it runs, its sandbox, its scenarios, it
     to reply with the number. A script's own output never counts, since a script can print 766 without reading a file.
     The measured results below were judged under the first rule, a pass when the answer holds 766 (a step holding 766,
     the script's output included, also counted), and were not replayed.
+    - A run of reads in one reply (ADR 0001, amendment of 2026-12-23), 10 runs on `qwen3.8:27b` on 2026-12-23, Ollama
+      0.40.25: 12.0 replies per run in 59 min 48 s on ac69bca without it, 5.4 replies in 21 min 18 s on 966dbd8 with it.
+      Every answer held 766 on both sides, and every run was judged `wrongAnswer` for also giving the addends or the
+      breakdown per depot (the strictness above), so the verdict, 0/10 on both, says nothing of the change. `gemma4` and
+      the other scenarios were not run (maintainer decision).
 
   `rename` and `gather` measure Code Mode (below): each takes several related calls, one per file. Both
   reject every command, so a shell command cannot stand in and a run compares direct calls with one script, and both
@@ -199,6 +204,11 @@ request are those without the task list. The verdicts are the same with and with
 No run was made with `--task-list`, so nothing is known yet of its effect on the bench's models. The scenarios to
 compare first are `rename` and `gather`, the ones of many steps, whose limit of 30 steps also counts each update. The
 report's mean number of replies per run shows the cost.
+
+  Not measured yet: a run of reads in one reply (ADR 0001, 2026-12-23). Every result in this file predates it and its
+  system prompt rule. To measure it, run `bun run eval` (every scenario on both models), then
+  `bun run eval --scenario gather`, where fewer replies per run are expected. A reply may then hold several steps, so
+  replies per run still counts requests, not tool calls.
 
 ## Code Mode (`--code-mode`)
 

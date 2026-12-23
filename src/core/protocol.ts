@@ -104,7 +104,8 @@ export type ChatEntry =
   /**
    * `reasoning`: text the model writes before its answer, shown collapsed, never sent back. `content`: the whole
    * answer, its call block included, so the history resends exactly what the model wrote; the chat hides the block by
-   * `call`'s range. `malformedCall`: where the block of a call that could not be read sits in `content`, which keeps
+   * `call`'s range. `call`: the call run, or the first of a run of reads (`followingReads`), its range then spanning
+   * every read that has a step. `malformedCall`: where the block of a call that could not be read sits in `content`, which keeps
    * it, so the chat shows it as written, in the editor font; absent for a forged result, an empty answer, and a record
    * saved before it was kept. `haltReason`: set exactly when `status` is `halted`. `summary`: the reply to `/compact`, a
    * summary of the conversation before it; once it ends `done` with text, the history sent starts at it (`historyStart`).
@@ -315,9 +316,9 @@ export type ChatState = {
   storageProblem: StorageProblem | undefined;
   /** Usage of the conversation shown under the current settings; recomputed at each update. */
   context: ContextUsage;
-  /** The approval request the reply in flight waits on; at most one, since one call runs per reply. */
+  /** The approval request the reply in flight waits on; at most one, since a call that asks runs alone in its reply. */
   approval?: PendingApproval;
-  /** The question the reply in flight waits on; never beside `approval`, since one call runs per reply. */
+  /** The question the reply in flight waits on; never beside `approval`, for the same reason. */
   question?: PendingQuestion;
   /**
    * The current task list of the conversation shown (`currentTaskList`), derived from its entries; absent without one,
@@ -342,6 +343,12 @@ export type ChatState = {
    * step entries alone.
    */
   scriptSteps?: (ChatEntry & { role: "tool" })[];
+  /**
+   * The run of reads in flight, from its second read on, while its reply is the last entry; absent otherwise. `steps`:
+   * the reads completed, in call order, which join `entries` after that reply in the update that ends the run (its last
+   * read, Stop, or a halt). `call`: the read running now, which the reply's own `call`, the run's first, does not name.
+   */
+  readRun?: { steps: (ChatEntry & { role: "tool" })[]; call: Pick<ReplyCall, "name" | "args"> };
   /**
    * `plan` while Plan is on in this workspace, else the mode the setting holds; never the one last picked: a failed
    * write leaves it as it was.

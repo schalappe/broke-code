@@ -4781,6 +4781,54 @@ describe("live region", () => {
   });
 });
 
+describe("a reply with three reads", () => {
+  const block = (path: string) => `<read_file>\n<path>${path}</path>\n</read_file>`;
+  const paths = ["a.ts", "b.ts", "c.ts"];
+  const reply = (status: Reply["status"], count: number): ChatEntry => {
+    const content = `Reading.\n${paths.slice(0, count).map(block).join("\n")}`;
+    const call = { name: "read_file", args: { path: "a.ts" }, start: 9, end: content.length };
+    return { role: "assistant", reasoning: "", content, status, call };
+  };
+  const steps = paths.map((path): ChatEntry & { role: "tool" } => ({
+    role: "tool",
+    name: "read_file",
+    args: { path },
+    status: "ok",
+    text: path,
+  }));
+  const user: ChatEntry = { role: "user", content: "Go", mentions: [] };
+  const render = (extra: Partial<ChatState>) =>
+    renderToStaticMarkup(<App state={stateWith(true, extra)} language="en" />);
+  const count = (html: string, part: string) => html.split(part).length - 1;
+
+  test("shows the narration without the call blocks, then one row per read inside the reply", () => {
+    const next: ChatEntry = { role: "assistant", reasoning: "", content: "", status: "waiting" };
+    const html = render({ entries: [user, reply("done", 3), ...steps, next] });
+    expect(html).toContain("Reading.");
+    expect(html).not.toContain("&lt;read_file&gt;");
+    for (const path of paths) expect(count(html, `class="step-arg">${path}<`)).toBe(1);
+    expect(count(html, 'class="message assistant"')).toBe(2);
+  });
+
+  test("live: the completed reads, then the one running", () => {
+    const call = { name: "read_file", args: { path: "c.ts" } };
+    const html = render({
+      entries: [user, reply("streaming", 2)],
+      readRun: { steps: steps.slice(0, 2), call },
+      callRunning: true,
+    });
+    const at = ["a.ts<", "b.ts<", "c.ts<", "running…"].map((part) => html.indexOf(part));
+    expect(at.every((index) => index !== -1)).toBe(true);
+    expect([...at].sort((x, y) => x - y)).toEqual(at);
+    expect(count(html, "running…")).toBe(1);
+  });
+
+  test("folded, each read counts as a step", () => {
+    const done: ChatEntry = { role: "assistant", reasoning: "", content: "Done.", status: "done" };
+    expect(render({ entries: [user, reply("done", 3), ...steps, done] })).toContain("Read 3 files");
+  });
+});
+
 describe("a script's tool group", () => {
   const code = "const a = await read_file({ path: 'a.ts' });\nawait edit_file({ path: 'a.ts', old: 'x', new: 'y' });";
   const content = `Renaming.\n<run_script>\n<code>\n${code}\n</code>\n</run_script>`;

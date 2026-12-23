@@ -56,7 +56,7 @@ This file says which file holds which responsibility. Update it when a module ga
   completed inner steps it projects into `ChatState.scriptSteps` and each save, and `runInnerCall`, an inner call run
   and recorded as a direct one, awaited to its end even once aborted, which keeps the step of a write that landed
   after its script's end and changes nothing after Stop, its step bounded to its trace (`innerStepTrace`) as `runCall`
-  builds it), the line
+  builds it; and `runFollowingReads`, the reads after the first of a run, shown live in `ChatState.readRun`), the line
   counts of a change (`lineDiff.ts`: `lineDiffCount`, a minimal line diff within `LINE_DIFF_WORK_LIMIT`), the
   "Changed files" diffs (`turnDiffs.ts`: `TurnDiffs`, the `ChangeDiffHost` over a `TurnDiffEditor` port, with the
   left sides' text, the existence check, the error wording, an open cancelled when its file is closed meanwhile;
@@ -109,15 +109,15 @@ This file says which file holds which responsibility. Update it when a module ga
   filtering, the index exclusions; the `/` token at the start of the message, `BUILT_IN_COMMANDS`, `builtInCommand`, the built-in
   command a message runs, which the composer runs and the controller never queues, the slash command filter), the menu's file index (`fileIndex.ts`: one scan shared until a file
   changes, behind a scan port), the request history (`history.ts`: `toHistory`, the history a request sends, native when its budget holds `tools` (a call and its `tool` result, unique ids, a result written for a call with none) and native calls as body text otherwise, a reply's tool group (`toolGroup`,
-  `groupOwner`, which the webview renders too) as one step, the script's result with its undo lines or the result it
+  `groupOwner`, which the webview renders too, with `laterReads`, the other steps of a run of reads) as one step, the script's result with its undo lines or the result it
   writes for a stopped script, never a step a script made, the
   oldest tool results left out when it would fill the context; `historyStart`, the last `done` summary it starts at,
   which the webview reads for the "no longer sent" mark; `isAutomaticSummary`, a summary the turn ran itself, told by
   the reply after it, and `sentEntries`, the entries the history sends, the message an automatic summary quotes
   included; `summaryHistory` and `SUMMARY_REQUEST`, the summary request's
   history; `resultLineCount`, the step row's line count, and `stepResultLines`, which reads the whole count from a cut
-  inner step; and `innerStepTrace`, the trace an inner step keeps: its `NAME_ARGUMENTS` whole up to `NAME_ARGUMENT_CHARS` each, the rest within `INNER_STEP_CHARS`), the body tool call parser (`toolCalls.ts`: `ToolSpec`, the first call-shaped block, `CALL_WRAPPERS`, a forged
-  result before the call, `replyCut`, the stream's cut, malformed-call messages, `exampleCall`, the example call the prompt and those messages show; for native calls, `toolDefinitions`, `readNativeCall`, `toolTagName`, and `bodyCallBlock`), the system prompt composer (`systemPrompt.ts`: role, the Plan paragraph, call format, rules, tools (a native request: neither format nor tool list, and its own rules),
+  inner step; and `innerStepTrace`, the trace an inner step keeps: its `NAME_ARGUMENTS` whole up to `NAME_ARGUMENT_CHARS` each, the rest within `INNER_STEP_CHARS`), the body tool call parser (`toolCalls.ts`: `ToolSpec`, the first call-shaped block, `followingReads`, the rest of a run of reads, `CALL_WRAPPERS`, a forged
+  result before the call, `replyCut`, the stream's cut, malformed-call messages, `exampleCall`, the example call the prompt and those messages show; for native calls, `toolDefinitions`, `readNativeCall`, `toolTagName`, and `bodyCallBlock`), the error a read of a run gets when its result would fill the context (`readRun.ts`), the system prompt composer (`systemPrompt.ts`: role, the Plan paragraph, call format, rules, tools (a native request: neither format nor tool list, and its own rules),
   skills, instruction files; `composeSummaryPrompt`, the summary request's own prompt; `offeredTools`, the tools a send
   offers, and `PLAN_BLOCKED_TOOLS`), the turn limits (`limits.ts`: `brokeCode.maxToolSteps`, `brokeCode.contextSizes`, and `brokeCode.autoCompact` parsing,
   `userLimits`, their user values only, `StepCount`, the one step count of a turn, which direct calls and a script's

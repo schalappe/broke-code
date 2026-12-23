@@ -5,11 +5,18 @@ This file specifies the agent loop: the body tool calls, the tools, the approval
 ## Body tool calls
 
 - Tool calls are XML tags in the reply text, with argument values written raw. Starting parsing rules: one
-  call per reply, calls inside code fences are ignored, a malformed call goes back to the model as a precise
+  call per reply, or a run of reads (below), calls inside code fences are ignored, a malformed call goes back to the model as a precise
   error, three malformed calls in a row stop the agent turn, and a reply with text but no call is the final answer. An
   empty reply (no text once trimmed, reasoning excluded) is no final answer: it is handled as a malformed call
   (maintainer decision, ADR 0001). Change these rules only on evidence from the eval (local Ollama, or a rented vLLM
   for the employer's models, #58).
+- A run of reads (ADR 0001, 2026-12-23): a reply whose first call is `read_file`, `list_files`, or `search`
+  (`READ_RUN_TOOLS`) runs up to 5 such calls (`MAX_READS_PER_REPLY`), in order, with only whitespace
+  between their blocks: the first starts a line, the next ones may follow on the same line; each may have its own wrapper tag (`followingReads`). The run ends at the first
+  other thing: prose, any other tool, a tool result the model wrote, a malformed call, or a sixth read. What follows
+  is dropped before anything runs, with no message for the model, so a write after reads must be written again once
+  the model has seen the results. A reply that starts with any other tool runs that one call alone. Native tool calls
+  keep one call per reply.
 - A call may sit inside a wrapper tag, `<tool_call>` or `<tool_code>` (`CALL_WRAPPERS`), as Gemma writes on vLLM: a
   wrapper starting a line outside code, whose content starts (after whitespace) with a known tool's opening tag, is
   that call, its block spanning the wrapper when the wrapper's closing tag follows the call after whitespace; the
@@ -309,7 +316,7 @@ choice is read once per send, with the tools; everything after a call is read (t
     decide: no key in the reason field does, Enter included, since a note typed there must never reject by habit. The
     webview's `approve { id }`, `reject { id, reason? }`, `alwaysRun { id }`,
     and `showChange { id }` are validated like the other messages, and a message for a request no longer open is
-    ignored. One request at a time, since one call runs per reply.
+    ignored. One request at a time, since a call that asks runs alone in its reply.
   - A write that goes through keeps its line counts on its tool step (`lines`, an optional field of the entry; the
     record stays at version 2 and is validated on load, ADR 0003): only when the request was accepted, by the user or
     auto-approve, and the step's status is `ok`. Its row then says "ok, +N −M"; a write saved before the field shows
@@ -687,9 +694,12 @@ choice is read once per send, with the tools; everything after a call is read (t
   too. A step still sent gets its own line only. `toHistory`
   (`history.ts`) builds it, and leaves the oldest tool results out of a request that would fill the context (below). After a summary (`/compact`, below), the history starts at it.
 - While a reply streams, a `<tool_result` the model writes after a complete call, or the opening tag of another call (a
-  known tool or a wrapper, starting a line) after it (`replyCut`), cancels the request, and the reply ends `done` at the
+  known tool or a wrapper, starting a line or with only whitespace since that call, or a known tool right after its wrapper) after it (`replyCut`), cancels the request, and the reply ends `done` at the
   end of that call (ADR 0001, 2026-11-10 and 2026-11-12): models forge results of calls that never ran, and Gemma on
-  vLLM once repeated one call for 24 minutes. An opening with no complete call before it stops nothing.
+  vLLM once repeated one call for 24 minutes. An opening with no complete call before it stops nothing. After a run of
+  reads that may go on, neither does an opening that may belong to its next read: that read's own tag, its wrapper, or
+  text inside its argument value still streaming. Anything else, a sixth read included, cuts at the end of the run.
+  Prose alone never cuts: the next opening after it does, or the reply ends on its own.
 - When a reply ends, its answer goes through the parser. Text and no call: the turn ends, unless the check
   command has to run first (above). It then ends when that check passes or never ran (a denied command, no workspace
   folder); a check that failed goes back to the model and the turn goes on, and after two runs the turn ends on the
@@ -705,6 +715,21 @@ choice is read once per send, with the tools; everything after a call is read (t
   planned, written, or run, and no approval opens (ADR 0005). Any other unknown tag stays malformed, and so does a
   tool not offered outside Plan (`load_skill` without a listed skill). The reply stays `streaming` while its
   call runs, and the step and the next reply are appended together, so `isReplying` holds across the whole turn.
+- Each read of a run is its own tool step (`runFollowingReads`): it takes a step of the limit, feeds the failure-loop
+  tracker, and goes back as its own `<tool_result>`, all of them in one `user` message. The reply keeps `call` for the
+  first read, its range spanning every read that has a step, and `content` cut at the end of the last of them: both
+  grow with each step, so after Stop, a halt, or a crash the history holds exactly the calls whose results follow, and
+  the reads not run, or stopped midway, leave no trace. From the second read on, the completed steps and the read
+  running show in `ChatState.readRun`, and the steps are saved after the reply in flight; they join the entries when
+  the run ends. The record stays at version 2.
+- After each read of a run from the second on, the next request is estimated with its result. When it would fill the
+  context (`fillsContext`), although it fitted without it, the step is an `error` instead: `read_file: the result was
+  not returned because it would fill the context. Read a smaller range alone, in a reply with no other call.`, then the
+  calls after it, which do not run, by name (`resultNotReturned`). When that error would fill the context too,
+  the run ends at the step before: the read leaves no step, takes none of the limit, and its block leaves the reply, as
+  if it had not been written. An error is sized with the repeated-error note it may get. When the steps before a read already fill the
+  context, that read and the rest do not run, and the turn goes on as after a single read: a summary or a
+  `contextFull` halt.
 - An agent turn has a Stop button and stops after `brokeCode.maxToolSteps` tool steps (a user setting, `application`
   scope, default 50, at least 1; calls, Plan's refused calls, and malformed calls alike, and each call a `run_script`
   script makes, see Code Mode) as `halted` with reason `stepLimit`. The turn keeps one count (`StepCount`), read once
@@ -722,7 +747,9 @@ choice is read once per send, with the tools; everything after a call is read (t
   still counts as a failure. The same `ok`
   read (tool, arguments, and exact result) repeated with no other step between gets a note (`REPEATED_READ_NUDGE`) on
   the third (when the turn is not already halting on `stepLimit`) and halts the turn with reason `repeatedReads` on the
-  fifth (`MAX_REPEATED_READS`). A later re-read never counts, since the older result may have been left out of the
+  fifth (`MAX_REPEATED_READS`). The reads of one reply that repeat each other get the note but never halt the turn, for
+  errors too, since the model wrote them all before it could see the note; they still count, so a repeat in a later reply halts it
+  once the limit is reached. A later re-read never counts, since the older result may have been left out of the
   request (`KEPT_RECENT_STEPS`, below), an automatic summary starts the count again, since it replaces the results, and
   neither does a repeated `ok` `run_command`, since polling is legitimate. Stop ends the turn at once, during a reply or a tool
   run: the step in flight is dropped, nothing later runs, and the record is saved as it stands. A failed reply ends
@@ -977,7 +1004,8 @@ setting, off by default, and lives in `taskList.ts`.
   that make the estimate fit, rounded up to the next multiple of 4 (`LEFT_OUT_BLOCK`) and capped at the steps that
   may be replaced: the count changes about once every 4 new steps, so the requests in between only add to the prompt
   of the one before and a provider's prompt cache holds. Never replaced: the system prompt, user messages (a `/<name>` skill message included),
-  assistant answers, the last 3 tool steps sent (`KEPT_RECENT_STEPS`), whatever turn they belong to,
+  assistant answers, the last 3 tool steps sent (`KEPT_RECENT_STEPS`), whatever turn they belong to, every step of the
+  latest reply that has any (a run of reads holds up to 5),
   every `load_skill` step, whatever its status (a second load answers "already loaded" without the body), every
   `ask_user` step, whatever its status (the user's decision must stay in front of the model), every undone
   step (a left-out line would tell the model the change stands; the estimate and the usage display count its added
@@ -987,7 +1015,8 @@ setting, off by default, and lives in `taskList.ts`.
   whole, and the loaded skills are still derived from the entries. When the estimate is still over with every eligible
   result replaced, the history goes whole, no request is sent, and the reply that would have carried it ends `halted`
   with reason `contextFull`, saved like the other halts; it is never a `ProviderError`, which means a request was sent.
-  The usage display (`ChatState.context`) counts the request as it would be sent, and its optional `full` says that
+  The usage display (`ChatState.context`) counts the request as it would be sent, the completed reads of a run in
+  flight included, and its optional `full` says that
   estimate still fills the context (`fillsContext`): `halts` when the next turn would end `contextFull` before sending,
   `compacts` when `brokeCode.autoCompact` is on, read from the limits as they are now, and `summaryHalts`, whatever the
   setting, when the summary request (`summaryMessages`, with the instruction files the last send or `/compact` read)

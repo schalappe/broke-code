@@ -70,6 +70,7 @@ import {
 } from "./protocol";
 import type { ProviderSupport } from "./providerSupport";
 import type { ParsedProviders, Provider } from "./providers";
+import { resultNotReturned } from "./readRun";
 import { RecordedChanges, type RecordedFile, type RestoreOutcome } from "./recordedChanges";
 import { reservedMention } from "./reservedMentions";
 import { type InnerCalls, RUN_SCRIPT_TOOL, RUN_SCRIPT_TOOL_WITH_TASKS, type ScriptEnv } from "./script";
@@ -86,7 +87,9 @@ import {
 } from "./systemPrompt";
 import { currentTaskList, taskListText, UPDATE_TASKS_TOOL } from "./taskList";
 import {
+  type BodyCall,
   EMPTY_REPLY,
+  followingReads,
   type ParsedReply,
   parseToolCall,
   readNativeCall,
@@ -354,6 +357,12 @@ type CallSetup = {
  */
 type ScriptRun = { conversation: Conversation; stop: AbortSignal; steps: ToolStep[] };
 
+/**
+ * The run of reads in flight, from its second read on, owned by its turn as a `ScriptRun` is: `steps`, the reads
+ * completed, projected into `ChatState.readRun` and each save after the reply in flight; `call`, the read running.
+ */
+type ReadRun = { conversation: Conversation; steps: ToolStep[]; call: ToolCall };
+
 type UserEntry = ChatEntry & { role: "user" };
 
 /**
@@ -439,8 +448,10 @@ export class ChatController {
   private openDiffs: { turn: Turn; realPath: string }[] = [];
   /** Line counts of each recorded write, computed once per write: a `RecordedFile` is a new object at each write. */
   private readonly lineCounts = new WeakMap<RecordedFile, LineCounts>();
-  /** The script in flight, if any; at most one, since one turn runs at a time and one call per reply. */
+  /** The script in flight, if any; at most one, since one turn runs at a time and a script runs alone in its reply. */
   private script: ScriptRun | undefined;
+  /** The run of reads in flight, if any; never beside `script`. */
+  private readRun: ReadRun | undefined;
 
   private readonly apiKeys: KeyStore;
   private readonly workspaceState: ChoiceStore;
@@ -1145,6 +1156,28 @@ export class ChatController {
       this.emit();
       let malformedInARow = 0;
       let failureLoop = new FailureLoopTracker();
+      /** The replies whose results hold the last repeated-error note and the last repeated-read one. */
+      let errorNoteIn: ChatEntry | undefined;
+      let readNoteIn: ChatEntry | undefined;
+      /**
+       * Judge the step just completed, adding the repeated-error or repeated-read note when due: why the turn halts on
+       * it, if it does. `skipped`: the failure-loop detector leaves the step out.
+       */
+      const haltAfter = (step: ToolStep, skipped = false): HaltReason | undefined => {
+        const loopAction = skipped ? "none" : failureLoop.record(step);
+        if ((loopAction === "nudge" || loopAction === "nudgeRead") && !steps.reached) {
+          const note = loopAction === "nudge" ? REPEATED_ERROR_NUDGE : REPEATED_READ_NUDGE;
+          step.text = step.text === "" ? note : `${step.text}\n\n${note}`;
+          if (loopAction === "nudge") errorNoteIn = run.reply;
+          else readNoteIn = run.reply;
+        }
+        if (malformedInARow >= MAX_MALFORMED_IN_A_ROW) return "malformedCalls";
+        // [>]: Never in the reply that got the note: its reads were all written before the model could see it.
+        if (loopAction === "halt" && errorNoteIn !== run.reply) return "repeatedErrors";
+        if (loopAction === "haltRead" && readNoteIn !== run.reply) return "repeatedReads";
+        // [>]: A script whose calls took the last steps halts here, after its own step, as a direct call would.
+        return steps.reached ? "stepLimit" : undefined;
+      };
       /** This request was already compacted: at most one automatic summary per request. */
       let compacted = false;
       for (;;) {
@@ -1203,6 +1236,7 @@ export class ChatController {
         // [!]: Taken before the call runs, so a script's calls count after the script's own step, against what is
         // left. Never refused here: the turn halts below as soon as the count reaches its limit.
         steps.take();
+        const answer = run.reply.content;
         let step: ChatEntry & { role: "tool" };
         /** The user rejected this call, or one its script made. */
         let rejected = false;
@@ -1218,9 +1252,10 @@ export class ChatController {
           malformedInARow = 0;
         } else if (parsed.kind === "call") {
           const { name, args, start, end } = parsed;
-          // [!]: One call per reply. What follows it never reaches the chat or the history: a model that goes on writes
-          // calls that never run and results it invented, which it would then read back as true.
-          run.reply.content = run.reply.content.slice(0, end);
+          // [!]: What follows the call never reaches the chat or the history: a model that goes on writes calls that
+          // never run and results it invented, which it would then read back as true. The other reads of a run come
+          // back one by one, each with its step (`runFollowingReads`).
+          run.reply.content = answer.slice(0, end);
           // [>]: The reply stays `streaming` while its call runs, so the turn reads as in flight and a crash meanwhile
           // brings it back stopped.
           run.reply.call = { name, args, start, end };
@@ -1263,21 +1298,37 @@ export class ChatController {
           step = { role: "tool", name: parsed.name, args: {}, status: "malformed", text: parsed.message };
           malformedInARow += 1;
         }
+        const completed = [step];
         // [!]: A rejection is the user's decision, not a failure of the call: it is never recorded, and the count starts
         // again. A command the denied list refuses has no approval, so it still counts.
         if (rejected) failureLoop = new FailureLoopTracker();
-        const loopAction = rejected ? "none" : failureLoop.record(step);
-        if ((loopAction === "nudge" || loopAction === "nudgeRead") && !steps.reached) {
-          const note = loopAction === "nudge" ? REPEATED_ERROR_NUDGE : REPEATED_READ_NUDGE;
-          step.text = step.text === "" ? note : `${step.text}\n\n${note}`;
+        let halt = haltAfter(step, rejected);
+        if (parsed.kind === "call" && parsed.following.length > 0 && halt === undefined) {
+          const fits = (reads: readonly ToolStep[]) => {
+            // [!]: The ratio as it is now, which this reply's usage may have lowered, as the next request will read it.
+            const ratio = this.providerSupport.ratio(provider, model);
+            const entries = [...conversation.entries, ...reads];
+            const { messages } = this.requestMessages({ ...conversation, entries }, { ...budget, ratio });
+            return !fillsContext(estimateTokens(messages, ratio, definitions), contextSize);
+          };
+          const ended = await this.runFollowingReads(parsed.following, {
+            answer,
+            reply: run.reply,
+            completed,
+            setup,
+            signal,
+            fits,
+            haltAfter,
+          });
+          if (ended === "stopped") {
+            conversation.entries.push(...completed);
+            return settle("stopped");
+          }
+          halt = ended;
         }
-        conversation.entries.push(step);
-        if (malformedInARow >= MAX_MALFORMED_IN_A_ROW) return settle("halted", "malformedCalls");
-        if (loopAction === "halt") return settle("halted", "repeatedErrors");
-        if (loopAction === "haltRead") return settle("halted", "repeatedReads");
-        // [>]: A script whose calls took the last steps halts here, after its own step, as a direct call would.
-        if (steps.reached) return settle("halted", "stepLimit");
-        // [>]: The step and the next reply land in one update, so the turn never reads as ended between them.
+        conversation.entries.push(...completed);
+        if (halt !== undefined) return settle("halted", halt);
+        // [>]: The steps and the next reply land in one update, so the turn never reads as ended between them.
         run.reply.status = "done";
         run.reply = waitingReply();
         conversation.entries.push(run.reply);
@@ -1464,9 +1515,9 @@ export class ChatController {
   /**
    * Stream one reply of a turn into `reply`. `undefined` once `signal` aborts: Stop ends the reply at once, even if a
    * step inside `streamChat` never settles (a CA file read on a FIFO), and late deltas and the late outcome are
-   * dropped, so navigation never waits on work that cannot be aborted. A reply whose answer holds a complete call
-   * followed by a tool result the model wrote itself or by another call (`replyCut`) ends `done` there: its request is
-   * cancelled and later deltas are dropped, so a model forging results or repeating calls costs no more time.
+   * dropped, so navigation never waits on work that cannot be aborted. A reply whose answer holds a complete call, or
+   * run of reads, followed by a tool result the model wrote itself or by a call that will not run (`replyCut`) ends
+   * `done` there: its request is cancelled and later deltas are dropped, so a model forging results or repeating calls costs no more time.
    */
   private async stream(
     access: ProviderAccess,
@@ -1763,6 +1814,79 @@ export class ChatController {
   }
 
   /**
+   * Run the `reads` that follow the first call of a reply (`followingReads`), in order, each its own step added to
+   * `completed`, which holds the first call's: shown (`ChatState.readRun`) and saved as each completes, while `reply`
+   * stays the last entry. `reply` takes back its `answer` up to a read, and its call's range, only with that read's
+   * step: whatever ends the run (Stop, a halt, a crash), the history holds exactly the calls whose results follow.
+   * [!]: A result that would fill the context (`fits`) is not returned, since it would cost the reads before it, and
+   * nothing after it runs; when the error in its place would fill it too, the read leaves no step and no block, as if
+   * never written. Nothing runs either once the steps so far fill it, as after a single read. Returns why the turn
+   * ends here: Stop, or `haltAfter`'s reason; `undefined` when it goes on. The caller lands `completed`.
+   */
+  private async runFollowingReads(
+    reads: readonly BodyCall[],
+    {
+      answer,
+      reply,
+      completed,
+      setup,
+      signal,
+      fits,
+      haltAfter,
+    }: {
+      answer: string;
+      reply: ChatEntry & { role: "assistant" };
+      completed: ToolStep[];
+      setup: CallSetup;
+      signal: AbortSignal;
+      fits: (completed: readonly ToolStep[]) => boolean;
+      haltAfter: (step: ToolStep) => HaltReason | undefined;
+    },
+  ): Promise<HaltReason | "stopped" | undefined> {
+    const { conversation } = setup.turn;
+    // [>]: Sized with the note `haltAfter` may add to it: to any error, and to a read only when it repeats the last one.
+    const fitsWith = (step: ToolStep) => {
+      const note = step.status === "error" ? REPEATED_ERROR_NUDGE : REPEATED_READ_NUDGE;
+      const noted = step.status === "error" || completed.at(-1)?.text.startsWith(step.text);
+      const text = noted ? `${step.text}\n\n${note}` : step.text;
+      return fits([...completed, { ...step, text }]);
+    };
+    let ended: HaltReason | "stopped" | undefined;
+    for (const [index, { name, args, end }] of reads.entries()) {
+      if (ended !== undefined || !fits(completed)) break;
+      const call = { name, args };
+      this.readRun = { conversation, steps: completed, call };
+      this.state.callRunning = true;
+      this.emit();
+      void this.save(conversation);
+      const ran = await this.runCall(call, setup, signal, {});
+      if (!ran) {
+        ended = "stopped";
+        break;
+      }
+      const before = { content: reply.content, call: reply.call };
+      reply.content = answer.slice(0, end);
+      if (reply.call) reply.call = { ...reply.call, end };
+      const returned = fitsWith(ran.step);
+      const step: ToolStep = returned
+        ? ran.step
+        : { ...ran.step, status: "error", text: resultNotReturned(call, reads.slice(index + 1)) };
+      if (!returned && !fitsWith(step)) {
+        Object.assign(reply, before);
+        break;
+      }
+      // [>]: Taken only now: a read that leaves no step takes none of the limit.
+      setup.steps.take();
+      ended = haltAfter(step);
+      completed.push(step);
+      if (!returned) break;
+    }
+    this.state.callRunning = false;
+    this.readRun = undefined;
+    return ended;
+  }
+
+  /**
    * One call `script` made, run and recorded as a reply's call is (`runCall`), its step staged in `script.steps`
    * rather than the entries: the reply stays the last entry while the script runs. Each completed step shows at once
    * (`ChatState.scriptSteps`) and is saved at once, after the reply in flight, and the script gets the call's result
@@ -2040,7 +2164,7 @@ export class ChatController {
     });
   }
 
-  /** At most one request is open at a time, an approval or a question: one call runs per reply, and it asks once. */
+  /** At most one request is open at a time, an approval or a question: a call that asks runs alone, and asks once. */
   private refuseSecondRequest(): void {
     if (this.openApproval) throw new Error("another approval request is still open");
     if (this.openQuestion) throw new Error("a question is still open");
@@ -2302,8 +2426,9 @@ export class ChatController {
   }
 
   private toRecord(conversation: Conversation): ConversationRecord {
-    // [>]: A script in flight saves the steps its calls completed after the reply in flight, which a reload stops.
-    const staged = this.script?.conversation === conversation ? this.script.steps : [];
+    // [>]: A script or a run of reads in flight saves the steps completed after the reply in flight, which a reload stops.
+    const inFlight = this.script ?? this.readRun;
+    const staged = inFlight?.conversation === conversation ? inFlight.steps : [];
     const entries = [...conversation.entries, ...staged].map(
       (entry): StoredEntry =>
         entry.role === "user" ? { ...entry, modelText: this.modelText.get(entry) ?? entry.content } : { ...entry },
@@ -2466,20 +2591,23 @@ export class ChatController {
   }
 
   /**
-   * Estimate of the next request of the conversation shown, as it would be sent, against `model`'s context size, and
-   * the count of tool results it leaves out, when any. Full, the summary request is sized too, as a turn and `/compact`
+   * Estimate of the next request of the conversation shown, as it would be sent, the completed reads of a run in flight
+   * included, against `model`'s context size, and the count of tool results it leaves out, when any. Full, the summary request is sized too, as a turn and `/compact`
    * size it: when it does not fit either, no summary can free the context (`summaryHalts`).
    */
   private contextUsage(provider: Provider | undefined, model: string | undefined): ContextUsage {
     const context = contextOf(this.limits, model);
     const ratio = this.ratioOf(provider, model);
+    const conversation = this.conversation;
     const taskListOn = this.taskListShown();
     const { system, definitions } = this.requestShape(provider?.nativeToolCalls === true, taskListOn);
-    const taskList = taskListOn ? sentTaskList(this.conversation.entries) : undefined;
+    const taskList = taskListOn ? sentTaskList(conversation.entries) : undefined;
     const budget = { system, contextSize: context.size, ratio, tools: definitions, taskList };
-    const { messages, leftOut } = this.requestMessages(this.conversation, budget);
+    const reads = this.readRun?.conversation === conversation ? this.readRun.steps : [];
+    const entries = [...conversation.entries, ...reads];
+    const { messages, leftOut } = this.requestMessages({ ...conversation, entries }, budget);
     const used = estimateTokens(messages, ratio, definitions);
-    const full = fillsContext(used, context.size) ? this.fullContextOutcome(context.size, ratio) : undefined;
+    const full = fillsContext(used, context.size) ? this.fullContextOutcome(entries, context.size, ratio) : undefined;
     return {
       used,
       ...context,
@@ -2490,8 +2618,12 @@ export class ChatController {
   }
 
   /** What the next turn does on a full context: summarize first, halt, or halt with no summary able to fit. */
-  private fullContextOutcome(contextSize: number, ratio: number): NonNullable<ContextUsage["full"]> {
-    const summary = this.summaryMessages(this.conversation.entries, this.instructionFiles);
+  private fullContextOutcome(
+    entries: readonly ChatEntry[],
+    contextSize: number,
+    ratio: number,
+  ): NonNullable<ContextUsage["full"]> {
+    const summary = this.summaryMessages(entries, this.instructionFiles);
     if (fillsContext(estimateTokens(summary, ratio), contextSize)) return "summaryHalts";
     return this.limits.autoCompact ? "compacts" : "halts";
   }
@@ -2499,6 +2631,9 @@ export class ChatController {
   private emit(): void {
     const script = this.script;
     this.state.scriptSteps = script?.conversation === this.conversation ? [...script.steps] : undefined;
+    const reads = this.readRun;
+    this.state.readRun =
+      reads?.conversation === this.conversation ? { steps: [...reads.steps], call: reads.call } : undefined;
     this.state.taskList = this.taskListShown() ? currentTaskList(this.conversation.entries) : undefined;
     this.state.context = this.contextUsage(this.currentProvider(), this.state.model);
     this.state.undo = this.undoState();
@@ -2606,19 +2741,21 @@ type RequestShape = { tools: readonly ToolSpec[]; system: string; definitions: r
 
 /**
  * What a turn does with a reply: `none`, its final answer; `call`, the call to run, its block at `start`-`end` of the
- * answer (empty at the end for a native call); `blocked`, a call to a tool Plan leaves out, its block ending at `end`;
+ * answer (empty at the end for a native call), and the reads that run after it (`followingReads`, none for a native
+ * call); `blocked`, a call to a tool Plan leaves out, its block ending at `end`;
  * `malformed`, a message for the model, `name` the step's tool name. `forged`: as in `ParsedReply`.
  */
 type ReplyReading =
   | { kind: "none" }
-  | { kind: "call"; name: string; args: Record<string, string>; start: number; end: number }
+  | (BodyCall & { following: readonly BodyCall[] })
   | { kind: "blocked"; name: string; end: number }
   | { kind: "malformed"; name: string; message: string; start: number; end: number; forged?: true };
 
 /** A body reply's `answer` read against `tools` (ADR 0001). */
 function readBodyReply(answer: string, tools: readonly ToolSpec[], mode: Mode | undefined): ReplyReading {
   const parsed = parseToolCall(answer, tools);
-  if (parsed.kind !== "malformed") return parsed;
+  if (parsed.kind === "none") return parsed;
+  if (parsed.kind === "call") return { ...parsed, following: followingReads(answer, parsed, tools) };
   // [!]: A forged result is no call: never named after the `<tool_result>` tag it may open with.
   const name = parsed.forged ? "unknown" : malformedToolName(answer, parsed);
   if (mode === "plan" && PLAN_BLOCKED_TOOLS.includes(name)) return { kind: "blocked", name, end: parsed.end };
@@ -2648,7 +2785,7 @@ function readNativeReply(
   }
   if (mode === "plan" && PLAN_BLOCKED_TOOLS.includes(call.name)) return { kind: "blocked", name, end };
   const read = readNativeCall(call.name, call.arguments, tools);
-  if (read.kind === "call") return { ...read, start: end, end };
+  if (read.kind === "call") return { ...read, start: end, end, following: [] };
   return { kind: "malformed", name, message: read.message, start: end, end };
 }
 

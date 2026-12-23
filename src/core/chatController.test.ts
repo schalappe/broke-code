@@ -35,8 +35,8 @@ import { type ConversationRecord, newConversationId, parseConversation, serializ
 import { type MemoryFiles, memoryFiles } from "./conversationFixture";
 import { ConversationStore } from "./conversationStore";
 import { REPEATED_ERROR_NUDGE, REPEATED_READ_NUDGE } from "./failureLoop";
-import { INNER_STEP_CHARS, SUMMARY_REQUEST } from "./history";
-import { unrevertedEffects } from "./lastTurn";
+import { INNER_STEP_CHARS, isAutomaticSummary, SUMMARY_REQUEST } from "./history";
+import { lastTurnActions, unrevertedEffects } from "./lastTurn";
 import { estimateTokens, parseLimits } from "./limits";
 import { mentionReader } from "./mentionReader";
 import type { MentionReader, ReadMention } from "./mentions";
@@ -2170,16 +2170,357 @@ describe("ChatController agent turn", () => {
     expect(sent()[1]!.messages[2]).toEqual({ role: "assistant", content: call });
   });
 
-  test("a call wrapped in <tool_call> runs, and a second call after it ends the reply there", async () => {
+  test("a model repeating a wrapped read has five of them run, and the sixth ends the reply there", async () => {
     const wrapped = `<tool_call>\n${readCall("README.md")}\n</tool_call>`;
-    const repeating = `${wrapped}\n${wrapped}\n${wrapped}`;
+    const repeating = Array.from({ length: 8 }, () => wrapped).join("\n");
     const { runner, calls } = okRunner();
     // [>]: The first reply never ends on its own: only the cut lets the turn go on.
     const { controller, state } = await scripted([{ content: repeating, open: true }, { content: "Done." }], runner);
     await controller.send("read the docs");
 
-    expect(calls).toEqual([{ name: "read_file", args: { path: "README.md" } }]);
-    expect(state().entries[1]).toMatchObject({ content: wrapped, status: "done" });
+    expect(calls).toHaveLength(5);
+    const five = Array.from({ length: 5 }, () => wrapped).join("\n");
+    expect(state().entries[1]).toMatchObject({ content: five, status: "done", call: { start: 0, end: five.length } });
+  });
+
+  describe("a run of reads in one reply (ADR 0001, 2026-12-23)", () => {
+    const writeCall = "<write_file>\n<path>w.ts</path>\n<content>x</content>\n</write_file>";
+    const result = (path: string, text = `read ${path}`, status = "ok") =>
+      `<tool_result tool="read_file" status="${status}">\n${text}\n</tool_result>`;
+    const names = (count: number) => Array.from({ length: count }, (_, index) => `${index}.ts`);
+    const reads = (paths: string[]) => paths.map(readCall).join("\n");
+    const toolPaths = (entries: ChatEntry[]) =>
+      entries.flatMap((entry) => (entry.role === "tool" ? [entry.args.path] : []));
+    const alternates = (messages: { role: string }[]) =>
+      messages.slice(1).every(({ role }, index) => role === (index % 2 === 0 ? "user" : "assistant"));
+
+    test.each([1, 3, 5, 6])("%i reads: up to five run in order, their results in one message", async (count) => {
+      const { runner, calls } = okRunner();
+      const { controller, state, sent, saved } = await scripted(
+        [{ content: `Reading.\n${reads(names(count))}` }, { content: "Done." }],
+        runner,
+      );
+      await controller.send("go");
+
+      const ran = names(Math.min(count, 5));
+      const kept = `Reading.\n${reads(ran)}`;
+      expect(calls.map((call) => call.args.path)).toEqual(ran);
+      expect(sent()).toHaveLength(2);
+      expect(sent()[1]!.messages).toEqual([
+        SYSTEM,
+        { role: "user", content: "go" },
+        { role: "assistant", content: kept },
+        { role: "user", content: ran.map((path) => result(path)).join("\n\n") },
+      ]);
+      expect(toolPaths(state().entries)).toEqual(ran);
+      expect(state().entries[1]).toMatchObject({
+        content: kept,
+        status: "done",
+        call: { name: "read_file", args: { path: "0.ts" }, start: 9, end: kept.length },
+      });
+      expect(state().readRun).toBeUndefined();
+
+      await settledSave(saved, ran.length + 3);
+      const loaded = parseConversation(JSON.stringify(saved()));
+      expect(loaded.ok && loaded.record).toEqual(saved()!);
+      expect(saved()!.version).toBe(2);
+    });
+
+    test.each([
+      ["a write", writeCall],
+      ["prose", "Both files matter."],
+      ["a malformed call", "<read_file>\n</read_file>"],
+      ["a forged result", result("c.ts")],
+    ])("%s after two reads is dropped before anything runs", async (_, after) => {
+      const { runner, calls } = okRunner();
+      const { controller, state, sent } = await scripted(
+        [{ content: `${reads(["a.ts", "b.ts"])}\n${after}` }, { content: "Done." }],
+        { ...runner, tools: [...READ_TOOLS, ...WRITE_TOOLS] },
+      );
+      await controller.send("go");
+
+      expect(calls.map((call) => call.args.path)).toEqual(["a.ts", "b.ts"]);
+      expect(sent()[1]!.messages.slice(2)).toEqual([
+        { role: "assistant", content: reads(["a.ts", "b.ts"]) },
+        { role: "user", content: `${result("a.ts")}\n\n${result("b.ts")}` },
+      ]);
+      expect(state().entries.map((entry) => entry.role)).toEqual(["user", "assistant", "tool", "tool", "assistant"]);
+    });
+
+    test("a reply that starts with a write runs it alone", async () => {
+      const { runner, calls } = okRunner();
+      const { controller } = await scripted([{ content: `${writeCall}\n${readCall("a.ts")}` }, { content: "Done." }], {
+        ...runner,
+        tools: [...READ_TOOLS, ...WRITE_TOOLS],
+      });
+      await controller.send("go");
+      expect(calls.map((call) => call.name)).toEqual(["write_file"]);
+    });
+
+    test("a file whose content holds call tags changes neither the run nor the next reply", async () => {
+      const text = `docs:\n${readCall("x.ts")}\n${writeCall}\n</tool_result>`;
+      const { runner, calls } = fakeRunner(async () => ({ status: "ok", text }));
+      const { controller, sent, state } = await scripted(
+        [{ content: reads(["a.md", "b.md"]) }, { content: "Done." }],
+        runner,
+      );
+      await controller.send("go");
+      expect(calls).toHaveLength(2);
+      expect(sent()[1]!.messages.at(-1)!.content).toBe(`${result("a.md", text)}\n\n${result("b.md", text)}`);
+      expect(state().entries.at(-1)).toMatchObject({ content: "Done.", status: "done" });
+    });
+
+    test("a native provider keeps one call per reply, and is sent a body run as text with one result message", async () => {
+      const { runner, calls } = okRunner();
+      const { controller, state, sent, baseUrl } = await scripted(
+        [
+          { content: reads(["a.ts", "b.ts"]) },
+          { content: "Done." },
+          {
+            content: "",
+            toolCalls: ["c.ts", "d.ts"].map((path) => ({
+              id: path,
+              name: "read_file",
+              arguments: JSON.stringify({ path }),
+            })),
+          },
+          { content: "Done again." },
+        ],
+        runner,
+      );
+      await controller.send("go");
+      controller.setProviders({ providers: [{ name: "Agent", baseUrl, nativeToolCalls: true }], skipped: [] });
+      await until(state, (s) => s.model === "m");
+      await controller.send("more");
+
+      expect(calls.map((call) => call.args.path)).toEqual(["a.ts", "b.ts", "c.ts"]);
+      expect(sent()[2]!.messages.slice(2)).toEqual([
+        { role: "assistant", content: reads(["a.ts", "b.ts"]) },
+        { role: "user", content: `${result("a.ts")}\n\n${result("b.ts")}` },
+        { role: "assistant", content: "Done." },
+        { role: "user", content: "more" },
+      ]);
+    });
+
+    test("shows and saves each read as it completes; Stop midway keeps those only, and the history matches them", async () => {
+      const { runner, calls } = fakeRunner((call) =>
+        call.args.path === "b.ts" ? new Promise(() => {}) : Promise.resolve({ status: "ok", text: "read a.ts" }),
+      );
+      const { controller, state, sent, saved } = await scripted(
+        [{ content: reads(["a.ts", "b.ts", "c.ts"]) }, { content: "Done." }],
+        runner,
+      );
+      const turn = controller.send("go");
+      await until(state, (s) => s.readRun?.call.args.path === "b.ts");
+      const first = { role: "tool", name: "read_file", args: { path: "a.ts" }, status: "ok", text: "read a.ts" };
+      expect(state().readRun!.steps).toEqual([first as never]);
+      expect(state().callRunning).toBe(true);
+      expect(state().entries).toHaveLength(2);
+
+      // [>]: What a crash here would leave on disk: the reply reads as stopped, and holds the one call that has a result.
+      await until(state, () => saved()?.entries.length === 3);
+      const crashed = parseConversation(JSON.stringify(saved()));
+      expect(crashed.ok && crashed.record.entries.slice(1)).toEqual([
+        expect.objectContaining({ status: "stopped", content: readCall("a.ts") }),
+        first as never,
+      ]);
+
+      controller.stop();
+      await turn;
+      expect(calls.map((call) => call.args.path)).toEqual(["a.ts", "b.ts"]);
+      expect(state().readRun).toBeUndefined();
+      expect(state().callRunning).toBe(false);
+      expect(state().entries.slice(1)).toEqual([
+        expect.objectContaining({ status: "stopped", content: readCall("a.ts") }),
+        first as never,
+      ]);
+      expect(lastTurnActions(state().entries)).toEqual({ user: 0, reply: 1, continues: true });
+
+      await controller.send("next");
+      const messages = sent()[1]!.messages;
+      expect(messages.slice(2)).toEqual([
+        { role: "assistant", content: readCall("a.ts") },
+        { role: "user", content: `${result("a.ts")}\n\nnext` },
+      ]);
+      expect(alternates(messages)).toBe(true);
+    });
+
+    test("the step limit reached midway halts the turn, and the reads not run leave no step", async () => {
+      const { runner, calls } = okRunner();
+      const { controller, state, sent } = await scripted(
+        [{ content: reads(names(4)) }],
+        runner,
+        undefined,
+        fixedLimits({ steps: 2 }),
+      );
+      await controller.send("go");
+      expect(calls).toHaveLength(2);
+      expect(sent()).toHaveLength(1);
+      expect(state().entries[1]).toMatchObject({
+        status: "halted",
+        haltReason: "stepLimit",
+        content: reads(names(2)),
+        call: { start: 0, end: reads(names(2)).length },
+      });
+      expect(toolPaths(state().entries)).toEqual(names(2));
+    });
+
+    test("reads of one reply that all fail the same way all run, and the model answers after them", async () => {
+      const { runner, calls } = fakeRunner(async () => ({ status: "error", text: "no such file" }));
+      const { controller, state } = await scripted([{ content: reads(names(5)) }, { content: "None exists." }], runner);
+      await controller.send("go");
+      expect(calls).toHaveLength(5);
+      expect(toolPaths(state().entries)).toEqual(names(5));
+      expect(state().entries.at(-1)).toMatchObject({ status: "done", content: "None exists." });
+    });
+
+    /** A context whose room for the history is `characters`, the system prompt aside. */
+    const room = (characters: number, autoCompact = false, steps?: number) =>
+      fixedLimits({
+        steps,
+        sizes: { m: Math.ceil((((SYSTEM.content.length + characters) / 4) * 8) / 7) },
+        autoCompact,
+      });
+
+    test("an automatic summary after a run of reads stands between it and the turn's next reply", async () => {
+      const { runner } = fakeRunner(async () => ({ status: "ok", text: "x".repeat(3000) }));
+      const { controller, state, sent } = await scripted(
+        [
+          { content: reads(["a.ts", "b.ts"]) },
+          { content: reads(["c.ts", "d.ts"]) },
+          { content: "Sum." },
+          { content: "Done." },
+        ],
+        runner,
+        undefined,
+        room(8000, true),
+      );
+      await controller.send("go");
+      const entries = state().entries;
+      const summary = entries.findIndex((entry) => entry.role === "assistant" && entry.summary === true);
+      expect(isAutomaticSummary(entries[summary]!, entries[summary + 1])).toBe(true);
+      expect(entries[summary - 1]).toMatchObject({ role: "tool" });
+      expect(entries.at(-1)).toMatchObject({ content: "Done.", status: "done" });
+      for (const { messages } of sent()) expect(alternates(messages)).toBe(true);
+    });
+
+    test("a read that would fill the context is not returned, and the reads after it do not run", async () => {
+      const { runner, calls } = fakeRunner(async (call) => ({
+        status: "ok",
+        text: "x".repeat(call.args.path === "big.ts" ? 20_000 : 4000),
+      }));
+      const { controller, state, sent } = await scripted(
+        [{ content: `${reads(["a.ts", "big.ts", "c.ts"])}\n<list_files>\n</list_files>` }, { content: "Done." }],
+        runner,
+        undefined,
+        room(8000),
+      );
+      await controller.send("go");
+
+      expect(calls.map((call) => call.args.path)).toEqual(["a.ts", "big.ts"]);
+      const refused = state().entries[3] as ChatEntry & { role: "tool" };
+      expect(refused).toMatchObject({ name: "read_file", args: { path: "big.ts" }, status: "error" });
+      expect(refused.text).toContain("would fill the context");
+      expect(refused.text).toContain("smaller range alone");
+      expect(refused.text).toContain("did not run: read_file c.ts, list_files.");
+      expect(sent()[1]!.messages.slice(2)).toEqual([
+        { role: "assistant", content: reads(["a.ts", "big.ts"]) },
+        { role: "user", content: `${result("a.ts", "x".repeat(4000))}\n\n${result("big.ts", refused.text, "error")}` },
+      ]);
+      expect(state().entries.at(-1)).toMatchObject({ content: "Done.", status: "done" });
+    });
+
+    test("a second, different read may take all the room left: none is kept for a note it cannot get", async () => {
+      const play = async (length: number) => {
+        const { runner } = fakeRunner(async (call) => ({
+          status: "ok",
+          text: call.args.path === "a.ts" ? "a".repeat(3000) : "b".repeat(length),
+        }));
+        const replies = [{ content: reads(["a.ts", "b.ts"]) }, { content: "Done." }];
+        const { controller, state, sent } = await scripted(replies, runner, undefined, room(8000));
+        await controller.send("go");
+        const used = sent()[1]!
+          .messages.slice(1)
+          .reduce((sum, { content }) => sum + content.length, 0);
+        return { status: (state().entries[3] as ChatEntry & { role: "tool" }).status, used };
+      };
+      const { used } = await play(3000);
+      const spare = 100;
+      expect(spare).toBeLessThan(REPEATED_READ_NUDGE.length);
+      expect((await play(3000 + 8000 - used - spare)).status).toBe("ok");
+      expect((await play(3000 + 8000 - used + spare)).status).toBe("error");
+    });
+
+    test("a read whose refusal would not fit either leaves no trace, and the turn goes on after the reads before it", async () => {
+      const text = "x".repeat(7800);
+      const { runner, calls } = fakeRunner(async (call) => ({
+        status: "ok",
+        text: call.args.path === "big.ts" ? "x".repeat(20_000) : text,
+      }));
+      // [>]: A limit of 2 steps: the read that leaves no step takes none, or the turn would halt.
+      const { controller, state, sent } = await scripted(
+        [{ content: reads(["a.ts", "big.ts", "c.ts"]) }, { content: "Done." }],
+        runner,
+        undefined,
+        room(8000, false, 2),
+      );
+      await controller.send("go");
+
+      expect(calls.map((call) => call.args.path)).toEqual(["a.ts", "big.ts"]);
+      expect(toolPaths(state().entries)).toEqual(["a.ts"]);
+      const kept = readCall("a.ts");
+      expect(state().entries[1]).toMatchObject({ content: kept, status: "done", call: { start: 0, end: kept.length } });
+      expect(sent()[1]!.messages.slice(2)).toEqual([
+        { role: "assistant", content: kept },
+        { role: "user", content: result("a.ts", text) },
+      ]);
+      expect(state().entries.at(-1)).toMatchObject({ content: "Done.", status: "done" });
+    });
+
+    test("a failed read that fits only without the repeated-error note does not halt the turn", async () => {
+      let count = 0;
+      const { runner } = fakeRunner(async () => ({ status: "error", text: count++ === 0 ? "x".repeat(7650) : "gone" }));
+      const { controller, state } = await scripted(
+        [{ content: reads(["a.ts", "a.ts"]) }, { content: "Done." }],
+        runner,
+        undefined,
+        room(8000),
+      );
+      await controller.send("go");
+      expect(count).toBe(2);
+      expect(toolPaths(state().entries)).toEqual(["a.ts"]);
+      expect(state().entries.at(-1)).toMatchObject({ content: "Done.", status: "done" });
+    });
+
+    test("the usage display counts the reads completed while a later one runs", async () => {
+      const text = "x".repeat(4000);
+      const { runner } = fakeRunner((call) =>
+        call.args.path === "b.ts" ? new Promise(() => {}) : Promise.resolve({ status: "ok", text }),
+      );
+      const { controller, state } = await scripted([{ content: reads(["a.ts", "b.ts"]) }], runner);
+      const turn = controller.send("go");
+      await until(state, (s) => s.readRun?.call.args.path === "b.ts");
+      const live = state().context.used;
+      controller.stop();
+      await turn;
+      // [>]: Once stopped, the same read is an entry: the count does not move.
+      expect(state().context.used).toBe(live);
+    });
+
+    test("a first read that fills the context alone ends the run and halts the turn, as a single read does", async () => {
+      const { runner, calls } = fakeRunner(async () => ({ status: "ok", text: "x".repeat(20_000) }));
+      const { controller, state } = await scripted(
+        [{ content: reads(["a.ts", "b.ts"]) }],
+        runner,
+        undefined,
+        room(8000),
+      );
+      await controller.send("go");
+      expect(calls).toHaveLength(1);
+      expect(state().entries[1]).toMatchObject({ content: readCall("a.ts") });
+      expect(state().entries[2]).toMatchObject({ role: "tool", status: "ok" });
+      expect(state().entries.at(-1)).toMatchObject({ status: "halted", haltReason: "contextFull" });
+    });
   });
 
   test("a path outside the workspace gives an error step whose text reaches the model", async () => {
@@ -2514,6 +2855,47 @@ describe("ChatController agent turn", () => {
     await settledSave(saved, 11);
     const loaded = parseConversation(JSON.stringify(saved()));
     expect(loaded.ok && loaded.record.entries.at(-2)).toMatchObject({ status: "halted", haltReason: "repeatedReads" });
+  });
+
+  test("identical reads of one reply get the note and never halt; repeating one in the next reply does", async () => {
+    for (const [path, runner, note, haltReason] of [
+      ["a.ts", okRunner().runner, REPEATED_READ_NUDGE, "repeatedReads"],
+      ["missing.ts", missingRunner(), REPEATED_ERROR_NUDGE, "repeatedErrors"],
+    ] as const) {
+      const { controller, state, sent } = await scripted(
+        [
+          { content: Array.from({ length: 5 }, () => readCall(path)).join("\n") },
+          { content: readCall(path) },
+          { content: "never sent" },
+        ],
+        runner,
+      );
+      await controller.send("go");
+
+      expect(sent()).toHaveLength(2);
+      expect(sent()[1]!.messages.at(-1)?.content.split(note)).toHaveLength(2);
+      expect(state().entries.filter((entry) => entry.role === "tool")).toHaveLength(6);
+      expect(state().entries.at(-2)).toMatchObject({ status: "halted", haltReason });
+    }
+  });
+
+  test("a repeated-read note does not make up for a repeated-error note the model has already seen", async () => {
+    const { controller, state, sent } = await scripted(
+      [
+        { content: readCall("missing.ts") },
+        { content: readCall("missing.ts") },
+        { content: ["a.ts", "a.ts", "a.ts", "missing.ts"].map(readCall).join("\n") },
+        { content: "never sent" },
+      ],
+      missingRunner(),
+    );
+    await controller.send("go");
+
+    expect(sent()).toHaveLength(3);
+    expect(state().entries.findLast((entry) => entry.role === "assistant")).toMatchObject({
+      status: "halted",
+      haltReason: "repeatedErrors",
+    });
   });
 
   test("does not append the repeated-read note when the third read reaches the step limit", async () => {

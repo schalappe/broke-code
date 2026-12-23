@@ -7,7 +7,7 @@
  * never localized.
  */
 import type { Mode } from "./protocol";
-import { describeTool, exampleCall, type ToolSpec } from "./toolCalls";
+import { describeTool, exampleCall, MAX_READS_PER_REPLY, type ToolSpec } from "./toolCalls";
 
 /** An instruction file, such as an `AGENTS.md`: `label` names it in the prompt, `text` goes in verbatim. */
 export type InstructionFile = { label: string; text: string };
@@ -43,8 +43,9 @@ const FORMAT = [
 const RULES = [
   "# Rules",
   "",
-  "- Write at most one tool call per reply.",
-  "- After the call, stop writing and wait for its result. It comes in the next message.",
+  `- To read several places, write up to ${MAX_READS_PER_REPLY} read_file, list_files, or search calls one after the other in one reply, with no text between them.`,
+  "- Write any other tool call alone: one call per reply.",
+  "- After your last call, stop writing and wait for the results. They come in the next message.",
   "- When the task is done, answer without a tool call.",
   "- Paths are relative to the workspace folder.",
   "- Never wrap a tool call in a code fence or inline code: it would not run.",

@@ -16,6 +16,11 @@ _Avoid_: function calling, tool mode, agentic mode
 A tool call the model writes inside the text of its reply, in the format the harness prescribes.
 _Avoid_: simulated tool call, text tool call, fake agentic mode
 
+**Run of reads**:
+Up to five body tool calls to `read_file`, `list_files`, or `search` written one after the other in one reply, with
+nothing but whitespace between them. They run in order, each its own tool step; any other call runs alone in its reply.
+_Avoid_: batch, parallel calls, grouped calls
+
 **Harness**:
 The loop that sends the prompt, reads the tool call from the reply (a body tool call, or a native tool call for a
 native provider), runs the tools, and feeds the results back to the model.
@@ -72,7 +77,7 @@ _Avoid_: hook, verify command, test command, post-turn command
 
 **Code Mode**:
 The experimental user setting `brokeCode.codeMode`, off by default: a send offers the `run_script` tool, so the model
-may write a **script** in place of one call per reply. On only from the user value, and only once a probe has run a
+may write a **script** in place of separate calls. On only from the user value, and only once a probe has run a
 script in this window. Combines with every mode.
 _Avoid_: script mode, programmatic tool calling
 
