@@ -5,8 +5,8 @@
  * written files recorded for "Undo changes" and listed in "Changed files" with their diffs, instruction files, skills, turn limits, file index, saved conversations, chat controller, chat view, `broke-code.setApiKey`,
  * `broke-code.addProvider`, `broke-code.setCheckCommand`, `broke-code.generateCommitMessage`, `broke-code.editSelection` and its presets,
  * `broke-code.convertToMarkdown`, `broke-code.manageAlwaysRun`, the notifications of a turn that ended or waits while
- * the chat is not in view, Code Mode (the experimental setting, its script runtime, and its per-window probe), and the
- * editor's entry points into the chat: `broke-code.addSelectionToChat` and the quick fix "Fix with broke-code"
+ * the chat is not in view, Code Mode (the experimental setting, its script runtime, and its per-window probe), the
+ * experimental task list setting, and the editor's entry points into the chat: `broke-code.addSelectionToChat` and the quick fix "Fix with broke-code"
  * (`broke-code.fixDiagnostic`).
  */
 import { homedir } from "node:os";
@@ -32,6 +32,7 @@ import { fixDraft, parseDiagnostic } from "../core/quickFix";
 import { recordingApplier } from "../core/recordedChanges";
 import { editorSelection } from "../core/selection";
 import { describeSkillDiscovery, readSkills, type SkillDiscovery } from "../core/skills";
+import { taskListSetting } from "../core/taskList";
 import { workspaceToolRunner } from "../core/toolRunner";
 import { ripgrepCandidates } from "../core/tools";
 import type { WorkspaceRoot } from "../core/workspaceFiles";
@@ -142,6 +143,8 @@ export function activate(context: vscode.ExtensionContext): void {
     providerSupport,
     turnEvents: turnNotifier(() => view?.visible === true),
     codeMode,
+    // [!]: The user value only: a workspace never turns an experimental setting on.
+    taskList: () => taskListSetting(vscode.workspace.getConfiguration("brokeCode").inspect<unknown>("taskList")),
   });
   const fileIndex = new WorkspaceFileIndex();
   view = new ChatView(context.extensionUri, controller, {
@@ -228,6 +231,7 @@ export function activate(context: vscode.ExtensionContext): void {
       if (LIMIT_SETTINGS.some((setting) => event.affectsConfiguration(setting))) controller.limitsChanged();
       if (event.affectsConfiguration("brokeCode.mode")) controller.modeChanged();
       if (event.affectsConfiguration("brokeCode.codeMode")) codeMode.settingChanged();
+      if (event.affectsConfiguration("brokeCode.taskList")) controller.taskListChanged();
     }),
     apiKeys.onDidChange((provider) => controller.keyChanged(provider)),
     fileIndex,

@@ -131,3 +131,9 @@ throw `<tool> is not available in Plan mode.`, the refused-call step's text, wit
 script that tries a write gets the Plan message, not a `ReferenceError`. The Plan role sentence and paragraph are
 unchanged. Plan's promise holds: a script changes nothing, since every effect it has goes through a tool, and the
 sandbox lets it write nothing itself. Without the setting, a Plan turn's tools and prompt are those above.
+
+## Addendum (2026-12-23): Plan also offers `update_tasks` when the task list is on
+
+Requested by the maintainer (schalappe). With the experimental setting `brokeCode.taskList` on (ADR 0010), a Plan turn
+offers `update_tasks` too: it changes no file and runs no command, so Plan's promise holds. The task list is not the
+plan: the plan is still the turn's final answer.

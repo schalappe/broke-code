@@ -22,13 +22,15 @@ export const LEFT_OUT_BLOCK = 4;
 /**
  * What a request is measured against: the system prompt it is sent with, the model's context size in tokens, and the
  * model's characters per token (`ProviderSupport.ratio`). `tools`: the definitions of a native request (ADR 0009),
- * which make its history native and count toward its size; absent or empty, a body request.
+ * which make its history native and count toward its size; absent or empty, a body request. `taskList`: the text the
+ * request ends with (`taskListText`, ADR 0010); absent, none.
  */
 export type HistoryBudget = {
   system: string;
   contextSize: number;
   ratio: number;
   tools?: readonly ToolDefinition[];
+  taskList?: string;
 };
 
 /** The history of a request, without its system message; `leftOut`: tool results replaced by a one-line notice. */
@@ -127,13 +129,24 @@ function isSentSummary(entry: ChatEntry): boolean {
  * 0: nothing is sent, so nothing is left out. Pure and linear in the entries, since the usage display runs it at each
  * streamed delta: the same entries, system prompt, context size, and ratio always leave the same results out. A lower
  * ratio leaves as many or more out, never fewer.
+ *
+ * `budget.taskList` ends the last message, after a blank line, and counts in the estimate: only there, so the messages
+ * before the last go again unchanged and the provider's prompt cache keeps its prefix. A native request that ends with
+ * a `tool` message carries it in that message: a `user` message after it would break the alternation some chat
+ * templates require.
  */
 export function toHistory(
   entries: readonly ChatEntry[],
   userText: (entry: ChatEntry & { role: "user" }) => string,
-  { system, contextSize, ratio, tools }: HistoryBudget,
+  { system, contextSize, ratio, tools, taskList }: HistoryBudget,
 ): History {
   const { messages, steps } = sentMessages(entries, userText, tools !== undefined && tools.length > 0);
+  if (taskList !== undefined) {
+    const last = messages.at(-1);
+    if (last?.role === "tool") last.parts.push(taskList);
+    // [>]: After an answer, it stands for the end of the next user message, which only the usage display sizes.
+    else push(messages, "user", taskList);
+  }
   const whole = joined(messages);
   let characters = charactersOf(whole) + system.length + toolsCharacters(tools);
   const fits = () => !fillsContext(tokensOfCharacters(characters, ratio), contextSize);

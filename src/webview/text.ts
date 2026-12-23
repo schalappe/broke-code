@@ -191,11 +191,12 @@ function describeTruncated(kind: MentionKind, count: number): string {
  * line range shows it after the path as the model wrote it (`big.log 2001-4000`), its missing end left blank
  * (`big.log 2001-`) and its missing start shown as 1 (`big.log 1-50`), so two reads of one file differ. An `ask_user`
  * shows the first line of its question, never its options, whichever the model wrote first; nothing without a question.
- * A `run_script` shows none: its script has a row of its own (`describeScript`).
+ * A `run_script` shows none: its script has a row of its own (`describeScript`). Neither does an `update_tasks`, whose
+ * list shows above the message box.
  */
 export function mainArgument(name: string, args: Record<string, string>): string | undefined {
   if (name === "ask_user") return args.question?.trim().split("\n")[0]?.trim() || undefined;
-  if (name === "run_script") return undefined;
+  if (name === "run_script" || name === "update_tasks") return undefined;
   const { start_line: start, end_line: end } = args;
   if (name === "read_file" && args.path !== undefined && (start !== undefined || end !== undefined)) {
     return `${args.path} ${start ?? 1}-${end ?? ""}`;

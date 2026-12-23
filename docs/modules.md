@@ -182,7 +182,11 @@ This file says which file holds which responsibility. Update it when a module ga
   probe, a round trip through a stub tool within `SCRIPT_PROBE_MS`; the measured profile is in `docs/eval.md`; and
   `codeMode.ts`: `codeModeSetting`, the setting from its user value only, `hostScriptEnv`, the extension host's
   executable and its app bundle's frameworks as the script runtime, and `CodeModeSwitch`, the per-window probe and the
-  once-per-send decision the controller asks through `ChatPorts.codeMode`), the instruction files
+  once-per-send decision the controller asks through `ChatPorts.codeMode`), the task list (`taskList.ts`:
+  `taskListSetting`, the setting from its user value only; `UPDATE_TASKS_TOOL` and `updateTasks`, never listed by the
+  tool runner, offered by the turn when `ChatPorts.taskList` says so; `currentTaskList`, the current list derived from
+  the entries, for the panel and the requests; `taskListText`, the text `toHistory` ends a request with), the
+  instruction files
   (`instructions.ts`: `~/.agents/AGENTS.md`, then each workspace folder's `AGENTS.md`, under the mention caps), and the
   skills (`skills.ts`: discovery in `~/.agents/skills/` and each workspace folder's `.agents/skills/`, the frontmatter
   subset, validation, precedence, warnings, the line the extension logs at each send; `LOAD_SKILL_TOOL`, `loadSkill`
@@ -210,6 +214,7 @@ This file says which file holds which responsibility. Update it when a module ga
   and `hasUnsavedChanges`, the command shell from
   `vscode.env.shell`, `$SHELL`, or `/bin/sh`), Code Mode's wiring (the `brokeCode.codeMode` user value, `process.execPath`
   to the core's `hostScriptEnv`, the probe's warning notification, and the setting's change dropping the probe), the
+  `brokeCode.taskList` user value, the
   write approval's editor side in
   `approval.ts` (the diff preview over `vscode.diff` and a content provider, the tabs, documents, and
   `brokeCode.mode` and `brokeCode.deniedCommands` values it feeds the core decisions, and `writeSettingMode`, the user
@@ -252,7 +257,7 @@ This file says which file holds which responsibility. Update it when a module ga
   ArrowDown (`RecallPlace`, `recallHolds`), what picking a `/` row does (`slashPick`), `applyDraft`,
   how a host draft (an editor entry point's, or queued texts returned as a `paragraph`) edits the message box's text,
   caret, and picked paths; `editDraft`, the draft Edit puts there; `quoteDraft`, what Quote puts there; `Replacing` and `stillReplacing`, the replacing
-  state and when it ends). The queued messages render under the message box (`QueuedMessages`). History is
+  state and when it ends). The queued messages render under the message box (`QueuedMessages`), the task list above it (`TaskList.tsx`). History is
   `ConversationList`: the title filter, then the content search (`useContentSearch`: the 300 ms wait, the request id,
   the latest answer), merged into title rows then content rows with their excerpt.
   `Root.tsx` is the panel's root: it posts `ready`, renders each state, and queues the `insertDraft` drafts for the
@@ -279,7 +284,7 @@ This file says which file holds which responsibility. Update it when a module ga
   `withoutAskUser` (the scenarios judged
   without the tool: `ask` on the workspace alone), and `judge`, the verdict and failure category of a run, which compares the workspace after the run with the
   fixture plus those writes; `run.ts` plays one run through the `ChatController` ports, with the read and write tools,
-  `run_command`, `load_skill`, `ask_user` (unless the target leaves it out), and `run_script` (under `--code-mode`,
+  `run_command`, `load_skill`, `ask_user` (unless the target leaves it out), `update_tasks` (under `--task-list`), and `run_script` (under `--code-mode`,
   run with `benchScriptEnv`) over a copy of the fixture under the
   system temporary directory, each write applied at once by `fileApplier` and recorded for the dump, each question
   answered at once with the scenario's answer, each command approved at once (rejected instead in a scenario with
@@ -288,7 +293,7 @@ This file says which file holds which responsibility. Update it when a module ga
   its parameters), and the skills discovered in a copy of the fixture home, never the real one;
   `report.ts` formats the scores, the mean replies per run, and the runs that chained tools in one script
   (`repliesDone` and `chainedScript` of `scenarios.ts`), each failed run's detail through `printable`, which escapes
-  the control characters a provider's text may hold, as `bench.ts` prints each run's line; `bench.ts` is the CLI (`sandboxProblem`, its check before any run; `--no-ask-user`, the baseline without the tool; `--code-mode`, `run_script` offered, with `benchScriptProblem`, its own check before any run over the core probe), guarded by `import.meta.main` so `bun test` never starts it.
+  the control characters a provider's text may hold, as `bench.ts` prints each run's line; `bench.ts` is the CLI (`sandboxProblem`, its check before any run; `--no-ask-user`, the baseline without the tool; `--code-mode`, `run_script` offered, with `benchScriptProblem`, its own check before any run over the core probe; `--task-list`, `update_tasks` offered), guarded by `import.meta.main` so `bun test` never starts it.
   Its unit tests sit next to them and need no Ollama.
 - `media/`: `logo.png` (256 px), the extension icon on Open VSX and the Visual Studio Marketplace (`icon` in
   `package.json`; the registries refuse SVG), rendered from its source `logo.svg` with

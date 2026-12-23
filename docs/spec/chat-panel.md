@@ -1,6 +1,6 @@
 # Chat panel behavior
 
-This file specifies what the chat panel does around a turn: the rate limit wait, folding, a script's rows, code block actions, Quote, the question block, queued messages, Retry, Continue, "Implement in ... mode", Edit, and the recall of earlier messages. `DESIGN.md` holds the look; `docs/spec/harness.md` holds the turn itself.
+This file specifies what the chat panel does around a turn: the rate limit wait, folding, a script's rows, code block actions, Quote, the question block, the task list, queued messages, Retry, Continue, "Implement in ... mode", Edit, and the recall of earlier messages. `DESIGN.md` holds the look; `docs/spec/harness.md` holds the turn itself.
 
 ## Rate limit wait
 
@@ -185,6 +185,17 @@ inner steps included. The live rows and the saved ones are the same markup.
   expanded row shows the result, `The user answered: <text>`. A folded turn counts an `ask_user` step among the "other
   steps", and History's content search does not search tool results, so an answer is not found by it (both accepted,
   #143).
+
+## Task list
+
+- While `ChatState.taskList` is set (the current task list, `docs/spec/harness.md`, "Task list"), a block above the
+  message box shows it (`TaskList`): while it has an open task, and once finished until its turn ends. Closed by
+  default, it shows the task in progress, else the next one to do, else "All tasks are done", and the count ("2/5 tasks
+  done"); opened, every task in order with its state in words. The user's choice holds while the conversation stays
+  shown, and is not saved. Nothing in it posts a message.
+- While an approval or a question is open, the block leaves the tab order, so nothing focusable sits between that
+  request and the message box.
+- An `update_tasks` step's row shows no argument. A folded turn counts it among the "other steps".
 
 ## Queued messages
 

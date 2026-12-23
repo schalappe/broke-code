@@ -74,6 +74,8 @@ const TOOL_RULES: Record<string, string> = {
     "- When the request names one thing and several distinct ones match it, such as two functions defined with the same name in two files (two different functions, not one), call ask_user to ask which before any write instead of changing them all or picking one yourself; otherwise do not ask.",
   load_skill:
     "- Read a loaded skill's files with read_file, list_files, or search by the absolute path the load_skill result gives. A skill folder outside the workspace is read-only.",
+  update_tasks:
+    "- For a task of three or more steps, call update_tasks with the whole list before the first step, then again as each step ends. Skip it for a simple request.",
 };
 
 const SKILLS_INTRO =
@@ -94,7 +96,7 @@ export function offeredTools(tools: readonly ToolSpec[], skills: readonly Skill[
 
 /**
  * The system prompt for `tools`, the `skills` listed to the model, and the `instructions` files, in order. The rules of
- * `write_file`, `edit_file`, `run_command`, `ask_user`, and `load_skill` follow the general rules when those tools are
+ * `write_file`, `edit_file`, `run_command`, `ask_user`, `load_skill`, and `update_tasks` follow the general rules when those tools are
  * listed; `run_script` has none, its description carries its guidance alone. Without a listed skill or a file, it ends
  * after the tools. In Plan mode (`mode` `plan`) the role says the agent reads files, and the Plan paragraph follows it; without a mode, or in Ask or Auto-edit, the prompt is the same,
  * byte for byte. `tools` are listed as given: `offeredTools` leaves out those of the mode. With `native` (ADR 0009),

@@ -3792,6 +3792,48 @@ describe("queued messages", () => {
   });
 });
 
+describe("task list", () => {
+  const taskList = [
+    { text: "Read", state: "done" as const },
+    { text: "Fix", state: "current" as const },
+  ];
+
+  test("shows between the conversation and the message box, and opens on a click", async () => {
+    await withPanel(stateWith(true, { entries: hi, taskList }), async ({ host, textarea, show }) => {
+      const block = host.querySelector<HTMLDetailsElement>("details.task-list")!;
+      const follows = (a: Element, b: Element) => (a.compareDocumentPosition(b) & 4) !== 0;
+      expect(follows(host.querySelector(".message.assistant")!, block)).toBe(true);
+      expect(follows(block, textarea)).toBe(true);
+      expect(block.open).toBe(false);
+      await act(async () => block.querySelector("summary")!.click());
+      expect(block.open).toBe(true);
+      // [>]: A later state of the same conversation keeps it open.
+      await show(stateWith(true, { entries: hi, taskList: [taskList[0]!, { text: "Test", state: "current" }] }));
+      expect(host.querySelector<HTMLDetailsElement>("details.task-list")!.open).toBe(true);
+      await show(stateWith(true, { entries: hi }));
+      expect(host.querySelector(".task-list")).toBeNull();
+    });
+  });
+
+  test("with an approval open, nothing of it comes between Reject and the message box in the tab order", async () => {
+    const answer = "<write_file>\n<path>a.ts</path>\n<content>\nx\n</content>\n</write_file>";
+    const writing: ChatEntry = {
+      role: "assistant",
+      reasoning: "",
+      content: answer,
+      status: "streaming",
+      call: { name: "write_file", args: { path: "a.ts", content: "x" }, start: 0, end: answer.length },
+    };
+    const approval = { id: 1, kind: "write" as const, tool: "write_file", summary: "a.ts" };
+    await withPanel(stateWith(true, { entries: [hi[0]!, writing], approval, taskList }), async ({ host, textarea }) => {
+      const focusable = [
+        ...host.querySelectorAll<HTMLElement>("button, select, textarea, input, a[href], summary, ol[tabindex]"),
+      ].filter((element) => element.getAttribute("tabindex") !== "-1");
+      expect(focusable[focusable.indexOf(textarea) - 1]?.textContent).toBe("Reject");
+    });
+  });
+});
+
 describe("undo changes", () => {
   const writeAnswer = "Writing.\n<write_file>\n<path>a.ts</path>\n<content>\nx\n</content>\n</write_file>";
   /** A turn that wrote `a.ts` and answered "Done.", then a turn answered "Other.". */
