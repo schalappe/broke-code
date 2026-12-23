@@ -5,7 +5,8 @@
  * workspace folders and the temporary and cache folders, however the command is spelled. The denied commands only
  * catch a known risky command early with a clear refusal, such as one that would leave the sandbox through another
  * process (`open`, `osascript`, `launchctl`, `defaults`): a command can always be spelled to slip past a word match,
- * so the list is never a guard on its own. No `vscode` import: the host passes the setting's values.
+ * so the list is never a guard on its own. An always-run command (`alwaysRun.ts`) runs in the same sandbox, and one the
+ * list matches is never always run. No `vscode` import: the host passes the setting's values.
  */
 import { realpath } from "node:fs/promises";
 import { basename } from "node:path";

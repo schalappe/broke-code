@@ -140,7 +140,7 @@ This file describes `bun run eval`: what it runs, its sandbox, its scenarios, it
   without `--code-mode`.
 
   A failed run shows one category and a one-line detail: `malformed`, `wrongTool`, `wrongAnswer`, `stepLimit`,
-  `contextFull`, `providerError`, `wrongEdit` (a file the scenario writes is missing or holds other text, with the
+  `repeatedErrors`, `repeatedReads`, `contextFull`, `providerError`, `wrongEdit` (a file the scenario writes is missing or holds other text, with the
   first differing line), or `workspaceChanged` (the written files are right, or none was asked for, but another file
   changed). The detail holds what the provider wrote, so the per-run lines and the report print each control
   character in it as a `\u` escape; the dump keeps it as written. Each scenario's line of the report also gives the mean number of replies per run that ended `done`

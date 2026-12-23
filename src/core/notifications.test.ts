@@ -152,6 +152,16 @@ describe("the notification of each event", () => {
     );
   });
 
+  test("a turn whose check command did not pass warns, never as a plain finish", async () => {
+    expect(
+      await notificationOf({ kind: "turnEnded", status: "done", checkFailed: true, summary: false, empty: false }),
+    ).toEqual({
+      severity: "warning",
+      message: "broke-code finished its turn, but the check command did not pass.",
+      button,
+    });
+  });
+
   test("a failed turn warns with the chat's message for the failure, without its technical detail", async () => {
     const error = { kind: "unreachable", provider: "Ollama", baseUrl: "http://localhost:1/v1", cause: "ECONNREFUSED" };
     for (const summary of [false, true]) {
@@ -173,7 +183,7 @@ describe("the notification of each event", () => {
 
   test("each halt reason warns with the chat's sentence", async () => {
     const halted = (
-      reason: "stepLimit" | "malformedCalls" | "repeatedErrors" | "contextFull",
+      reason: "stepLimit" | "malformedCalls" | "repeatedErrors" | "repeatedReads" | "contextFull",
       summary = false,
     ): TurnEvent => ({
       kind: "turnEnded",
@@ -194,7 +204,12 @@ describe("the notification of each event", () => {
     });
     expect(await notificationOf(halted("repeatedErrors"))).toEqual({
       severity: "warning",
-      message: "Stopped: the model repeated the same failing tool call three times in a row.",
+      message: "Stopped: the model repeated the same failing tool call three times.",
+      button,
+    });
+    expect(await notificationOf(halted("repeatedReads"))).toEqual({
+      severity: "warning",
+      message: "Stopped: the model repeated the same read five times in a row, with the same result.",
       button,
     });
     expect(await notificationOf(halted("contextFull"))).toEqual({

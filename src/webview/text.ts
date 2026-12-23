@@ -5,6 +5,7 @@
  * conversations, and what the live region announces.
  */
 import * as l10n from "@vscode/l10n";
+import { CHECK_COMMAND, isCheckStep, lastCheck } from "../core/checkCommand";
 import type { ConversationSummary } from "../core/conversation";
 import { resultLineCount, stepResultLines } from "../core/history";
 import type { MentionResult } from "../core/mentions";
@@ -27,6 +28,7 @@ import {
 import type { SkippedProvider } from "../core/providers";
 import type { MentionKind } from "../core/reservedMentions";
 import {
+  describeCheckFailure as describeCheckFailureWith,
   describeEmptySummary as describeEmptySummaryWith,
   describeHalt as describeHaltWith,
 } from "../core/turnEndText";
@@ -215,20 +217,27 @@ export function describeScript(code: string): string {
  * approval showed them (none for a record saved before they were kept); the lines of the file `read_file` returned,
  * from its result's header; the result's lines for the other tools, the lines it had whole when an inner step's trace
  * cut it (`stepResultLines`). A call the user rejected says so, its reason in
- * the expanded result; one auto-approved says so before its status; a write "Undo changes" undid says so first.
+ * the expanded result; one auto-approved, a write or a command, says so before its status; a write "Undo changes" undid
+ * says so first. The check command, which no call asked for, says it is automatic instead.
  * Model-facing messages are English, never localized.
  */
 export function describeToolStep(step: ChatEntry & { role: "tool" }): string {
   if (step.status === "malformed") return step.text.split("\n")[0] ?? "";
   if (step.approval === "rejected") return l10n.t("rejected by you");
   if (stepNote(step) !== undefined) return l10n.t("you answered");
-  const ending = step.name === "run_command" ? describeCommandEnding(step.text) : undefined;
-  if (ending !== undefined) return l10n.t("{0}, {1}", ending, describeLines(stepResultLines(step)));
-  const size = stepSize(step);
-  const ok = size === undefined ? l10n.t("ok") : l10n.t("ok, {0}", size);
-  const status = step.status === "ok" ? ok : l10n.t("error, {0}", describeLines(stepResultLines(step)));
+  const status = describeOutcome(step);
+  if (isCheckStep(step) && describeCommandEnding(step.text) !== undefined) return l10n.t("automatic, {0}", status);
   const approved = step.approval === "auto" ? l10n.t("auto-approved, {0}", status) : status;
   return step.undone ? l10n.t("undone, {0}", approved) : approved;
+}
+
+/** How a call ended and its size: a command's own ending when it ran, else `ok` or `error`. */
+function describeOutcome(step: ChatEntry & { role: "tool" }): string {
+  const ending = step.name === "run_command" || isCheckStep(step) ? describeCommandEnding(step.text) : undefined;
+  if (ending !== undefined) return l10n.t("{0}, {1}", ending, describeLines(stepResultLines(step)));
+  if (step.status !== "ok") return l10n.t("error, {0}", describeLines(stepResultLines(step)));
+  const size = stepSize(step);
+  return size === undefined ? l10n.t("ok") : l10n.t("ok, {0}", size);
 }
 
 /**
@@ -403,7 +412,8 @@ export function describeAnnouncement(previous: ChatState, next: ChatState): stri
   if (call && !runningCall(previous)) {
     // [>]: A script is announced once, as its call shows, by its size: never its code, nor again after each approval.
     if (call.name === "run_script") return shownCall(previous) === undefined ? describeRunningScript(call) : undefined;
-    if (call.name === "run_command" && call.args.command !== undefined) return l10n.t("Running {0}", call.args.command);
+    const command = call.name === "run_command" || call.name === CHECK_COMMAND;
+    if (command && call.args.command !== undefined) return l10n.t("Running {0}", call.args.command);
     const argument = mainArgument(call.name, call.args);
     return argument === undefined
       ? l10n.t("Running {0}", call.name)
@@ -415,8 +425,13 @@ export function describeAnnouncement(previous: ChatState, next: ChatState): stri
   if (before?.role !== "assistant" || after?.role !== "assistant") return undefined;
   if (before.status !== "waiting" && before.status !== "streaming") return undefined;
   switch (after.status) {
-    case "done":
-      return after.call ? undefined : l10n.t("Reply finished.");
+    case "done": {
+      if (after.call) return undefined;
+      // [>]: Never "finished" alone over a check that failed, whether the turn goes on to fix it or ends there. A
+      // summary answers nothing the check ran on, so it never repeats that failure.
+      const check = after.summary ? undefined : lastCheck(next.entries, next.entries.length - 1);
+      return (check && describeCheckFailure(check)) ?? l10n.t("Reply finished.");
+    }
     case "stopped":
       return l10n.t("Stopped");
     case "halted":
@@ -426,7 +441,10 @@ export function describeAnnouncement(previous: ChatState, next: ChatState): stri
   }
 }
 
-function describeRunningScript(call: ReplyCall): string {
+/** A call as the live region names it. */
+type NamedCall = Pick<ReplyCall, "name" | "args">;
+
+function describeRunningScript(call: NamedCall): string {
   const lines = resultLineCount(call.args.code ?? "");
   return lines === 1 ? l10n.t("Running a script of 1 line") : l10n.t("Running a script of {0} lines", lines);
 }
@@ -440,10 +458,17 @@ function shownCall(state: ChatState): ReplyCall | undefined {
 
 /**
  * The call the reply in flight runs now, as the host marks it (`ChatState.callRunning`): a call that waits on a
- * decision or an answer, or whose request was rejected, cancelled, or answered, is not running.
+ * decision or an answer, or whose request was rejected, cancelled, or answered, is not running. The check command
+ * reads as one while it runs.
  */
-function runningCall(state: ChatState): ReplyCall | undefined {
+function runningCall(state: ChatState): NamedCall | undefined {
+  if (state.checkRunning !== undefined) return { name: CHECK_COMMAND, args: { command: state.checkRunning } };
   return state.callRunning ? shownCall(state) : undefined;
+}
+
+/** The wording of a check that did not pass, with the panel's translator; see `describeCheckFailure` in the core. */
+export function describeCheckFailure(step: ChatEntry & { role: "tool" }): string | undefined {
+  return describeCheckFailureWith(step, l10n);
 }
 
 /** The empty summary's wording with the panel's translator; see `describeEmptySummary` in the core. */

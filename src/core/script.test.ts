@@ -159,6 +159,11 @@ describe("runScript", () => {
     expect(lines[2000]).toBe("[truncated: 100 more lines not shown]");
   });
 
+  test("a blank line at the cut is kept and counted as shown", async () => {
+    const result = await script(String.raw`return "x\n".repeat(1999) + "\nlast";`);
+    expect(result.text).toBe(`${"x\n".repeat(1999)}\n[truncated: 1 more lines not shown]`);
+  });
+
   test("keeps the error line when the output is cut", async () => {
     const result = await script("for (let i = 1; i <= 2100; i++) console.log(i); throw new Error('late');");
     expect(result.text).toEndWith(

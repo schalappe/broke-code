@@ -41,7 +41,8 @@ export function fileAt<T>(files: Record<string, T>, path: string): T | undefined
 /**
  * Why a run failed, one per failed run. `malformed`: a malformed call halted the turn, or the turn had one and missed
  * the check. `wrongTool`: no tool step got what the scenario needed. `wrongAnswer`: the turn ended `done` without the
- * value. `stepLimit`, `contextFull`: the turn halted on that limit. `providerError`: a reply failed. `wrongEdit`: a
+ * value. `stepLimit`, `contextFull`: the turn halted on that limit. `repeatedErrors`, `repeatedReads`: it halted on a
+ * loop. `providerError`: a reply failed. `wrongEdit`: a
  * file the scenario asks to write is missing or holds other text, so the write had the wrong content or went to the
  * wrong place (any other file it changed is named too). `workspaceChanged`: every file the scenario asks to write is
  * right, or it asks for none, but another file was added, removed, or changed.
@@ -49,6 +50,7 @@ export function fileAt<T>(files: Record<string, T>, path: string): T | undefined
 export type FailureCategory =
   | "malformed"
   | "repeatedErrors"
+  | "repeatedReads"
   | "wrongTool"
   | "wrongAnswer"
   | "stepLimit"
@@ -427,8 +429,8 @@ function dispatchLog(): string {
 }
 
 /**
- * Read past the first 2,000 lines: the code on the last line of a 2,400-line log. The first read is cut at line 2,000
- * and its note names the `start_line` to read on from; the message names neither the tool, its arguments, a line
+ * Read past the first 2,000 lines: the code on the last line of a 2,400-line log. The first read is cut at line 2,000,
+ * or before when the model's ratio leaves less room (`resultBudget`), and its note names the `start_line` to read on from; the message names neither the tool, its arguments, a line
  * number, nor a word of the last line, so `search` has no pattern to find it. Passes when an `ok` `read_file` step
  * called with a `start_line` holds the code, the answer holds it, and no file changed; without such a step it is
  * `wrongTool`, a `search` that found the code included: the scenario measures that the model follows the note. Every

@@ -58,7 +58,8 @@ provider that supports them (ADR 0001), so one contract covers the internal serv
 - Four modes of one agent: Ask (each write waits for Accept or Reject, each command for Run), Auto-edit (writes are
   accepted at once), Full access (writes and commands at once, commands in a sandbox that keeps their writes in the
   workspace, denied commands refused), Plan (the read tools and `ask_user` only, and `run_script` limited to them
-  with Code Mode on) (ADR 0002, ADR 0005).
+  with Code Mode on) (ADR 0002, ADR 0005). In Ask and Auto-edit, "Always run" lets one exact command run without asking,
+  in the same sandbox.
 - The way back: "Undo changes" for a turn's writes, Retry, Continue, and Edit on the last turn.
 - Mentions (`@file`, `@folder`, `@problems`, `@diff`, `@selection`), slash commands (`/new`, `/model`, `/compact`,
   skills), queued messages, saved conversations per workspace with History.
@@ -88,8 +89,8 @@ provider that supports them (ADR 0001), so one contract covers the internal serv
 1. **It works where the others fail.** The body tool call contract comes first; nothing may depend on native tool
    calling, which stays an opt-in per provider.
 2. **Speed and flow win a conflict.** When two qualities pull apart, prefer the fewest steps between the request and
-   the result (maintainer decision, 2026-11-12). The guards on record (a command always waits for Run, a write waits
-   in Ask) are decisions of their own and change only by a new decision, not by this principle.
+   the result (maintainer decision, 2026-11-12). The guards on record (a command waits for Run outside Full access
+   unless the user always runs it, a write waits in Ask) are decisions of their own and change only by a new decision, not by this principle.
 3. **Never silent.** A failure, a refusal, and a partial success each say what happened, in words.
 4. **Native to the editor.** The panel takes the theme's colors and the user's fonts, and uses VS Code's own UI
    where it has one.

@@ -263,6 +263,8 @@ gets the header `lines 1-2000 of T` and the notice `[truncated: N more lines not
 the first read of a long file never has a range, so the notice is where the model learns it can read on. The bench's
 `range` scenario measures that the model follows it; the bench rejects its commands, since `tail -n 1` found the
 answer without the notice in 2 of 10 `gemma4` runs. Mentions and the other tools keep their wording.
+(Amended 2026-12-23, last addendum: the cut may come before line 2,000, and `search` and `list_files` have their own
+notices.)
 
 ## Addendum (2026-11-13): the request asks for usage
 
@@ -315,6 +317,27 @@ form carries such code.
 as calls, and `gemma4` `rename` went back to 9/10 (5/10 before). `gemma4` `ask` stays at 7/10 under `--code-mode`
 (9/10 without it): open, and unrelated to this rule, since its failures renamed both functions without calling
 `ask_user` (`docs/eval.md`).
+
+## Addendum (2026-12-23): a tool result is sized to the model's context
+
+Requested by the maintainer (schalappe). A result was cut at 2,000 lines whatever the model's context. By the estimate,
+2,000 ordinary lines of code are about 29,500 tokens, over the room of a 32,768-token context, and the last 3 results
+are never left out, so one read ended the turn on `contextFull`. A result now holds at most a fifth of the context, in
+characters at the model's learned ratio (ADR 0006); the 2,000-line and byte caps stay, and the smaller wins. The call
+format and the parser are unchanged.
+
+- `read_file` cuts at a whole line and its notice names the `start_line` to read on from, as before. A line that alone
+  passes the budget shows its start, and the notice names the line after it, so the model does not ask for it again.
+- `search` and `list_files` now tell the model to narrow the search: they take no line range to read on with.
+- `run_command` keeps its start and a longer end, and what a `run_script` script prints is cut the same way as a read.
+  A call a script makes has no budget, since its result does not go to the model.
+- The descriptions of the four tools say that a result may be shorter than 2,000 lines.
+
+**Cost, accepted.** With a small context, the model reads a long file in more calls. A ratio that falls after a result
+was cut does not cut it again, so results sized at a high ratio may still fill the context.
+
+**Not measured.** The eval was not run with the new descriptions, notices, and cuts: no local Ollama was available.
+The bench runs the same controller and tools, so its next run covers them.
 
 ## Addendum (2026-12-23): the example call is a real call
 

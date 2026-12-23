@@ -16,6 +16,7 @@ import {
 } from "react";
 import Markdown, { type Components, type ExtraProps } from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { CHECK_COMMAND, endingCheck } from "../core/checkCommand";
 import {
   type ConversationMatch,
   type ConversationSummary,
@@ -84,6 +85,7 @@ import {
 import { moveHighlight, optionId, SuggestionMenu } from "./SuggestionMenu";
 import {
   describeAnnouncement,
+  describeCheckFailure,
   describeContextTitle,
   describeContextUsage,
   describeEmptySummary,
@@ -208,6 +210,7 @@ export function App({
               conversationId={state.conversationId}
               entries={state.entries}
               scriptSteps={state.scriptSteps}
+              checkRunning={state.checkRunning}
               approval={state.approval}
               question={state.question}
               rateLimit={state.rateLimit}
@@ -860,7 +863,8 @@ export function ConversationList({
 
 /**
  * `approval` and `question`: the request open, an approval or a question, shown on the last reply, the one in flight;
- * so are `rateLimit`, the rate limit wait holding its request, its time written for `language`, and `scriptSteps`, the steps the script in flight completed. `undo`: "Undo changes", shown under the
+ * so are `rateLimit`, the rate limit wait holding its request, its time written for `language`, `scriptSteps`, the steps the script in flight completed, and
+ * `checkRunning`, the check command running on its final answer. `undo`: "Undo changes", shown under the
  * reply it names, with "Changed files" (`changedFiles`), and the last undo's outcome under the reply it undid. Retry and Continue show under the last turn's
  * reply (`lastTurnActions`), enabled when `canAct` (Send would act). `implementIn`: Plan is on, and this is the mode
  * it leaves for, so the final answer (`hasFinalAnswer`) also offers "Implement in ... mode". `hidden`: History shows
@@ -873,6 +877,7 @@ function Conversation({
   conversationId,
   entries,
   scriptSteps,
+  checkRunning,
   approval,
   question,
   rateLimit,
@@ -890,6 +895,7 @@ function Conversation({
   conversationId: string;
   entries: ChatEntry[];
   scriptSteps?: ToolStepEntry[];
+  checkRunning?: string;
   approval?: PendingApproval;
   question?: PendingQuestion;
   rateLimit?: RateLimitWait;
@@ -961,6 +967,7 @@ function Conversation({
   const entry = (index: number) => {
     const shown = entries[index]!;
     const group = shown.role === "assistant" ? toolGroup(entries, index) : undefined;
+    const check = shown.role === "assistant" && !shown.summary ? endingCheck(entries, index) : undefined;
     const rendered = (
       <Entry
         key={index}
@@ -971,6 +978,8 @@ function Conversation({
         // [>]: Live, the script's completed calls are staged in the state; once it ends they are entries of its group.
         inner={index === entries.length - 1 && replying ? (scriptSteps ?? []) : (group?.inner ?? [])}
         step={group?.result}
+        checkRunning={index === entries.length - 1 ? checkRunning : undefined}
+        checkFailure={check && describeCheckFailure(check)}
         approval={index === entries.length - 1 ? approval : undefined}
         question={index === entries.length - 1 ? question : undefined}
         rateLimit={index === entries.length - 1 ? rateLimit : undefined}
@@ -1118,7 +1127,8 @@ function Fold({ counts, children }: { counts: FoldCounts; children: ReactNode })
  * One entry of the conversation, with its neighbours: a tool step shows inside the reply that owns it (`owned`: its
  * tool group, `toolGroup`), given to that reply as `inner`, the steps its script made, and `step`, its own result.
  * `approval`, `question`, and `rateLimit`: the request open and the rate limit wait, given to the last entry only;
- * `language`, for its time. `undo`, `changedFiles`, and `undone`: "Undo changes", "Changed files",
+ * `language`, for its time. `checkRunning`: the check command running on the last reply; `checkFailure`: what the turn's
+ * last check says when it did not pass, given to the turn's last reply. `undo`, `changedFiles`, and `undone`: "Undo changes", "Changed files",
  * and the last undo's files, given to the reply they belong to. `turnActions`: Retry and Continue, given to the last turn's reply. `earlier`: a user
  * message a later one follows, which keeps only the outline of the latest one's block.
  */
@@ -1129,6 +1139,8 @@ function Entry({
   next,
   inner,
   step,
+  checkRunning,
+  checkFailure,
   approval,
   question,
   rateLimit,
@@ -1144,6 +1156,8 @@ function Entry({
   next?: ChatEntry;
   inner: readonly ToolStepEntry[];
   step?: ToolStepEntry;
+  checkRunning?: string;
+  checkFailure?: string;
   approval?: PendingApproval;
   question?: PendingQuestion;
   rateLimit?: RateLimitWait;
@@ -1183,6 +1197,8 @@ function Entry({
           entry={entry}
           inner={inner}
           step={step}
+          checkRunning={checkRunning}
+          checkFailure={checkFailure}
           approval={approval}
           question={question}
           rateLimit={rateLimit}
@@ -1207,7 +1223,8 @@ function Entry({
  * One reply of an agent turn: its reasoning, its answer as Markdown less its call block, the row of its tool step
  * (`step`: its group's own step), for a `run_script` call first the script's row and the rows of the calls its script
  * made (`inner`), one level in, the decision or the answer its call waits on (`approval` or `question`, the request
- * open, given while this is the last reply), in one `decision` block with the call's row, how the turn ended when it ended here, the files the held
+ * open, given while this is the last reply), in one `decision` block with the call's row, the row of
+ * the check command running on its final answer (`checkRunning`), how the turn ended when it ended here, the turn's last check when it did not pass (`checkFailure`), the files the held
  * turn changed (`changedFiles`), what the last undo did (`undone`), then one row of the turn's actions: Retry and Continue (`turnActions`) when this is the last turn's
  * reply, and "Undo changes" (`undo`) when this is the last reply of the turn whose writes are held.
  */
@@ -1215,6 +1232,8 @@ function Reply({
   entry,
   inner,
   step,
+  checkRunning,
+  checkFailure,
   approval,
   question,
   rateLimit,
@@ -1227,6 +1246,8 @@ function Reply({
   entry: ChatEntry & { role: "assistant" };
   inner: readonly ToolStepEntry[];
   step?: ToolStepEntry;
+  checkRunning?: string;
+  checkFailure?: string;
   approval?: PendingApproval;
   question?: PendingQuestion;
   rateLimit?: RateLimitWait;
@@ -1237,6 +1258,8 @@ function Reply({
   turnActions?: TurnActionsProps;
 }) {
   const { call } = entry;
+  // [>]: While it runs, the check command shows as a call's row does, though no call of the reply asked for it.
+  const pending = checkRunning === undefined ? call : { name: CHECK_COMMAND, args: { command: checkRunning } };
   const script = call?.name === RUN_SCRIPT ? (call.args.code ?? "") : undefined;
   const answer = shownAnswer(entry);
   const inFlight = entry.status === "waiting" || entry.status === "streaming";
@@ -1280,11 +1303,13 @@ function Reply({
           <Question key={asked.id} question={asked} />
         </div>
       ) : (
-        call && <ToolStep call={call} outcome={unfinished} />
+        pending && <ToolStep call={pending} outcome={unfinished} />
       )}
       {/* [>]: Text still arriving: a breathing mark after it, so a stalled stream and a live one look different. Not a
       live region: the reply's end is announced. */}
-      {entry.status === "streaming" && answer !== "" && !call && <span className="streaming-mark" aria-hidden="true" />}
+      {entry.status === "streaming" && answer !== "" && !pending && (
+        <span className="streaming-mark" aria-hidden="true" />
+      )}
       {entry.status === "waiting" && <WaitingNote rateLimit={rateLimit} language={language} />}
       {entry.status === "stopped" && <p className="mark">{l10n.t("Stopped")}</p>}
       {/* [>]: Every halt, a full context's included, is a past ending: the block over the message box says while the
@@ -1292,6 +1317,7 @@ function Reply({
       {entry.status === "halted" && entry.haltReason && (
         <p className="mark">{describeHalt(entry.haltReason, entry.summary)}</p>
       )}
+      {checkFailure !== undefined && !inFlight && <p className="mark check-failed">{checkFailure}</p>}
       {entry.summary && entry.status === "done" && entry.content.trim() === "" && (
         <p className="mark">{describeEmptySummary()}</p>
       )}
@@ -1708,10 +1734,11 @@ const RUN_SCRIPT = "run_script";
 
 /**
  * The call an approval asks about, as its decision row shows it when a script made it: its tool, with the command
- * the user runs or the path the change writes.
+ * the user runs, and its folder when the script named one, or the path the change writes.
  */
-function requestedCall({ kind, tool, summary }: PendingApproval): PendingCall["call"] {
-  return { name: tool, args: kind === "command" ? { command: summary } : { path: summary } };
+function requestedCall({ kind, tool, summary, cwd }: PendingApproval): PendingCall["call"] {
+  if (kind === "write") return { name: tool, args: { path: summary } };
+  return { name: tool, args: { command: summary, ...(cwd ? { cwd } : {}) } };
 }
 
 /**
@@ -1792,12 +1819,12 @@ function ToolStep(props: { result: ChatEntry & { role: "tool" } } | PendingCall)
   );
 }
 
-/** The tool whose step row shows its whole command. */
-const RUN_COMMAND = "run_command";
+/** The steps whose row shows its whole command: `run_command`'s and the check command's. */
+const COMMAND_STEPS: ReadonlySet<string> = new Set(["run_command", CHECK_COMMAND]);
 
 /** A step row's class: a command's row wraps, so its command block takes a line of its own. */
 function stepRowClass(tool: string): string {
-  return tool === RUN_COMMAND ? "step-row command" : "step-row";
+  return COMMAND_STEPS.has(tool) ? "step-row command" : "step-row";
 }
 
 /**
@@ -1811,8 +1838,11 @@ function useDecisionKeys(open: boolean) {
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
       const decision = decisionKey(event, document.activeElement);
       if (!decision) return;
-      const buttons = document.querySelectorAll<HTMLButtonElement>(".decision .approval .actions button");
-      const target = buttons[decision === "approve" ? 0 : 1];
+      // [>]: By the key each button names, not its place: "Always run" names none, so no key ever reaches it.
+      const keys = decision === "approve" ? "Meta+Enter" : "Meta+Backspace";
+      const target = document.querySelector<HTMLButtonElement>(
+        `.decision .approval .actions button[aria-keyshortcuts="${keys}"]`,
+      );
       if (!target) return;
       event.preventDefault();
       target.click();
@@ -1855,8 +1885,8 @@ function Approval({ approval }: { approval: PendingApproval }) {
 
 /**
  * A write's line counts and Show change, which brings its diff back, then Accept, Reject, and the optional reason sent
- * with a rejection, for `approval`. Each decision carries the request's id, so the host ignores one for a request
- * already closed; a blank reason is left out. Only the buttons decide: no key in the reason field does.
+ * with a rejection, for `approval`; a command has Run, after "Always run" when the host offers it. Each decision carries
+ * the request's id, so the host ignores one for a request already closed; a blank reason is left out. Only the buttons decide: no key in the reason field does.
  */
 export function ApprovalControls({
   approval,
@@ -1904,6 +1934,19 @@ export function ApprovalControls({
         onChange={(event) => setReason(event.target.value)}
       />
       <div className="actions">
+        {/* [>]: First in the DOM, so Shift+Tab from the message box still reaches Reject, then Run. */}
+        {approval.alwaysRun && (
+          <button
+            type="button"
+            className="secondary"
+            title={l10n.t(
+              "Run this exact command now, and later without asking, in the sandbox that keeps writes inside the workspace",
+            )}
+            onClick={() => post({ type: "alwaysRun", id })}
+          >
+            {l10n.t("Always run")}
+          </button>
+        )}
         <button
           type="button"
           title={command ? l10n.t("Run (⌘Enter)") : l10n.t("Accept (⌘Enter)")}
@@ -2007,7 +2050,7 @@ export function QuestionControls({
  * it runs in when the model named one.
  */
 function StepHead({ name, args }: { name: string; args: Record<string, string> }) {
-  if (name === RUN_COMMAND && args.command !== undefined) {
+  if (COMMAND_STEPS.has(name) && args.command !== undefined) {
     return (
       <>
         <span className="step-tool">{name}</span>
@@ -2652,7 +2695,7 @@ function describeMode(mode: Mode): string {
     case "ask":
       return l10n.t("Each change waits for Accept or Reject.");
     case "autoEdit":
-      return l10n.t("Changes are written without asking. Commands still wait for Run.");
+      return l10n.t("Changes are written without asking. Commands still wait for Run, except those you always run.");
     case "fullAccess":
       return l10n.t(
         "Changes are written and commands run without asking. Commands run in a sandbox that keeps their writes inside the workspace, and denied commands are refused.",

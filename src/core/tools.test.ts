@@ -763,7 +763,7 @@ describe("search", () => {
     });
   });
 
-  test("cuts output over 2,000 lines with the mention notice", async () => {
+  test("cuts output over 2,000 lines with a notice to narrow the search", async () => {
     await mkdir(join(app.path, "many"));
     await writeFile(join(app.path, "many", "hits.txt"), "hit\n".repeat(2500));
     const result = await run("search", { pattern: "hit", path: "many" });
@@ -772,7 +772,9 @@ describe("search", () => {
     expect(lines).toHaveLength(2001);
     expect(lines[0]).toBe("many/hits.txt:1:hit");
     expect(lines[1999]).toBe("many/hits.txt:2000:hit");
-    expect(lines[2000]).toBe("[truncated: 500 more lines not shown]");
+    expect(lines[2000]).toBe(
+      "[truncated: 500 more lines not shown; narrow the search with a more precise pattern or a path]",
+    );
   });
 
   test("returns the matches of a run that could not read every file, with ripgrep's message, as a partial success", async () => {
@@ -936,6 +938,29 @@ describe("search", () => {
     expect(none.status).toBe("ok");
     expect(none.text).toContain("No match before the search stopped after 0.5 seconds.");
     expect(none.text).toContain(message);
+  });
+
+  test("long messages about unreadable paths leave the matches their room in the budget", async () => {
+    const messages = `i=0; while [ $i -lt 200 ]; do echo "rg: locked-$i.ts: Permission denied" >&2; i=$((i+1)); done`;
+    const match = "early.ts:1:early";
+    const failing = await fakeRipgrep("many-errors-rg", `echo '${match}'\n${messages}\nexit 2`);
+    const slow = await fakeRipgrep("many-errors-slow-rg", `echo '${match}'\n${messages}\nexec sleep 30`);
+    // [>]: The budget of an 8,192-token context at 2 characters per token.
+    const resultBudget = 3276;
+    for (const binary of [failing, slow]) {
+      const { status, text } = await runReadTool(
+        { name: "search", args: { pattern: "early" } },
+        [app],
+        { ripgrepCandidates: [binary], searchTimeoutMs: 2000 },
+        new AbortController().signal,
+        { resultBudget },
+      );
+      expect(status).toBe("ok");
+      expect(text.length).toBeLessThanOrEqual(resultBudget);
+      expect(text).toStartWith(`${match}\n`);
+      expect(text).toContain("\n\nSome paths could not be searched:\nrg: locked-0.ts: Permission denied\n");
+      expect(text).toEndWith("…");
+    }
   });
 
   test("relativizes output and messages of a workspace whose root is the filesystem root", async () => {

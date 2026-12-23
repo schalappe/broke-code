@@ -22,8 +22,8 @@ This file says which file holds which responsibility. Update it when a module ga
   reported usage taught; one instance, made by the host, shared by the chat controller, the commit message, and
   "Edit selection"), the CA trust and certificate error classification (`tls.ts`), the SSE reader, the typed provider
   errors and their wording (`providerError.ts`: `describeProviderError` with a translator, for the panel and the
-  host's notifications), the sentences of a halted turn and of an empty summary (`turnEndText.ts`: `describeHalt` and
-  `describeEmptySummary` with a translator, for the panel and the host's notifications), the turn notifications
+  host's notifications), the sentences of a halted turn, of a check command that did not pass, and of an empty summary
+  (`turnEndText.ts`: `describeHalt`, `describeCheckFailure`, and `describeEmptySummary` with a translator, for the panel and the host's notifications), the turn notifications
   (`notifications.ts`: `TurnEvent`, what the chat controller reports through its optional `turnEvents` port;
   `notifyTurnEvent`, at most one notification per event from the view's visibility, the window's focus, and the user
   value of `brokeCode.notifications`, its severity and text, a command cut to its first line, and "Show chat" over the
@@ -76,7 +76,7 @@ This file says which file holds which responsibility. Update it when a module ga
   panel showed), the model list (`modelList.ts`: `emptyModelsLabel`, why the list is empty, for the
   header's select and the Quick Pick; `modelChoices`, the rows `/model` opens; `chooseModel`, the `/model` pick over a
   pick port the host fills with `showQuickPick`), workspace file access (`workspaceFiles.ts`: the inside-workspace check and its read-only
-  roots (the loaded skills' folders outside the workspace, for reads only), capped reads, a PDF (`isPdfPath`) read as its PDF text on request (`pdf`) and as binary otherwise, one-level listings, line truncation and `cutLineRange`, the line range `read_file` shows, the write boundary (which refuses a PDF) and atomic writes, `removeWorkspaceFile`, the remove with the write's checks, with `node:fs`), mentions (`mentions.ts`: token detection, picked and typed
+  roots (the loaded skills' folders outside the workspace and the command output folder, for reads only), capped reads, a PDF (`isPdfPath`) read as its PDF text on request (`pdf`) and as binary otherwise, one-level listings, line truncation and `cutLineRange`, the line range `read_file` shows, the write boundary (which refuses a PDF) and atomic writes, `removeWorkspaceFile`, the remove with the write's checks, with `node:fs`), mentions (`mentions.ts`: token detection, picked and typed
   mentions merged, reading, the text the model receives, and `cutToMentionCaps`, the cut of a reserved mention's text),
   the PDF text (`pdfText.ts`: `readPdfText`, the slots that bound simultaneous PDF reads and their wait, Stop,
   PDFKit run as `osascript` under `sandbox-exec` with `PDF_SANDBOX_PROFILE`, the checked bytes over stdin, its time
@@ -122,21 +122,29 @@ This file says which file holds which responsibility. Update it when a module ga
   offers, and `PLAN_BLOCKED_TOOLS`), the turn limits (`limits.ts`: `brokeCode.maxToolSteps`, `brokeCode.contextSizes`, and `brokeCode.autoCompact` parsing,
   `userLimits`, their user values only, `StepCount`, the one step count of a turn, which direct calls and a script's
   calls share,
-  the token estimate at a model's characters per token and the most characters that fit, exact in tenths, the
+  the token estimate at a model's characters per token and the most characters that fit, exact in tenths,
+  `resultBudget`, the most characters of one tool result, the
   context-full threshold, the typed size check, and `brokeCode.commandTimeoutSeconds` parsing), the failure-loop
   detector (`failureLoop.ts`: `FailureLoopTracker`, `MAX_REPEATED_ERRORS`, and `REPEATED_ERROR_NUDGE`, which nudges on
-  the second consecutive matching tool error and halts on the third with `repeatedErrors`),
+  the second matching tool error, reads between them or not, and halts on the third with `repeatedErrors`;
+  `MAX_REPEATED_READS` and `REPEATED_READ_NUDGE`, a note on the third identical read in a row and a halt on the fifth
+  with `repeatedReads`; `chatController.ts` starts a new tracker on a user's rejection instead of recording it),
   the command tool (`commands.ts`: `RUN_COMMAND_TOOL`, `runCommandTool` checks the call and the folder and asks the
   approval, `runCommand` runs an approved command in its own process group with an injected shell and timeout, and,
   when given (the eval bench only), `environment`, the child's whole environment in place of the host's, and
   `launcher`, a program and its arguments placed before `<shell> -c <command>`, and
-  `commandShell` picks the shell), and the read tools (`tools.ts`: `list_files` over the mention reader, `read_file` over the same read and its own line range, header, and notice, `search`
+  `commandShell` picks the shell), its output (`commandOutput.ts`: `CapturedOutput` keeps the start and end of a stream
+  in 1 MiB and cuts it for the result, `outputSections` shares the result's room between stdout and stderr, `CommandOutputFiles` is the port a cut output is saved through, and
+  `TemporaryOutputFiles` saves it in the window's temporary folder), the cut of a result to its budget
+  (`resultBudget.ts`: `fitResult`, which counts the header and notice too, `firstLines`, `leadingLines`, and the cut of one long line), and the read tools (`tools.ts`: `list_files` over the mention reader, `read_file` over the same read and its own line range, header, and notice, `search`
   over ripgrep with its candidate paths, PDF files left out (`SKIP_PDF_ARGS`, `isPdfPath`), bounded `ok` or `error` results, each also reaching the loaded skills' folders
   by absolute path), the write tools (`writeTools.ts`:
   `write_file` and `edit_file` plan a change `{ path, target, before, after }` and never write; an applier port writes
   it, `fileApplier` straight to disk for the tests and the eval, `approvalApplier` around it in the extension: the
   unsaved-editor check, the approval request, then the write; an applier's result carries `written`, the file's real
-  path, only when that change was written), the recorded changes (`recordedChanges.ts`: `recordingApplier`, opt-in,
+  path, only when that change was written), the error report of a written change (`errorReport.ts`: `reportingApplier`
+  around the approval and the write, `ErrorWatch`, which asks for the errors of a TypeScript or JavaScript file and waits
+  for those of another language to settle, with an injectable clock, and the `FileDiagnostics` port the host fills), the recorded changes (`recordedChanges.ts`: `recordingApplier`, opt-in,
   records into `RecordedChanges` each change its applier reports `written`, one `RecordedFile` per file, calling its
   `onRecord` with that file after each; `has`, whether a file is still in the set;
   `RecordedChanges.restore`, the per-file restore over the workspace roots and an unsaved-changes port, each file
@@ -147,11 +155,15 @@ This file says which file holds which responsibility. Update it when a module ga
   rejection text, and the decisions of the editor side: which change diffs to close,
   the unsaved-editor check over the open documents, the mode setting from its user value), Full access
   (`fullAccess.ts`: the denied commands and their match, the sandbox profile and the launcher a sandboxed command runs
-  with), the question tool
+  with), the always-run commands (`alwaysRun.ts`: the entries in the workspace memento, read with validation, matched
+  exactly, saved, and removed, and `manageAlwaysRun`, the list that removes them, over ports; the controller decides when
+  one applies), the check command (`checkCommand.ts`: its workspace storage, `checkCommand` and `saveCheckCommand`,
+  `MAX_CHECKS`, the texts its step holds, `isCheckStep`, `lastCheck`, and `endingCheck`, the last check of the turn a
+  reply ends; the controller's `runCheck` runs it), the question tool
   (`askUser.ts`: `ASK_USER_TOOL`, `askUser` checks the question and the options and asks the run context's
   `requestAnswer`, the request beside the approval request; the answer, or a cancellation on Stop), the
   tool runner (`toolRunner.ts`: the read and write tools over the
-  workspace folders, the read tools also over the run's `skillRoots`, each write handed to the applier the host builds
+  workspace folders, the read tools also over the run's `skillRoots` and the command output folder, each write handed to the applier the host builds
   for the run, `run_command` with the command environment the host passes, read at each call, `load_skill` over
   the run's `skills`, `ask_user` only when its caller turns it on, which the extension does, and the eval bench but
   for its baseline run, and `run_script` never listed, run only with the script environment and inner calls the turn
@@ -176,10 +188,10 @@ This file says which file holds which responsibility. Update it when a module ga
   subset, validation, precedence, warnings, the line the extension logs at each send; `LOAD_SKILL_TOOL`, `loadSkill`
   for the model's call, `findSlashSkill`, the skill a `/<name> args` message loads, `loadSkillText`, the load result
   whoever loads, the user's arguments substituted or appended, and `answerSkillQuery`, the `/` menu's answer). the last turn's actions (`lastTurn.ts`: `lastTurnActions`, whether the last turn offers Retry and Continue and
-  under which reply; `unrevertedEffects`, the applied writes and run commands (Run or Full access's auto-approval) a removal from an index leaves on disk;
+  under which reply; `unrevertedEffects`, the applied writes and run commands (Run, or the auto-approval of Full access or of an always-run command) a removal from an index leaves on disk;
   `CONTINUE_TEXT`; `hasFinalAnswer`, whether the conversation ends on a final answer, which "Implement in ... mode"
   needs, and `IMPLEMENT_PLAN_TEXT`). `markdownCode.ts`, `suggestions.ts`, `reservedMentions.ts`, `modelList.ts`, `conversation.ts`,
-  `history.ts`, `lastTurn.ts`, `providerError.ts`, and `turnEndText.ts` import nothing from
+  `history.ts`, `lastTurn.ts`, `checkCommand.ts`, `providerError.ts`, and `turnEndText.ts` import nothing from
   `node:`, since the webview loads them. Unit tests sit next to them as `*.test.ts`, because `bun test` cannot load `vscode`. `tlsFixture.ts`
   generates test certificates with `/usr/bin/openssl` at test time; no private key is committed. `pdfFixture.ts`
   writes the test PDFs by hand and encrypts one with PDFKit at test time; no PDF is committed.
@@ -192,8 +204,9 @@ This file says which file holds which responsibility. Update it when a module ga
   view, API keys in `SecretStorage` and their dialog
   queue, the "Add provider" flow's Quick Pick, input boxes, and settings write in `addProvider.ts`, the
   file index's `findFiles` scan and watcher in `fileIndex.ts`, the turn limits and the command timeout from the user
-  settings and the "Set context size" input box in `contextSizes.ts`, the tool runner's wiring (the ripgrep candidates
-  from `vscode.env.appRoot` and `PATH`, the write tools behind `approvalApplier` around `recordingApplier`, the `undo` port over the workspace folders
+  settings and the "Set context size" input box in `contextSizes.ts`, the "Set the check command" input box in
+  `checkCommand.ts`, the tool runner's wiring (the ripgrep candidates
+  from `vscode.env.appRoot` and `PATH`, the write tools behind `approvalApplier` around `recordingApplier`, all inside `reportingApplier` over what `fileDiagnostics.ts` reads: the documents, their diagnostics, and the answers of the TypeScript extension's `typescript.tsserverRequest` command, the `undo` port over the workspace folders
   and `hasUnsavedChanges`, the command shell from
   `vscode.env.shell`, `$SHELL`, or `/bin/sh`), Code Mode's wiring (the `brokeCode.codeMode` user value, `process.execPath`
   to the core's `hostScriptEnv`, the probe's warning notification, and the setting's change dropping the probe), the
@@ -207,10 +220,11 @@ This file says which file holds which responsibility. Update it when a module ga
   skills of each send, and the same discovery, unlogged, for the `/` menu's `querySkills`; `chatView.ts` answers
   History's `searchConversations` through the action `extension.ts` binds to `answerConversationSearch` over the
   controller's listed conversations, opens the
-  Quick Pick of `chooseModel`, runs `insertCode` over the active text editor, shows a failed mode write, sets the
+  Quick Pick of `chooseModel`, runs `insertCode` over the active text editor, shows a failed mode write or always-run save, sets the
   palette commands' context keys from each published state (`ChatContextKeys`), and wires the
   `DraftQueue` to the view's focus command and `postMessage` (`insertDraft`); `extension.ts` registers `broke-code.focusChat`, `broke-code.addSelectionToChat`,
-  `broke-code.fixDiagnostic`, the chat's palette commands (`CHAT_COMMANDS`), and the code action provider of the quick fix; `commitMessage.ts` registers `broke-code.generateCommitMessage`, its git port over the
+  `broke-code.fixDiagnostic`, `broke-code.manageAlwaysRun` (the core `manageAlwaysRun` over the Quick Pick and the
+  workspace memento), the chat's palette commands (`CHAT_COMMANDS`), and the code action provider of the quick fix; `commitMessage.ts` registers `broke-code.generateCommitMessage`, its git port over the
   built-in Git extension's API, the repository Quick Pick, the replace question, the progress notification, and the
   notifications; `progress.ts` holds the cancellable progress notification the commands outside the chat run their
   request under; `markdownConversion.ts` registers `broke-code.convertToMarkdown`: the active editor's document, its
@@ -251,7 +265,7 @@ This file says which file holds which responsibility. Update it when a module ga
   (`splitInlineCode`).
 - `src/l10n.test.ts`: checks that every `l10n.t` message has a French translation and that the
   `package.nls*.json` files match. `src/manifest.test.ts`: checks the manifest's editor menus: the `broke-code`
-  submenu and the order and conditions of its six entries, the presets and Convert to Markdown in the Command Palette, and Accept and Reject on the edit
+  submenu and the order and conditions of its six entries, the presets, Convert to Markdown, and Manage always-run commands in the Command Palette, and Accept and Reject on the edit
   diff's title bar only.
 - `l10n/bundle.l10n.fr.json`, `package.nls.json`, `package.nls.fr.json`: French strings for the host and
   webview, and the English and French manifest strings. English messages are the keys of `l10n.t`.
