@@ -449,6 +449,7 @@ certificate, a CA file, or an unreachable provider, whose message names the base
 `http.proxy`. |
 | Failed step or chip | The error color on the status text; no block. |
 | Waiting for a decision or an answer | The decision block, in negative, on the thread's solid node. |
+| Turn ending on a check command that did not pass | The turn ending's short rule and small text, the text in the error color (`.mark.check-failed`): the answer above may claim success. |
 | Turn ending (Stopped, halted) | A short rule, then small dim text, a halt on a full context included: it is a past ending, and the warning over the message box says while the context is still full, so it shows once. Over the message box, one warning line, "The conversation fills the model's context.", with "Summarize (/compact)" under it, secondary (`.warning.context-full`); New chat stays in the header only. From three quarters of the size, one notice line there points at `/compact`. |
 | Folded turn (an ended turn of two steps or more) | One small dim row on a double-ring node: what the steps did ("Read 3 files, changed 1 file, ran 1 command"), "N steps" for a fold of other steps only, then the failed and rejected counts in words, then the chevron; it wraps, never cut. |
 | Replacing (Edit on the last message) | The last turn as a group under one line in the full foreground saying that sending replaces it, with Cancel; not dimmed. |

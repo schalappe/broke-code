@@ -4,7 +4,7 @@
  * them. It imports nothing from `vscode` or `node:`, since the webview loads it.
  */
 import type { Translator } from "./modelList";
-import type { HaltReason } from "./protocol";
+import type { ChatEntry, HaltReason } from "./protocol";
 
 /**
  * Why an agent turn halted, translated by `l10n` (`@vscode/l10n` in the webview, `vscode.l10n` in the host); callers
@@ -29,6 +29,16 @@ export function describeHalt(reason: HaltReason, summary: boolean, l10n: Transla
         "Stopped: the conversation fills the model's context. Summarize it with /compact, or start a new chat with New chat.",
       );
   }
+}
+
+/**
+ * What a turn whose last check is `step` says under its last reply when that check did not pass: it still fails, or it
+ * never ran, with the step's text as the cause. `undefined` for a check that passed.
+ */
+export function describeCheckFailure(step: ChatEntry & { role: "tool" }, l10n: Translator): string | undefined {
+  if (step.status === "ok") return undefined;
+  if (step.approval === undefined) return l10n.t("The check command did not run: {0}", step.text);
+  return l10n.t("The check command still fails: it failed the last time it ran.");
 }
 
 /** What a `/compact` that ended `done` with no text says, translated by `l10n` as `describeHalt` is. */

@@ -13,7 +13,9 @@
  */
 import type { ApprovalRequest, Decision, Preview, SettingMode } from "./approval";
 import type { AnswerRequest, QuestionAnswer } from "./askUser";
+import { CHECK_COMMAND, checkCommand, checkRequest, deniedCheckText, lastCheck, MAX_CHECKS } from "./checkCommand";
 import { type ChatMessage, lateReasoning, listModels, type ProviderAccess, streamChat } from "./client";
+import { RUN_COMMAND_TOOL } from "./commands";
 import {
   CONVERSATION_VERSION,
   type ConversationRecord,
@@ -285,8 +287,9 @@ function effortKey(provider: string, model: string): string {
  * changed, with their text before the turn, in memory only. `steps`: the write steps of each file of `changes`, by
  * its real path, tied when the step is recorded to the file its write recorded (`written`: that file, for the call
  * running), never by reading the step's path again; a write recorded without a step (it landed after Stop) has none.
- * `reply`: its last reply, set once it has ended. `ranCommand`: the user ran one of its commands, which no undo
- * reverts. `rows`: "Changed files" as last named (see `nameRows`), one per file of `changes` then; `naming`: bumped
+ * `reply`: its last reply, set once it has ended. `ranCommand`: one of its commands ran, the check command included,
+ * which no undo reverts. `unchecked`: it recorded a write since the check command last ran; `checks`: the times it
+ * ran. `rows`: "Changed files" as last named (see `nameRows`), one per file of `changes` then; `naming`: bumped
  * per naming, so only the latest lands; `named`: the latest naming, which the turn awaits before it ends, so a settled
  * turn shows its rows.
  */
@@ -297,6 +300,8 @@ type Turn = {
   written: string | undefined;
   reply: ChatEntry | undefined;
   ranCommand: boolean;
+  unchecked: boolean;
+  checks: number;
   rows: ChangedRow[];
   naming: number;
   named: Promise<void>;
@@ -763,7 +768,8 @@ export class ChatController {
   /**
    * Send user message with its mentions read now, and run the agent turn: stream the reply, run the body tool call
    * its answer holds, record the tool step, and request again, until a reply holds no call, a limit halts the turn,
-   * the reply fails, or Stop. Limits: the step limit, three malformed calls in a row, and the context budget, checked
+   * the reply fails, or Stop. A turn that wrote a file runs the check command on its final answer (`runCheck`), and a
+   * failure sends it on. Limits: the step limit, three malformed calls in a row, and the context budget, checked
    * before each request, the first included: the oldest tool results are left out of a request that would fill the
    * model's context (see `toHistory`), and one that fills it even so is never sent. The
    * turn reads the settings and Plan once, when it starts: in Plan it offers no tool that writes or runs a command, and a call to a tool
@@ -1016,6 +1022,7 @@ export class ChatController {
       conversation,
       changes: new RecordedChanges((file) => {
         turn.written = file.realPath;
+        turn.unchecked = true;
         this.holdTurn(turn);
         if (this.heldTurn === turn) turn.named = this.nameRows(turn);
       }),
@@ -1023,6 +1030,8 @@ export class ChatController {
       written: undefined,
       reply: undefined,
       ranCommand: false,
+      unchecked: false,
+      checks: 0,
       rows: [],
       naming: 0,
       named: Promise.resolve(),
@@ -1148,12 +1157,23 @@ export class ChatController {
         } else {
           parsed = readBodyReply(run.reply.content, tools, mode);
         }
-        if (parsed.kind === "none") return settle("done");
+        const check = parsed.kind === "none" ? this.checkDue(turn) : undefined;
+        if (parsed.kind === "none" && check === undefined) return settle("done");
         // [!]: Taken before the call runs, so a script's calls count after the script's own step, against what is
         // left. Never refused here: the turn halts below as soon as the count reaches its limit.
         steps.take();
         let step: ChatEntry & { role: "tool" };
-        if (parsed.kind === "call") {
+        if (parsed.kind === "none") {
+          const checked = await this.runCheck(check!, turn, signal);
+          if (!checked) return settle("stopped");
+          // [>]: A check that never ran (denied, no folder) is the user's to settle: the model could change nothing.
+          if (checked.status === "ok" || checked.approval === undefined) {
+            conversation.entries.push(checked);
+            return settle("done");
+          }
+          step = { ...checked, text: `${checked.text}\n\n${checkRequest(turn.checks)}` };
+          malformedInARow = 0;
+        } else if (parsed.kind === "call") {
           const { name, args, start, end } = parsed;
           // [!]: One call per reply. What follows it never reaches the chat or the history: a model that goes on writes
           // calls that never run and results it invented, which it would then read back as true.
@@ -1568,17 +1588,20 @@ export class ChatController {
       if (this.reply?.abort === abort) this.reply = undefined;
       markSettled();
     }
-    this.reportEnd(run.reply);
+    this.reportEnd(run.reply, conversation.entries);
     return { status, reply: run.reply };
   }
 
   /**
    * Tell the events port how the turn whose last reply is `reply` ended, once that reply is settled and published. A
-   * turn that ends `stopped` tells nothing, whatever stopped it.
+   * turn that ends `stopped` tells nothing, whatever stopped it. `entries`: the conversation's, whose last check says
+   * whether a turn that ended `done` left the check command failing; a `/compact` checks nothing.
    */
-  private reportEnd(reply: ChatEntry & { role: "assistant" }): void {
+  private reportEnd(reply: ChatEntry & { role: "assistant" }, entries: readonly ChatEntry[]): void {
     const end = turnEnd(reply);
     if (!end) return;
+    const check = reply.summary ? undefined : lastCheck(entries, entries.length - 1);
+    if (end.status === "done" && check?.status === "error") end.checkFailed = true;
     this.reportEvent({
       kind: "turnEnded",
       ...end,
@@ -1722,6 +1745,55 @@ export class ChatController {
     await unlessAborted(this.save(script.conversation), signal);
     // [>]: The step keeps a trace; the script gets the whole result, or the tool's own value for it when it has one.
     return ran.result.forScript ?? { status: ran.result.status, text: ran.result.text };
+  }
+
+  /**
+   * The check command `turn` runs before it ends on its final answer: only once it recorded a write since the last run,
+   * at most `MAX_CHECKS` times. `undefined`: the turn ends. A Plan turn writes nothing, so it never has one. Read now,
+   * so a command set or cleared during the turn counts.
+   */
+  private checkDue(turn: Turn): string | undefined {
+    return turn.unchecked && turn.checks < MAX_CHECKS ? checkCommand(this.workspaceState) : undefined;
+  }
+
+  /**
+   * Run the check `command` of `turn`, whose final answer is the reply in flight, and build its step: the run of
+   * `run_command`, in the first workspace folder with the usual timeout, accepted without a click in every mode since
+   * the user wrote the command, and so always in the sandbox. A denied command never runs. The step is `auto` once the
+   * command was let run, and holds no approval when nothing ran. `undefined` when `signal` (Stop) aborted first: the
+   * step is dropped, as a call's is.
+   */
+  private async runCheck(command: string, turn: Turn, signal: AbortSignal): Promise<ToolStep | undefined> {
+    turn.unchecked = false;
+    turn.checks += 1;
+    const step = { role: "tool" as const, name: CHECK_COMMAND, args: { command } };
+    const denied = deniedEntry(command, this.readDeniedCommands());
+    if (denied !== undefined) return { ...step, status: "error", text: deniedCheckText(denied) };
+    this.state.checkRunning = command;
+    this.emit();
+    // [>]: On its way to the disk before the command ends, so a crash meanwhile keeps the answer.
+    void this.save(turn.conversation);
+    let ran = false;
+    const context: ToolContext = {
+      signal,
+      requestApproval: async () => {
+        ran = true;
+        turn.ranCommand = true;
+        return { kind: "accept", sandbox: true };
+      },
+      requestAnswer: async () => ({ kind: "cancel" }),
+      skills: [],
+      skillRoots: [],
+      sentSkillRoots: [],
+      changes: turn.changes,
+    };
+    const result = await unlessAborted(
+      this.runTool({ name: RUN_COMMAND_TOOL.name, args: { command } }, context),
+      signal,
+    );
+    this.state.checkRunning = undefined;
+    if (!result) return undefined;
+    return { ...step, status: result.status, text: result.text, ...(ran ? { approval: "auto" as const } : {}) };
   }
 
   /** The tools a script of a turn in `mode` may name only to be refused: in Plan, those Plan leaves out. */

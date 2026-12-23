@@ -452,6 +452,22 @@ Unlike the file tools, a command can go outside the workspace. It runs with your
 delete anything you can. broke-code checks only the folder it starts in. Your approval is the guard, so read the whole
 command before you click **Run**.
 
+A turn can also check its own work. Run **broke-code: Set the check command** from the Command Palette and type a
+command, such as `bun test`. When a turn that changed files reaches its answer, broke-code runs that command by
+itself, without asking, in the first workspace folder. It runs in the Full access sandbox whatever the mode, with the
+same time limit as any command. broke-code keeps it for the workspace, never in a setting, so a repository cannot
+bring its own. Leave the box empty to turn it off, which is the default.
+
+- The chat shows each run as a **check_command** row under the answer, marked automatic. It counts as one tool step.
+- If it fails, the agent reads the output and goes on. It runs again only after the agent changed another file, and at
+  most twice per turn. If the last run failed, a red line under the last answer says the check command still fails.
+- A command on the denied list does not run, and the chat says why.
+- It does not run in Plan, after **Stop**, or after a turn that failed or reached a limit. **Stop** also ends a check
+  that is running.
+
+The command runs the code the agent just wrote, without your click. The sandbox limits what it can write, not what it
+can read or send over the network. **Undo changes** does not undo what it did.
+
 The agent can ask you a question with **ask_user**, in every mode. It is told to ask when your request names one
 thing and several match, such as a function that two files define under the same name, instead of changing them all
 or picking one. The chat shows the question where an approval shows, with a button for each answer the model proposes
@@ -482,7 +498,8 @@ message stays where it is on screen when its turn folds, unless too little is le
 single step stays unfolded. The turn in progress never folds, so a running step and a change that waits for you always
 show.
 
-The agent turn ends when the model answers with text and no tool call. It also ends in these cases:
+The agent turn ends when the model answers with text and no tool call, unless the check command, if you set one, then
+fails and sends the agent back to work. It also ends in these cases:
 
 - you click **Stop**, at any step;
 - the model writes three malformed tool calls in a row, and a message says so;
