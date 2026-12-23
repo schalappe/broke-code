@@ -1135,8 +1135,9 @@ export class ChatController {
       this.emit();
       let malformedInARow = 0;
       let failureLoop = new FailureLoopTracker();
-      /** The reply whose results hold the last repeated-error or repeated-read note. */
-      let notedReply: ChatEntry | undefined;
+      /** The replies whose results hold the last repeated-error note and the last repeated-read one. */
+      let errorNoteIn: ChatEntry | undefined;
+      let readNoteIn: ChatEntry | undefined;
       /**
        * Judge the step just completed, adding the repeated-error or repeated-read note when due: why the turn halts on
        * it, if it does. `skipped`: the failure-loop detector leaves the step out.
@@ -1146,13 +1147,13 @@ export class ChatController {
         if ((loopAction === "nudge" || loopAction === "nudgeRead") && !steps.reached) {
           const note = loopAction === "nudge" ? REPEATED_ERROR_NUDGE : REPEATED_READ_NUDGE;
           step.text = step.text === "" ? note : `${step.text}\n\n${note}`;
-          notedReply = run.reply;
+          if (loopAction === "nudge") errorNoteIn = run.reply;
+          else readNoteIn = run.reply;
         }
         if (malformedInARow >= MAX_MALFORMED_IN_A_ROW) return "malformedCalls";
         // [>]: Never in the reply that got the note: its reads were all written before the model could see it.
-        const noteSeen = notedReply !== run.reply;
-        if (loopAction === "halt" && noteSeen) return "repeatedErrors";
-        if (loopAction === "haltRead" && noteSeen) return "repeatedReads";
+        if (loopAction === "halt" && errorNoteIn !== run.reply) return "repeatedErrors";
+        if (loopAction === "haltRead" && readNoteIn !== run.reply) return "repeatedReads";
         // [>]: A script whose calls took the last steps halts here, after its own step, as a direct call would.
         return steps.reached ? "stepLimit" : undefined;
       };
@@ -1822,9 +1823,11 @@ export class ChatController {
     },
   ): Promise<HaltReason | "stopped" | undefined> {
     const { conversation } = setup.turn;
-    // [>]: Sized with the note `haltAfter` may add to it.
+    // [>]: Sized with the note `haltAfter` may add to it: to any error, and to a read only when it repeats the last one.
     const fitsWith = (step: ToolStep) => {
-      const text = `${step.text}\n\n${step.status === "error" ? REPEATED_ERROR_NUDGE : REPEATED_READ_NUDGE}`;
+      const note = step.status === "error" ? REPEATED_ERROR_NUDGE : REPEATED_READ_NUDGE;
+      const noted = step.status === "error" || completed.at(-1)?.text.startsWith(step.text);
+      const text = noted ? `${step.text}\n\n${note}` : step.text;
       return fits([...completed, { ...step, text }]);
     };
     let ended: HaltReason | "stopped" | undefined;

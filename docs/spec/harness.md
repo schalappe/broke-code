@@ -748,7 +748,8 @@ choice is read once per send, with the tools; everything after a call is read (t
   read (tool, arguments, and exact result) repeated with no other step between gets a note (`REPEATED_READ_NUDGE`) on
   the third (when the turn is not already halting on `stepLimit`) and halts the turn with reason `repeatedReads` on the
   fifth (`MAX_REPEATED_READS`). The reads of one reply that repeat each other get the note but never halt the turn, for
-  errors too, since the model wrote them all before it could see the note; the next reply that repeats one halts it. A later re-read never counts, since the older result may have been left out of the
+  errors too, since the model wrote them all before it could see the note; they still count, so a repeat in a later reply halts it
+  once the limit is reached. A later re-read never counts, since the older result may have been left out of the
   request (`KEPT_RECENT_STEPS`, below), an automatic summary starts the count again, since it replaces the results, and
   neither does a repeated `ok` `run_command`, since polling is legitimate. Stop ends the turn at once, during a reply or a tool
   run: the step in flight is dropped, nothing later runs, and the record is saved as it stands. A failed reply ends

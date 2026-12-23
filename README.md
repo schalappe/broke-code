@@ -542,7 +542,8 @@ fails and sends the agent back to work. It also ends in these cases:
 - the model writes three malformed tool calls in a row, and a message says so;
 - the same tool call fails three times with nothing but successful reads between the failures, or the same tool fails
   three times in a row with the same error, and a message says so;
-- the model repeats the same read five times in a row and gets the same result each time, and a message says so;
+- the model repeats the same read five times in a row and gets the same result each time, and a message says so.
+  Reads the model asks for in one reply count here and above, but the turn ends only when a later reply repeats one;
 - the turn reaches 50 tool steps (or the limit you set), and a message says the turn reached the step limit;
 - the next request would fill the model's context even with its older tool results left out (below), and a message
   asks you to start a new chat.

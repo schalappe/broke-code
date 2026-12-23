@@ -2430,6 +2430,27 @@ describe("ChatController agent turn", () => {
       expect(state().entries.at(-1)).toMatchObject({ content: "Done.", status: "done" });
     });
 
+    test("a second, different read may take all the room left: none is kept for a note it cannot get", async () => {
+      const play = async (length: number) => {
+        const { runner } = fakeRunner(async (call) => ({
+          status: "ok",
+          text: call.args.path === "a.ts" ? "a".repeat(3000) : "b".repeat(length),
+        }));
+        const replies = [{ content: reads(["a.ts", "b.ts"]) }, { content: "Done." }];
+        const { controller, state, sent } = await scripted(replies, runner, undefined, room(8000));
+        await controller.send("go");
+        const used = sent()[1]!
+          .messages.slice(1)
+          .reduce((sum, { content }) => sum + content.length, 0);
+        return { status: (state().entries[3] as ChatEntry & { role: "tool" }).status, used };
+      };
+      const { used } = await play(3000);
+      const spare = 100;
+      expect(spare).toBeLessThan(REPEATED_READ_NUDGE.length);
+      expect((await play(3000 + 8000 - used - spare)).status).toBe("ok");
+      expect((await play(3000 + 8000 - used + spare)).status).toBe("error");
+    });
+
     test("a read whose refusal would not fit either leaves no trace, and the turn goes on after the reads before it", async () => {
       const text = "x".repeat(7800);
       const { runner, calls } = fakeRunner(async (call) => ({
@@ -2807,6 +2828,25 @@ describe("ChatController agent turn", () => {
       expect(state().entries.filter((entry) => entry.role === "tool")).toHaveLength(6);
       expect(state().entries.at(-2)).toMatchObject({ status: "halted", haltReason });
     }
+  });
+
+  test("a repeated-read note does not make up for a repeated-error note the model has already seen", async () => {
+    const { controller, state, sent } = await scripted(
+      [
+        { content: readCall("missing.ts") },
+        { content: readCall("missing.ts") },
+        { content: ["a.ts", "a.ts", "a.ts", "missing.ts"].map(readCall).join("\n") },
+        { content: "never sent" },
+      ],
+      missingRunner(),
+    );
+    await controller.send("go");
+
+    expect(sent()).toHaveLength(3);
+    expect(state().entries.findLast((entry) => entry.role === "assistant")).toMatchObject({
+      status: "halted",
+      haltReason: "repeatedErrors",
+    });
   });
 
   test("does not append the repeated-read note when the third read reaches the step limit", async () => {
