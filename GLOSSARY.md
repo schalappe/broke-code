@@ -40,7 +40,8 @@ _Avoid_: last reply, plan entry
 
 **Continue**:
 A new user message, shown as "Continue", that asks the model to carry on from where its last agent turn stopped:
-offered after **Stop**, the step limit, or three malformed calls, never after a context-full stop. It removes nothing.
+offered after **Stop**, the step limit, three malformed calls, or a repeated failing call or read, never after a
+context-full stop. It removes nothing.
 _Avoid_: resume, keep going
 
 **Edit**:

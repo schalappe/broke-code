@@ -574,10 +574,18 @@ choice is read once per send, with the tools; everything after a call is read (t
   `malformedCalls`, and a call that parses, or a call Plan refuses, resets that count. Consecutive `error` steps for
   the same tool repeating either the same trimmed error text or the same arguments (`FailureLoopTracker` in
   `failureLoop.ts`) append a short redirect note (`REPEATED_ERROR_NUDGE`) on the second failure (when the turn is not
-  already halting on `stepLimit`) and halt the turn with reason `repeatedErrors` on the third (`MAX_REPEATED_ERRORS`);
-  any `ok` or `malformed` step resets the streak. A call the user rejected, or a `run_script` call whose script made a
-  call the user rejected, is a decision and not a failure: it resets the streak, gets no note, and never halts the turn
-  this way. A command the denied list refuses in Full access still counts as a failure. Stop ends the turn at once, during a reply or a tool
+  already halting on `stepLimit`) and halt the turn with reason `repeatedErrors` on the third (`MAX_REPEATED_ERRORS`).
+  An `ok` step of a read tool (`READ_TOOLS`) between two failures changes nothing, so it keeps the streak when the next
+  failure has the same tool and the same arguments; with other arguments that failure is a new attempt and starts a new
+  streak, even with the same error text. Any other `ok` step, or a `malformed` one, resets the streak. A call the user
+  rejected, or a `run_script` call whose script made a call the user rejected, is a decision and not a failure: it
+  resets the streak, gets no note, and never halts the turn this way. A command the denied list refuses in Full access
+  still counts as a failure. The same `ok`
+  read (tool, arguments, and exact result) repeated with no other step between gets a note (`REPEATED_READ_NUDGE`) on
+  the third (when the turn is not already halting on `stepLimit`) and halts the turn with reason `repeatedReads` on the
+  fifth (`MAX_REPEATED_READS`). A later re-read never counts, since the older result may have been left out of the
+  request (`KEPT_RECENT_STEPS`, below), an automatic summary starts the count again, since it replaces the results, and
+  neither does a repeated `ok` `run_command`, since polling is legitimate. Stop ends the turn at once, during a reply or a tool
   run: the step in flight is dropped, nothing later runs, and the record is saved as it stands. A failed reply ends
   the turn `failed`; so does an unexpected exception inside the turn (a bug), with an `internal` error giving its
   message, logged with its stack, so the composer never stays locked. Truncate tool results longer than about 2,000 lines and say so in the result.
