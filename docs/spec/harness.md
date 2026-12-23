@@ -269,8 +269,8 @@ choice is read once per send, with the tools; everything after a call is read (t
 - The file tools (`read_file`, `list_files`, `search`, `write_file`, `edit_file`, and `load_skill`) act inside the open
   workspace only. `run_command` is not confined: its `cwd` must be a workspace folder, but an approved command runs
   with the user's rights and can read, change, or delete anything the user can, outside the workspace too; the
-  approval is the only guard. In Full access, a command runs without a click inside the sandbox, which refuses its
-  writes outside the workspace (see "Full access" below). The file tools' boundary has two exceptions, both read-only: the folder cut command
+  approval is the only guard. In Full access, and for an always-run command, a command runs without a click inside the
+  sandbox, which refuses its writes outside the workspace (see "Full access" and "Always run" below). The file tools' boundary has two exceptions, both read-only: the folder cut command
   outputs are saved in (see "Commands"), which the runner adds to the read-only roots of `read_file`, `list_files`, and
   `search` (`ReadToolOptions.commandOutputRoot`) and which counts as no skill, and the directories of skills loaded in
   the current conversation that lie outside the workspace (ADR 0003):
@@ -301,13 +301,13 @@ choice is read once per send, with the tools; everything after a call is read (t
   - Reads run without asking.
   - A tool asks through its run context: `ToolContext.requestApproval(request)` settles with Accept, Reject (with the
     reason typed, trimmed, left out when blank), or Cancel. While the request is open, the reply stays `streaming` and
-    `ChatState.approval` holds `{ id, kind, tool, summary, lines?, preview? }`; the chat renders the step row "waiting
+    `ChatState.approval` holds `{ id, kind, tool, summary, cwd?, lines?, preview?, alwaysRun? }`; the chat renders the step row "waiting
     for your decision", for a write its line counts (`+N −M`, `lines`, as "Changed files" counts them) and Show change
     (when `preview`: its diff opened), Accept (Run for a command), Reject, and a reason field from that state alone, in
     one block, and never moves the focus when the request opens: from the message box, Shift+Tab reaches Reject, then
-    Accept or Run, then the reason field, then Show change. Only the buttons (and the keys below, outside the field)
+    Accept or Run, then "Always run" when offered, then the reason field, then Show change. Only the buttons (and the keys below, outside the field)
     decide: no key in the reason field does, Enter included, since a note typed there must never reject by habit. The
-    webview's `approve { id }`, `reject { id, reason? }`,
+    webview's `approve { id }`, `reject { id, reason? }`, `alwaysRun { id }`,
     and `showChange { id }` are validated like the other messages, and a message for a request no longer open is
     ignored. One request at a time, since one call runs per reply.
   - A write that goes through keeps its line counts on its tool step (`lines`, an optional field of the entry; the
@@ -381,14 +381,18 @@ choice is read once per send, with the tools; everything after a call is read (t
     this command." for a command), then the reason on its own line when given. It is a tool step like any other and counts toward the step limit. The step records how it
     was approved (`approval`: `accepted`, `rejected`, or `auto`), and the row says "rejected by you" in the full
     foreground (the user's own decision, not a failure, but not dim, since the reply after it may claim the change),
-    or "auto-approved". An answered `ask_user` row says "you answered". The reason typed, or the answer given
+    or, for `auto`, "auto-approved" before the status ("auto-approved, ok, +4 −1", "auto-approved, exit code 0, 4
+    lines"): a write in Auto-edit or Full access, a command in Full access or always run. An answered `ask_user` row says "you answered". The reason typed, or the answer given
     (`stepNote`), shows on a line of its own under the row, wrapped, open or closed.
   - Stop, New chat, opening another conversation, deleting the one shown, and deactivation cancel the open request:
     the diff tab closes, nothing is written, the reply ends `stopped`. An open request is never saved; a record saved
     while one waits reloads `stopped` by the in-flight rule of `docs/spec/conversations.md`.
-  - `run_command` waits for a click outside Full access: it asks with a request of kind `command`, its summary the whole command,
-    which the step row shows whole, line breaks kept, with the `cwd` when given ("in <cwd>"), Run, and Reject. Nothing runs before Run, and one Run runs
-    the command once.
+  - `run_command` waits for a click outside Full access, unless it is always run (below): it asks with a request of kind
+    `command`, its summary the whole command and its `cwd` the real path of the folder it runs in,
+    which the step row shows whole, line breaks kept, with the `cwd` when given ("in <cwd>"), "Always run" when offered,
+    Run, and Reject. Nothing runs before the user clicks Run or "Always run", and Run approves this one run: the command
+    runs once. The request also holds the `cwd` as the model named it (`namedCwd`, shown as `ChatState.approval.cwd`),
+    so the row of a script's command shows its folder too.
   - `brokeCode.mode` (string, `ask`, `autoEdit`, or `fullAccess`, default `ask`, `application` scope, read from
     `globalValue` like the providers; any other value is `ask`) is read at each approval request, in the controller
     only (`askApproval`): Auto-edit and Full access accept writes at once, without a diff; Full access also answers
@@ -412,11 +416,34 @@ choice is read once per send, with the tools; everything after a call is read (t
     outside the real path of each workspace folder, `/private/tmp`, `/private/var/folders`, `/dev`,
     `~/Library/Caches`, `~/.cache`, and the package caches `~/.bun/install/cache`, `~/.npm`, `~/.cargo/registry`, `~/.cargo/git`, `~/go/pkg/mod`, `~/.gradle/caches`, and `~/.m2/repository` (`HOME_WRITABLE`, caches only, never a folder of installed programs), the folders passed as `-D` parameters, never spliced into the profile. Reads
     and the network stay open. An `error` result of a sandboxed command ends with a line saying it ran in the sandbox
-    and that a write elsewhere fails with "Operation not permitted". A command accepted by a click never runs in the
+    and that a write elsewhere fails with "Operation not permitted". A command accepted by Run never runs in the
     sandbox. The denied commands only catch a known command early: a command can be spelled to slip past a word
     match, so the sandbox is the guard. Known gaps, accepted: a process the command asks another one to start (Apple
     Events, LaunchServices, `cfprefsd`) runs outside the sandbox, which is why `open`, `osascript`, `launchctl`, and
     `defaults` are denied, and writes inside the workspace, `.git` included, are not confined.
+  - Always run (ADR 0002, addendum of 2026-12-23; `src/core/alwaysRun.ts`). In Ask and Auto-edit, a command request no
+    denied command matches carries `ChatState.approval.alwaysRun`, and the chat then shows "Always run" beside Run and
+    Reject. The click posts `alwaysRun { id }`. `ChatController.alwaysRun` decides again when the message arrives: for a
+    request no longer open, a write, or a command denied by then, nothing runs, nothing is remembered, and an open
+    request stays open, without the action. Otherwise the command runs at once, accepted with `sandbox` (step approval
+    `accepted`), and the pair of its exact text and its folder's real path is remembered for the workspace.
+    - A later request with the same pair is accepted at once with `sandbox` (step approval `auto`), with no request and
+      no notification, a script's command included. Both values compare with strict equality: another space, argument, or
+      folder asks. The denied commands are read at each request, so a remembered command the user denies later asks
+      again. Full access and Plan never read the entries.
+    - The runs use the sandbox of Full access, and an `error` result ends with the same line. ⌘Enter and "Run the
+      proposed command" stay Run, once, outside the sandbox; "Always run" has no key.
+    - The entries, `{ command, cwd }`, are in the workspace memento under `brokeCode.alwaysRun`, never in a settings
+      file. A value or an entry of another shape is no entry. At most 50 are kept (`MAX_ALWAYS_RUN`): one more drops the
+      oldest. A failed save is logged and shown as an error notification that says the command runs this once and was not
+      remembered; the list is put back in the memento's memory as it was before, a dropped oldest entry included, so the
+      next request asks. A failed removal puts it back too.
+    - Saves and removals run one after the other. The clicked run waits for none of them; a later command request is
+      decided only once those pending have ended (`alwaysRunSettled`), since the memento shows an entry whose write may
+      still fail. Stop during that wait cancels the request.
+    - "broke-code: Manage always-run commands" (`broke-code.manageAlwaysRun`, `manageAlwaysRun`) lists the entries in a
+      Quick Pick, the command then its folder, and removes the picked ones. With no entry, a notification says so; a
+      failure shows as an error notification.
   - The mode selector shows and writes that setting (#79), and offers Plan (#80, ADR 0005, below). `ChatState.mode` is
     the mode the setting holds, read from the user value by `ChatController.modeChanged`, which the host calls at activation
     (the state says `ask` before) and on each change of the setting (the configuration listener), and after each pick. A pick posts `setMode
@@ -543,7 +570,8 @@ choice is read once per send, with the tools; everything after a call is read (t
   - The result's first line is `exit code N`, `killed by <signal>`, or `stopped after N seconds`, then a `stdout:` and
     a `stderr:` section (`stdout: (empty)` when nothing came), each cut on its own when over its caps (below). It is
     `ok` only on exit code 0; a non-zero code, a signal, a timeout, a spawn failure, and a rejection are `error`. The
-    step row shows the command, then the exit code (or signal, or timeout) and the result's line count.
+    step row shows the command, then the exit code (or signal, or timeout) and the result's line count, "auto-approved" before
+    them when it ran without a click.
   - A stream within 2,000 lines and 1 MiB shows whole. Over either, its first 500 and last 1,500 lines show, with one
     line between them (`CapturedOutput`, `commandOutput.ts`): `[truncated: N lines left out here]`, or, over 1 MiB,
     `[truncated: N lines left out or cut here]`, since a long line at the cut may show in part. Over 1 MiB, only the
@@ -789,7 +817,7 @@ what the script prints or returns goes back to the model. It is an experimental 
   parameter, never spliced into the profile. Fail closed: without `sandbox-exec`, when it cannot apply the profile, or
   when the processor time limit cannot be set (exit 125), nothing runs and the step is an `error` naming the cause.
 - Inner calls and approvals. Each call a script makes runs through the turn exactly as a direct call (`runCall`): its
-  approval in the mode the setting holds then (Ask's diff, Accept, and Reject with a reason; Run for a command;
+  approval in the mode the setting holds then (Ask's diff, Accept, and Reject with a reason; Run or "Always run" for a command;
   Auto-edit's writes at once; Full access's denied commands and command sandbox), its `approval`, its line counts, and
   its tie to the file for "Undo changes". An approval it opens raises the usual `approvalRequested` event. A rejection
   throws in the script. `callRunning` is true while the script runs and no request is open, false while an inner call
@@ -859,8 +887,8 @@ what the script prints or returns goes back to the model. It is an experimental 
   (`notifyTurnEvent`, over the view's visibility, the window's focus, and the setting). A port that throws is logged
   and changes nothing in the turn.
   - `approvalRequested`: one per approval request that opens, a write in Ask or a command, with the request's kind and
-    summary, reported once `ChatState.approval` holds it. A write accepted at once (Auto-edit, Full access), and a
-    command Full access runs or denies, open no request and report nothing.
+    summary, reported once `ChatState.approval` holds it. A write accepted at once (Auto-edit, Full access), a
+    command Full access runs or denies, and an always-run command open no request and report nothing.
   - `turnEnded`: one per turn that ends `done`, `failed`, or `halted`, reported once the published state holds the
     final status, with the status, the halt reason or the failure, whether the reply that ended it is a summary entry
     (a `/compact`, or an automatic summary that failed and so ended its turn), and whether that reply's text is empty

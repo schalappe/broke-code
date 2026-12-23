@@ -4269,6 +4269,7 @@ describe("ChatController agent turn", () => {
           kind: "command",
           tool: "run_command",
           summary: command,
+          alwaysRun: true,
         });
         expect(existsSync(join(workspaceDir, "ran.txt"))).toBe(false);
         controller.approve(state().approval!.id);

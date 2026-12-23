@@ -95,8 +95,15 @@ _Avoid_: sub-call, nested call, child call
 The user's Accept (Run, for a command) or Reject of a tool call that changes the workspace or runs a command, given in
 the chat while the agent turn waits; a rejection, with its optional reason, goes back to the model as the call's
 result. A write shows its line counts and Show change, which brings its diff back. The Command Palette offers the same
-decisions; in the panel, ⌘Enter accepts or runs and ⌘Backspace rejects. The mode can approve writes without asking, and, in Full access, commands too, run in the sandbox.
+decisions; in the panel, ⌘Enter accepts or runs and ⌘Backspace rejects. The mode can approve writes without asking, and, in Full access, commands too, run in the sandbox. "Always run"
+approves one command now and from then on (**always-run command**).
 _Avoid_: confirmation, permission, consent
+
+**Always-run command**:
+A command the user chose "Always run" for: its exact text and the folder it runs in, remembered for the workspace. In
+Ask and Auto-edit it runs without asking, in the **sandbox**, the clicked run included; any other text or folder asks,
+and so does one a **denied command** matches. "Manage always-run commands" in the Command Palette removes it.
+_Avoid_: allowlist, trusted command, whitelisted command
 
 **Error report**:
 The errors VS Code reports for a file after `write_file` or `edit_file` changed it, added to the call's result: those
@@ -136,13 +143,13 @@ What an agent turn may do, shown and picked in the message box: **Ask** waits fo
 and refuses a **denied command**; **Plan** offers the tools that change nothing (the read tools and `ask_user`, the **question**), so the model answers
 with a plan and nothing is written or run. Ask, Auto-edit, and Full access are the user setting `brokeCode.mode`, so they apply to every
 window; Plan is kept per workspace and wins over the setting while on. A turn reads Plan when it starts. Commands wait
-for Run in Ask and Auto-edit. Under a plan's **final answer**, "Implement in <mode> mode" leaves Plan for the mode the setting holds, without writing the setting, and sends "Implement the plan
+for Run in Ask and Auto-edit, but for an **always-run command**. Under a plan's **final answer**, "Implement in <mode> mode" leaves Plan for the mode the setting holds, without writing the setting, and sends "Implement the plan
 above."
 _Avoid_: agent mode, approval mode, permission mode
 
 **Sandbox**:
-The macOS `sandbox-exec` profile a command runs in when it runs without a click, in Full access or as the **check
-command** in any mode: every write outside the
+The macOS `sandbox-exec` profile a command runs in when it runs without a click, in Full access, as an **always-run
+command**, or as the **check command** in any mode, and at the click on "Always run": every write outside the
 workspace folders, the temporary folders, and the cache folders fails with "Operation not permitted"; reads and the
 network stay open. A command the user clicked Run on never runs in it.
 _Avoid_: jail, container
@@ -150,7 +157,8 @@ _Avoid_: jail, container
 **Denied command**:
 An entry Full access refuses a command for, and any mode the **check command**, without running it: a built-in one (`sudo`, `git push --force`, ...) or one
 of the user setting `brokeCode.deniedCommands`. It catches a known risky command early and is never the guard, since a
-command can be spelled to slip past it; the sandbox is.
+command can be spelled to slip past it; the sandbox is. In Ask and Auto-edit, a command it matches waits for Run and
+can never be an **always-run command**.
 _Avoid_: blocklist, blacklist, forbidden command
 
 **Command output folder**:

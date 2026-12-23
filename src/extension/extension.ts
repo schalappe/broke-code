@@ -4,13 +4,14 @@
  * and the selection `@selection` read), read tools, write tools and commands behind their approval, each turn's
  * written files recorded for "Undo changes" and listed in "Changed files" with their diffs, instruction files, skills, turn limits, file index, saved conversations, chat controller, chat view, `broke-code.setApiKey`,
  * `broke-code.addProvider`, `broke-code.setCheckCommand`, `broke-code.generateCommitMessage`, `broke-code.editSelection` and its presets,
- * `broke-code.convertToMarkdown`, the notifications of a turn that ended or waits while
+ * `broke-code.convertToMarkdown`, `broke-code.manageAlwaysRun`, the notifications of a turn that ended or waits while
  * the chat is not in view, Code Mode (the experimental setting, its script runtime, and its per-window probe), and the
  * editor's entry points into the chat: `broke-code.addSelectionToChat` and the quick fix "Fix with broke-code"
  * (`broke-code.fixDiagnostic`).
  */
 import { homedir } from "node:os";
 import * as vscode from "vscode";
+import { manageAlwaysRun } from "../core/alwaysRun";
 import { CHAT_COMMANDS, type ChatCommand, runChatCommand } from "../core/chatCommands";
 import { ChatController, type InstructionReader, type SkillReader } from "../core/chatController";
 import type { ChatModel } from "../core/client";
@@ -78,8 +79,8 @@ export function activate(context: vscode.ExtensionContext): void {
     outputFiles,
   });
   // [!]: Every write goes through `approvalApplier`: no build writes without a click unless the user setting says so.
-  // Every command asks before it spawns: it waits for Run, except in Full access, which runs it in the sandbox. Each write that
-  // reaches the disk is recorded into its turn's changes, for "Undo changes". `ask_user` is offered: the chat shows
+  // Every command asks before it spawns: it waits for Run, except in Full access or when it is always run, both in the
+  // sandbox. Each write that reaches the disk is recorded into its turn's changes, for "Undo changes". `ask_user` is offered: the chat shows
   // its question and the controller sends the user's answer back. A written change's result says which errors are new.
   const diagnostics = fileDiagnostics(rawDiagnostic);
   const tools = workspaceToolRunner(
@@ -207,6 +208,17 @@ export function activate(context: vscode.ExtensionContext): void {
       setApiKey(typeof provider === "string" ? provider : undefined),
     ),
     vscode.commands.registerCommand("broke-code.addProvider", addProvider),
+    vscode.commands.registerCommand("broke-code.manageAlwaysRun", () =>
+      manageAlwaysRun(
+        context.workspaceState,
+        {
+          pick: async (items, placeHolder) => vscode.window.showQuickPick(items, { canPickMany: true, placeHolder }),
+          showInfo: (message) => void vscode.window.showInformationMessage(message),
+          showError: (message) => void vscode.window.showErrorMessage(message),
+        },
+        vscode.l10n,
+      ),
+    ),
     vscode.commands.registerCommand("broke-code.setCheckCommand", () => askCheckCommand(context.workspaceState)),
     ...Object.entries(CHAT_COMMANDS).map(([command, id]) =>
       vscode.commands.registerCommand(id, () => runChatCommand(command as ChatCommand, controller)),

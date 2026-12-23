@@ -155,7 +155,9 @@ This file says which file holds which responsibility. Update it when a module ga
   rejection text, and the decisions of the editor side: which change diffs to close,
   the unsaved-editor check over the open documents, the mode setting from its user value), Full access
   (`fullAccess.ts`: the denied commands and their match, the sandbox profile and the launcher a sandboxed command runs
-  with), the check command (`checkCommand.ts`: its workspace storage, `checkCommand` and `saveCheckCommand`,
+  with), the always-run commands (`alwaysRun.ts`: the entries in the workspace memento, read with validation, matched
+  exactly, saved, and removed, and `manageAlwaysRun`, the list that removes them, over ports; the controller decides when
+  one applies), the check command (`checkCommand.ts`: its workspace storage, `checkCommand` and `saveCheckCommand`,
   `MAX_CHECKS`, the texts its step holds, `isCheckStep`, `lastCheck`, and `endingCheck`, the last check of the turn a
   reply ends; the controller's `runCheck` runs it), the question tool
   (`askUser.ts`: `ASK_USER_TOOL`, `askUser` checks the question and the options and asks the run context's
@@ -186,7 +188,7 @@ This file says which file holds which responsibility. Update it when a module ga
   subset, validation, precedence, warnings, the line the extension logs at each send; `LOAD_SKILL_TOOL`, `loadSkill`
   for the model's call, `findSlashSkill`, the skill a `/<name> args` message loads, `loadSkillText`, the load result
   whoever loads, the user's arguments substituted or appended, and `answerSkillQuery`, the `/` menu's answer). the last turn's actions (`lastTurn.ts`: `lastTurnActions`, whether the last turn offers Retry and Continue and
-  under which reply; `unrevertedEffects`, the applied writes and run commands (Run or Full access's auto-approval) a removal from an index leaves on disk;
+  under which reply; `unrevertedEffects`, the applied writes and run commands (Run, or the auto-approval of Full access or of an always-run command) a removal from an index leaves on disk;
   `CONTINUE_TEXT`; `hasFinalAnswer`, whether the conversation ends on a final answer, which "Implement in ... mode"
   needs, and `IMPLEMENT_PLAN_TEXT`). `markdownCode.ts`, `suggestions.ts`, `reservedMentions.ts`, `modelList.ts`, `conversation.ts`,
   `history.ts`, `lastTurn.ts`, `checkCommand.ts`, `providerError.ts`, and `turnEndText.ts` import nothing from
@@ -218,10 +220,11 @@ This file says which file holds which responsibility. Update it when a module ga
   skills of each send, and the same discovery, unlogged, for the `/` menu's `querySkills`; `chatView.ts` answers
   History's `searchConversations` through the action `extension.ts` binds to `answerConversationSearch` over the
   controller's listed conversations, opens the
-  Quick Pick of `chooseModel`, runs `insertCode` over the active text editor, shows a failed mode write, sets the
+  Quick Pick of `chooseModel`, runs `insertCode` over the active text editor, shows a failed mode write or always-run save, sets the
   palette commands' context keys from each published state (`ChatContextKeys`), and wires the
   `DraftQueue` to the view's focus command and `postMessage` (`insertDraft`); `extension.ts` registers `broke-code.focusChat`, `broke-code.addSelectionToChat`,
-  `broke-code.fixDiagnostic`, the chat's palette commands (`CHAT_COMMANDS`), and the code action provider of the quick fix; `commitMessage.ts` registers `broke-code.generateCommitMessage`, its git port over the
+  `broke-code.fixDiagnostic`, `broke-code.manageAlwaysRun` (the core `manageAlwaysRun` over the Quick Pick and the
+  workspace memento), the chat's palette commands (`CHAT_COMMANDS`), and the code action provider of the quick fix; `commitMessage.ts` registers `broke-code.generateCommitMessage`, its git port over the
   built-in Git extension's API, the repository Quick Pick, the replace question, the progress notification, and the
   notifications; `progress.ts` holds the cancellable progress notification the commands outside the chat run their
   request under; `markdownConversion.ts` registers `broke-code.convertToMarkdown`: the active editor's document, its
@@ -262,7 +265,7 @@ This file says which file holds which responsibility. Update it when a module ga
   (`splitInlineCode`).
 - `src/l10n.test.ts`: checks that every `l10n.t` message has a French translation and that the
   `package.nls*.json` files match. `src/manifest.test.ts`: checks the manifest's editor menus: the `broke-code`
-  submenu and the order and conditions of its six entries, the presets and Convert to Markdown in the Command Palette, and Accept and Reject on the edit
+  submenu and the order and conditions of its six entries, the presets, Convert to Markdown, and Manage always-run commands in the Command Palette, and Accept and Reject on the edit
   diff's title bar only.
 - `l10n/bundle.l10n.fr.json`, `package.nls.json`, `package.nls.fr.json`: French strings for the host and
   webview, and the English and French manifest strings. English messages are the keys of `l10n.t`.

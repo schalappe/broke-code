@@ -11,6 +11,7 @@
  * roots and unsaved check, the changed files' diff editor, and the provider support memory through ports. The usage
  * display carries the counts the last chat request of the conversation shown reported.
  */
+import { type AlwaysRunEntry, alwaysRunSettled, isAlwaysRun, rememberAlwaysRun } from "./alwaysRun";
 import type { ApprovalRequest, Decision, Preview, SettingMode } from "./approval";
 import type { AnswerRequest, QuestionAnswer } from "./askUser";
 import { CHECK_COMMAND, checkCommand, checkRequest, deniedCheckText, lastCheck, MAX_CHECKS } from "./checkCommand";
@@ -121,8 +122,8 @@ type ReplyRun = {
  * `requestApproval`: asks the user to accept or reject what the call is about to do, and settles with the decision.
  * The request shows in `ChatState.approval` with its preview open until the user decides; Stop, and the navigation
  * that stops the reply, cancel it and close the preview. A write is accepted at once, without a preview, while the
- * auto-approve setting is on; a command always waits. Rejects only when the preview cannot open, or when another
- * request of the run is still open. `requestAnswer`: asks the user the `ask_user` question, and settles with the
+ * auto-approve setting is on; a command waits, except in Full access or when it is always run. Rejects only when the
+ * preview cannot open, or when another request of the run is still open. `requestAnswer`: asks the user the `ask_user` question, and settles with the
  * answer. The question shows in `ChatState.question` until the user answers; Stop, and the navigation that stops the
  * reply, cancel it. Rejects only when another request of the run is still open. `skills`: the valid skills the send
  * discovered. `skillRoots`: the real folders of the skills loaded in the conversation, the ones the read tools may
@@ -205,8 +206,8 @@ export type LimitsSource = { read(): TurnLimits };
  * model). `settingMode`: the mode setting, read at each approval request, so a change reaches the next write
  * or command of a turn in flight; absent or throwing means Ask. It also gives `ChatState.mode`, read at `modeChanged`
  * and after each `setMode`. `writeSettingMode`: writes the user value of that setting; rejects when the write fails;
- * absent, every write fails. `deniedCommands`: the commands Full access refuses, read at each command it would accept;
- * absent or throwing gives the defaults. `returnDraft`: puts a `paragraph` draft in the message box, delivered when the panel can take it: the queued
+ * absent, every write fails. `deniedCommands`: the commands Full access refuses and "Always run" never covers, read at
+ * each command; absent or throwing gives the defaults. `returnDraft`: puts a `paragraph` draft in the message box, delivered when the panel can take it: the queued
  * texts the controller takes out without sending them, or refuses to queue, so nothing typed is lost; absent, each is
  * logged as lost. `undo`: what "Undo changes" needs; absent (the eval), no turn is held and the button never shows.
  * `changeDiffs`: opens and closes the diffs of "Changed files"; absent, the rows still show and a click does nothing.
@@ -252,6 +253,13 @@ export type CodeModePort = { scriptEnv(signal: AbortSignal): Promise<ScriptEnv |
  * `cause`, logged, and the mode shown is still the one before (Plan stays on).
  */
 export type ModeChange = { kind: "written" | "unchanged" | "ignored" } | { kind: "failed"; cause: string };
+
+/**
+ * What "Always run" did: `remembered`, the command runs and later runs go without asking; `failed`, it runs this once
+ * but the save rejected with `cause`, logged, so it asks again; `ignored`, the request is not open or may not be always
+ * run, and nothing ran.
+ */
+export type AlwaysRunChange = { kind: "remembered" | "ignored" } | { kind: "failed"; cause: string };
 
 /**
  * What `/compact` did: `ran`, a summary reply ran to its end, whatever that end (done, failed, stopped, halted);
@@ -388,7 +396,9 @@ export class ChatController {
    */
   private requestId = 0;
   /** The approval request open, mirrored in `ChatState.approval`, and how to settle it. */
-  private openApproval: { id: number; settle: (decision: Decision) => void; preview?: Preview } | undefined;
+  private openApproval:
+    | { id: number; request: ApprovalRequest; settle: (decision: Decision) => void; preview?: Preview }
+    | undefined;
   /** The question open, mirrored in `ChatState.question`, and how to settle it. Never beside `openApproval`. */
   private openQuestion: { id: number; settle: (answer: QuestionAnswer) => void } | undefined;
   /**
@@ -1864,7 +1874,9 @@ export class ChatController {
   /**
    * Answer `request` for the call running under `signal`, with what the step records of it. A write is accepted at
    * once in Auto-edit and Full access; a command, in Full access, is denied when it matches a denied command and
-   * otherwise accepted at once to run in the sandbox. Otherwise the preview opens and the request shows until the user
+   * otherwise accepted at once to run in the sandbox; in Ask and Auto-edit, an always-run command no denied command
+   * matches is accepted the same way. A command is decided only once the always-run changes still being saved have
+   * ended; Stop during that wait cancels it. Otherwise the preview opens and the request shows until the user
    * decides or `signal` aborts, which cancels it. The preview closes as the request ends, whatever ended it; one that finishes
    * opening after Stop is closed at once.
    */
@@ -1872,6 +1884,8 @@ export class ChatController {
     request: ApprovalRequest,
     signal: AbortSignal,
   ): Promise<{ decision: Decision; approval?: StepApproval }> {
+    // [!]: Before the mode and the denied commands are read, so the decision uses the ones in force after the wait.
+    if (request.kind === "command") await unlessAborted(alwaysRunSettled(this.workspaceState), signal);
     if (signal.aborted) return { decision: { kind: "cancel" } };
     // [!]: The one place the setting applies. A command accepted without a click runs only in the sandbox.
     const mode = this.readSettingMode();
@@ -1886,6 +1900,12 @@ export class ChatController {
       this.state.callRunning = true;
       this.emit();
       return { decision: { kind: "accept" }, approval: "auto" };
+    }
+    const alwaysRun = this.alwaysRunEntry(request);
+    if (alwaysRun && isAlwaysRun(this.workspaceState, alwaysRun)) {
+      this.state.callRunning = true;
+      this.emit();
+      return { decision: { kind: "accept", sandbox: true }, approval: "auto" };
     }
     this.refuseSecondRequest();
     const preview = request.preview ? await request.preview() : undefined;
@@ -1908,14 +1928,16 @@ export class ChatController {
       };
       const onAbort = () => settle({ kind: "cancel" });
       signal.addEventListener("abort", onAbort, { once: true });
-      this.openApproval = { id, settle, ...(preview ? { preview } : {}) };
+      this.openApproval = { id, request, settle, ...(preview ? { preview } : {}) };
       this.state.approval = {
         id,
         kind: request.kind,
         tool: request.tool,
         summary: request.summary,
+        ...(request.namedCwd ? { cwd: request.namedCwd } : {}),
         ...(request.lines ? { lines: { ...request.lines } } : {}),
         ...(preview ? { preview: true as const } : {}),
+        ...(alwaysRun ? { alwaysRun: true as const } : {}),
       };
       this.state.callRunning = false;
       this.emit();
@@ -1924,6 +1946,17 @@ export class ChatController {
     const approval: StepApproval | undefined =
       decision.kind === "accept" ? "accepted" : decision.kind === "reject" ? "rejected" : undefined;
     return { decision, ...(approval ? { approval } : {}) };
+  }
+
+  /**
+   * The pair "Always run" remembers for `request`; `undefined` when it may not be always run: a write, or a command a
+   * denied command matches. [!]: Asked at each run too, not only when storing, so a stored command the user denies
+   * later asks again.
+   */
+  private alwaysRunEntry({ kind, summary, cwd }: ApprovalRequest): AlwaysRunEntry | undefined {
+    if (kind !== "command" || cwd === undefined) return undefined;
+    if (deniedEntry(summary, this.readDeniedCommands()) !== undefined) return undefined;
+    return { command: summary, cwd };
   }
 
   /**
@@ -1996,6 +2029,34 @@ export class ChatController {
   /** The user accepts approval request `id`. Ignored unless it is the request open. */
   approve(id: number): void {
     if (this.openApproval?.id === id) this.openApproval.settle({ kind: "accept" });
+  }
+
+  /**
+   * "Always run" on approval request `id`: run its command now, in the sandbox, and remember it for this workspace.
+   * Ignored unless it is the request open and its command may be always run now, whatever the panel showed; the request
+   * then stays open. A failed save does not hold the command back. Never rejects.
+   */
+  async alwaysRun(id: number): Promise<AlwaysRunChange> {
+    const open = this.openApproval;
+    if (open?.id !== id) return { kind: "ignored" };
+    const entry = this.alwaysRunEntry(open.request);
+    if (!entry) {
+      // [>]: Denied since the request opened: the action goes, Run and Reject stay.
+      if (this.state.approval?.alwaysRun) {
+        const { alwaysRun: _denied, ...approval } = this.state.approval;
+        this.state.approval = approval;
+        this.emit();
+      }
+      return { kind: "ignored" };
+    }
+    open.settle({ kind: "accept", sandbox: true });
+    try {
+      await rememberAlwaysRun(this.workspaceState, entry);
+    } catch (error) {
+      console.error("broke-code: could not remember an always-run command", error);
+      return { kind: "failed", cause: String(error) };
+    }
+    return { kind: "remembered" };
   }
 
   /**

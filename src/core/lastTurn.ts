@@ -71,8 +71,8 @@ export function hasFinalAnswer(entries: readonly ChatEntry[]): boolean {
 
 /**
  * What removing the entries from index `from` on leaves on disk, since a removal reverts nothing: `writes`, the write
- * steps that applied and were not undone since; `commands`, the commands that ran, the user's Run and Full access's
- * auto-approval alike, and the check command. The steps a script's calls made count as any other. A command whose step Stop dropped is not
+ * steps that applied and were not undone since; `commands`, the commands that ran, the user's Run, the auto-approval of
+ * Full access or of an always-run command, and the check command alike. The steps a script's calls made count as any other. A command whose step Stop dropped is not
  * counted, since nothing records it.
  */
 export function unrevertedEffects(entries: readonly ChatEntry[], from: number): { writes: number; commands: number } {

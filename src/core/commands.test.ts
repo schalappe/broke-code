@@ -595,7 +595,7 @@ describe("runCommandTool", () => {
     const { context, requests } = deciding({ kind: "accept" });
     const command = "pwd\necho ran >> ran.txt";
     const result = await runCommandTool(call(command), roots(), context, env);
-    expect(requests).toEqual([{ kind: "command", tool: "run_command", summary: command }]);
+    expect(requests).toEqual([{ kind: "command", tool: "run_command", summary: command, cwd: join(base, "app") }]);
     expect(result).toEqual({ status: "ok", text: `exit code 0\nstdout:\n${join(base, "app")}\nstderr: (empty)` });
     expect(await readFile(join(base, "app", "ran.txt"), "utf8")).toBe("ran\n");
   });

@@ -71,6 +71,13 @@ describe("Edit selection", () => {
   });
 });
 
+test("Manage always-run commands is in the Command Palette at any time, with no default keybinding", () => {
+  const id = "broke-code.manageAlwaysRun";
+  expect(commands.find((each) => each.command === id)?.category).toBe("broke-code");
+  expect(menus.commandPalette?.some((item) => item.command === id)).toBe(false);
+  expect(keybindings.some((binding) => binding.command === id)).toBe(false);
+});
+
 describe("Set the check command", () => {
   test("is in the Command Palette, and no setting holds the command, which a repository could then ship", () => {
     const command = commands.find((each) => each.command === "broke-code.setCheckCommand");
