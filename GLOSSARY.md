@@ -139,6 +139,11 @@ The window's private temporary folder that holds what a command wrote when its r
 The read tools may read it, the write tools may not, and it is removed when the window closes.
 _Avoid_: log folder, output cache
 
+**Result budget**:
+The most characters one tool result may hold: a fifth of the model's context at the model's characters per token. The
+2,000-line and byte caps still apply. A mention, a loaded skill, and the result of an **inner call** have none.
+_Avoid_: result cap, output limit
+
 **Queued message**:
 A message the user sends while a reply is in flight (an agent turn or a summary). It waits, under the message box,
 and is sent as if typed then when a turn ends with a final answer or a summary succeeds, its mentions read and its

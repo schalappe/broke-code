@@ -35,6 +35,7 @@ import {
   estimateTokens,
   fillsContext,
   parseLimits,
+  resultBudget,
   StepCount,
   type TurnLimits,
 } from "./limits";
@@ -131,6 +132,8 @@ type ReplyRun = {
  * recorded by the turn as a direct call is (`runCall`), and the runtime its script runs with; given together to the
  * `run_script` call of a send that offered it (`ChatPorts.codeMode`), never to another call or to a call a script made.
  * `fromScript`: set on a call a script made, so a tool may give the script a value of its own (`ToolResult.forScript`).
+ * `resultBudget`: the most characters the call's result may hold (`resultBudget` in `limits.ts`), computed once per
+ * call; absent on a call a script made, whose result never goes to the model.
  */
 export type ToolContext = {
   signal: AbortSignal;
@@ -143,6 +146,7 @@ export type ToolContext = {
   innerCalls?: InnerCalls;
   scriptEnv?: ScriptEnv;
   fromScript?: true;
+  resultBudget?: number;
 };
 
 /**
@@ -311,7 +315,7 @@ type ToolStep = ChatEntry & { role: "tool" };
  * What each call of an agent turn runs with (`runCall`): its turn, the skills of its send, the tools offered, and the
  * turn's step count (`steps`), which a script's calls join; for a send that offered `run_script`, the runtime its
  * scripts run with (`scriptEnv`) and the tools that exist in a script only to refuse, with their refusal (`blocked`:
- * Plan's write tools and `run_command`).
+ * Plan's write tools and `run_command`). `resultBudget`: the result budget at the model's ratio as it is then.
  */
 type CallSetup = {
   turn: Turn;
@@ -320,6 +324,7 @@ type CallSetup = {
   steps: StepCount;
   scriptEnv: ScriptEnv | undefined;
   blocked: Readonly<Record<string, string>>;
+  resultBudget: () => number;
 };
 
 /**
@@ -1088,6 +1093,8 @@ export class ChatController {
         steps,
         scriptEnv,
         blocked: this.scriptBlocked(mode),
+        // [>]: Read at each call: the reply that made the call may have taught a lower ratio.
+        resultBudget: () => resultBudget(contextSize, this.providerSupport.ratio(provider, model)),
       };
       // [!]: Read once per send, like the tools: a native provider's requests carry them as `tools` (ADR 0009).
       const native = provider.nativeToolCalls === true;
@@ -1667,7 +1674,7 @@ export class ChatController {
       sentSkillRoots: loadedSkillRoots(sentEntries(entries), setup.skills),
       changes: turn.changes,
       ...scriptCalls,
-      ...(inner ? { fromScript: true as const } : {}),
+      ...(inner ? { fromScript: true as const } : { resultBudget: setup.resultBudget() }),
     };
     turn.written = undefined;
     const running = this.runTool(call, context);
