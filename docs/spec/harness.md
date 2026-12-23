@@ -631,7 +631,7 @@ choice is read once per send, with the tools; everything after a call is read (t
   script's included), the controller runs it (`runCheck`) before the turn ends. So never in Plan, which writes nothing,
   nor after Stop, a failed reply, or a halt. The memento is read then, so a change made during the turn counts.
 - It is `run_command`'s own run (`runCommandTool`), accepted without a click in every mode: the first workspace folder,
-  the same shell, timeout, output caps, and the Full access sandbox. The reply holding the answer stays `streaming`
+  the same shell, timeout, output caps, result budget, and the Full access sandbox. The reply holding the answer stays `streaming`
   meanwhile, and `ChatState.checkRunning` holds the command. Stop ends it as it ends a command: the reply ends
   `stopped`, with no step.
 - Each run is a tool step after the answer it ran on: `name` `check_command`, `args` `{ command }`, the status and text of
