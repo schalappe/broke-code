@@ -112,3 +112,17 @@ An automatic summary (#91, `brokeCode.autoCompact`) also sends its turn's user m
 `/<name>` load included, counts as sent: the history sent is derived by `sentEntries`, the quoted message then the
 entries from the summary on. No field marks the summary automatic: the turn's next reply following it does
 (`isAutomaticSummary`), so the record stays version 2.
+
+## Note (2026-12-23): the command output folder is a read-only root too
+
+Requested by the maintainer (schalappe). A `run_command` output over 2,000 lines or 1 MiB now shows its start and its
+end, and the kept text is saved in a file the result names. That file lies in a temporary folder of the window, outside
+the workspace, so the read tools take the folder as one more read-only root, under the boundary check above. The skills
+are no longer the only exception, but nothing else changes: only an absolute path reaches the folder, a symlink out of
+it is `outsideWorkspace`, mentions never enter it, and the write boundary never takes it.
+
+The folder is no loaded skill. It reaches the read tools as `ReadToolOptions.commandOutputRoot`, from the command
+environment, and never through `ToolContext.skillRoots`, which stays derived from the conversation. It lives as long as
+the window, so a reopened conversation may name a file that is gone, and the read is then refused.
+
+The `run_command` description the model reads changed with it. The eval was not run on this change.

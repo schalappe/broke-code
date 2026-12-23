@@ -17,7 +17,8 @@ import { type ChangeApplier, runWriteTool, WRITE_TOOLS } from "./writeTools";
 /**
  * Runs each call over `roots()`, read at each call since folders can be added or removed while the window is open. A
  * write tool hands its planned change to `applier(roots, context)`, built for that run, and never reaches a loaded
- * skill's folder outside the workspace; a read tool runs with `env` and may also read the run's `skillRoots`;
+ * skill's folder outside the workspace, nor the command output folder; a read tool runs with `env` and may also read
+ * the run's `skillRoots` and the folder of `commandEnv`'s `outputFiles`;
  * `load_skill` loads from the run's `skills`, a skill of `sentSkillRoots` answering "already loaded". `run_command` is
  * offered only with `commandEnv`, read at each call so a changed setting or shell reaches the next command; it asks the
  * run's `requestApproval` before anything runs. `ask_user` is offered only when `offerAskUser` is on, and asks the
@@ -61,7 +62,9 @@ export function workspaceToolRunner(
         return runWriteTool(call, current, applier(current, context), context.signal);
       }
       const forScript = context.fromScript === true;
-      return runReadTool(call, current, env, context.signal, { skillRoots: context.skillRoots, forScript });
+      const commandOutputRoot = commandEnv?.().outputFiles?.root();
+      const { skillRoots } = context;
+      return runReadTool(call, current, env, context.signal, { skillRoots, commandOutputRoot, forScript });
     },
   };
 }
