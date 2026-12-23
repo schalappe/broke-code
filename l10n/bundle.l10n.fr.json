@@ -349,5 +349,13 @@
   "The provider's content filter stopped the model's reply. Nothing was opened.": "Le filtre de contenu du fournisseur a arrêté la réponse du modèle. Rien n'a été ouvert.",
   "The model's reply held no Markdown.": "La réponse du modèle ne contenait aucun Markdown.",
   "Could not convert to Markdown.": "Impossible de convertir en Markdown.",
-  "Converting {0} to Markdown…": "Conversion de {0} en Markdown…"
+  "Converting {0} to Markdown…": "Conversion de {0} en Markdown…",
+  "Check command": "Commande de vérification",
+  "Runs in the sandbox, without a click, when a turn that changed files ends. Leave it empty to turn it off.": "S'exécute dans le bac à sable, sans clic, à la fin d'un tour qui a modifié des fichiers. Laissez vide pour la désactiver.",
+  "For example bun test": "Par exemple bun test",
+  "Could not save the check command: {0}": "Impossible d'enregistrer la commande de vérification : {0}",
+  "The check command did not run: {0}": "La commande de vérification n'a pas été exécutée : {0}",
+  "The check command still fails: it failed the last time it ran.": "La commande de vérification échoue toujours : sa dernière exécution a échoué.",
+  "automatic, {0}": "automatique, {0}",
+  "broke-code finished its turn, but the check command did not pass.": "broke-code a terminé son tour, mais la commande de vérification n'a pas réussi."
 }

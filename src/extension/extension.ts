@@ -3,7 +3,7 @@
  * Activation entry point: wires settings, API keys, mentions (and the diagnostics `@problems`, the git diffs `@diff`,
  * and the selection `@selection` read), read tools, write tools and commands behind their approval, each turn's
  * written files recorded for "Undo changes" and listed in "Changed files" with their diffs, instruction files, skills, turn limits, file index, saved conversations, chat controller, chat view, `broke-code.setApiKey`,
- * `broke-code.addProvider`, `broke-code.generateCommitMessage`, `broke-code.editSelection` and its presets,
+ * `broke-code.addProvider`, `broke-code.setCheckCommand`, `broke-code.generateCommitMessage`, `broke-code.editSelection` and its presets,
  * `broke-code.convertToMarkdown`, the notifications of a turn that ended or waits while
  * the chat is not in view, Code Mode (the experimental setting, its script runtime, and its per-window probe), and the
  * editor's entry points into the chat: `broke-code.addSelectionToChat` and the quick fix "Fix with broke-code"
@@ -38,6 +38,7 @@ import { runAddProvider } from "./addProvider";
 import { ApiKeys } from "./apiKeys";
 import { DiffPreviews, hasUnsavedChanges, readDeniedCommands, readSettingMode, writeSettingMode } from "./approval";
 import { CHAT_VIEW_ID, ChatContextKeys, ChatView } from "./chatView";
+import { askCheckCommand } from "./checkCommand";
 import { registerCommitMessageCommand } from "./commitMessage";
 import { askContextSize, LIMIT_SETTINGS, readCommandTimeoutSeconds, readLimits } from "./contextSizes";
 import { registerEditSelectionCommand } from "./editSelection";
@@ -199,6 +200,7 @@ export function activate(context: vscode.ExtensionContext): void {
       setApiKey(typeof provider === "string" ? provider : undefined),
     ),
     vscode.commands.registerCommand("broke-code.addProvider", addProvider),
+    vscode.commands.registerCommand("broke-code.setCheckCommand", () => askCheckCommand(context.workspaceState)),
     ...Object.entries(CHAT_COMMANDS).map(([command, id]) =>
       vscode.commands.registerCommand(id, () => runChatCommand(command as ChatCommand, controller)),
     ),

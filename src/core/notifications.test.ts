@@ -152,6 +152,16 @@ describe("the notification of each event", () => {
     );
   });
 
+  test("a turn whose check command did not pass warns, never as a plain finish", async () => {
+    expect(
+      await notificationOf({ kind: "turnEnded", status: "done", checkFailed: true, summary: false, empty: false }),
+    ).toEqual({
+      severity: "warning",
+      message: "broke-code finished its turn, but the check command did not pass.",
+      button,
+    });
+  });
+
   test("a failed turn warns with the chat's message for the failure, without its technical detail", async () => {
     const error = { kind: "unreachable", provider: "Ollama", baseUrl: "http://localhost:1/v1", cause: "ECONNREFUSED" };
     for (const summary of [false, true]) {

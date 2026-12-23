@@ -22,8 +22,8 @@ This file says which file holds which responsibility. Update it when a module ga
   reported usage taught; one instance, made by the host, shared by the chat controller, the commit message, and
   "Edit selection"), the CA trust and certificate error classification (`tls.ts`), the SSE reader, the typed provider
   errors and their wording (`providerError.ts`: `describeProviderError` with a translator, for the panel and the
-  host's notifications), the sentences of a halted turn and of an empty summary (`turnEndText.ts`: `describeHalt` and
-  `describeEmptySummary` with a translator, for the panel and the host's notifications), the turn notifications
+  host's notifications), the sentences of a halted turn, of a check command that did not pass, and of an empty summary
+  (`turnEndText.ts`: `describeHalt`, `describeCheckFailure`, and `describeEmptySummary` with a translator, for the panel and the host's notifications), the turn notifications
   (`notifications.ts`: `TurnEvent`, what the chat controller reports through its optional `turnEvents` port;
   `notifyTurnEvent`, at most one notification per event from the view's visibility, the window's focus, and the user
   value of `brokeCode.notifications`, its severity and text, a command cut to its first line, and "Show chat" over the
@@ -153,7 +153,9 @@ This file says which file holds which responsibility. Update it when a module ga
   rejection text, and the decisions of the editor side: which change diffs to close,
   the unsaved-editor check over the open documents, the mode setting from its user value), Full access
   (`fullAccess.ts`: the denied commands and their match, the sandbox profile and the launcher a sandboxed command runs
-  with), the question tool
+  with), the check command (`checkCommand.ts`: its workspace storage, `checkCommand` and `saveCheckCommand`,
+  `MAX_CHECKS`, the texts its step holds, `isCheckStep`, `lastCheck`, and `endingCheck`, the last check of the turn a
+  reply ends; the controller's `runCheck` runs it), the question tool
   (`askUser.ts`: `ASK_USER_TOOL`, `askUser` checks the question and the options and asks the run context's
   `requestAnswer`, the request beside the approval request; the answer, or a cancellation on Stop), the
   tool runner (`toolRunner.ts`: the read and write tools over the
@@ -185,7 +187,7 @@ This file says which file holds which responsibility. Update it when a module ga
   under which reply; `unrevertedEffects`, the applied writes and run commands (Run or Full access's auto-approval) a removal from an index leaves on disk;
   `CONTINUE_TEXT`; `hasFinalAnswer`, whether the conversation ends on a final answer, which "Implement in ... mode"
   needs, and `IMPLEMENT_PLAN_TEXT`). `markdownCode.ts`, `suggestions.ts`, `reservedMentions.ts`, `modelList.ts`, `conversation.ts`,
-  `history.ts`, `lastTurn.ts`, `providerError.ts`, and `turnEndText.ts` import nothing from
+  `history.ts`, `lastTurn.ts`, `checkCommand.ts`, `providerError.ts`, and `turnEndText.ts` import nothing from
   `node:`, since the webview loads them. Unit tests sit next to them as `*.test.ts`, because `bun test` cannot load `vscode`. `tlsFixture.ts`
   generates test certificates with `/usr/bin/openssl` at test time; no private key is committed. `pdfFixture.ts`
   writes the test PDFs by hand and encrypts one with PDFKit at test time; no PDF is committed.
@@ -198,7 +200,8 @@ This file says which file holds which responsibility. Update it when a module ga
   view, API keys in `SecretStorage` and their dialog
   queue, the "Add provider" flow's Quick Pick, input boxes, and settings write in `addProvider.ts`, the
   file index's `findFiles` scan and watcher in `fileIndex.ts`, the turn limits and the command timeout from the user
-  settings and the "Set context size" input box in `contextSizes.ts`, the tool runner's wiring (the ripgrep candidates
+  settings and the "Set context size" input box in `contextSizes.ts`, the "Set the check command" input box in
+  `checkCommand.ts`, the tool runner's wiring (the ripgrep candidates
   from `vscode.env.appRoot` and `PATH`, the write tools behind `approvalApplier` around `recordingApplier`, the `undo` port over the workspace folders
   and `hasUnsavedChanges`, the command shell from
   `vscode.env.shell`, `$SHELL`, or `/bin/sh`), Code Mode's wiring (the `brokeCode.codeMode` user value, `process.execPath`
