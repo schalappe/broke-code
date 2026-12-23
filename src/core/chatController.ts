@@ -1207,7 +1207,7 @@ export class ChatController {
         /** The user rejected this call, or one its script made. */
         let rejected = false;
         if (parsed.kind === "none") {
-          const checked = await this.runCheck(check!, turn, signal);
+          const checked = await this.runCheck(check!, turn, setup.resultBudget(), signal);
           if (!checked) return settle("stopped");
           // [>]: A check that never ran (denied, no folder) is the user's to settle: the model could change nothing.
           if (checked.status === "ok" || checked.approval === undefined) {
@@ -1808,12 +1808,17 @@ export class ChatController {
 
   /**
    * Run the check `command` of `turn`, whose final answer is the reply in flight, and build its step: the run of
-   * `run_command`, in the first workspace folder with the usual timeout, accepted without a click in every mode since
+   * `run_command`, in the first workspace folder with the usual timeout, its result cut to `budget`, accepted without a click in every mode since
    * the user wrote the command, and so always in the sandbox. A denied command never runs. The step is `auto` once the
    * command was let run, and holds no approval when nothing ran. `undefined` when `signal` (Stop) aborted first: the
    * step is dropped, as a call's is.
    */
-  private async runCheck(command: string, turn: Turn, signal: AbortSignal): Promise<ToolStep | undefined> {
+  private async runCheck(
+    command: string,
+    turn: Turn,
+    budget: number,
+    signal: AbortSignal,
+  ): Promise<ToolStep | undefined> {
     turn.unchecked = false;
     turn.checks += 1;
     const step = { role: "tool" as const, name: CHECK_COMMAND, args: { command } };
@@ -1836,6 +1841,7 @@ export class ChatController {
       skillRoots: [],
       sentSkillRoots: [],
       changes: turn.changes,
+      resultBudget: budget,
     };
     const result = await unlessAborted(
       this.runTool({ name: RUN_COMMAND_TOOL.name, args: { command } }, context),
