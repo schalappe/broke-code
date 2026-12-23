@@ -22,8 +22,8 @@ This file says which file holds which responsibility. Update it when a module ga
   reported usage taught; one instance, made by the host, shared by the chat controller, the commit message, and
   "Edit selection"), the CA trust and certificate error classification (`tls.ts`), the SSE reader, the typed provider
   errors and their wording (`providerError.ts`: `describeProviderError` with a translator, for the panel and the
-  host's notifications), the sentences of a halted turn and of an empty summary (`turnEndText.ts`: `describeHalt` and
-  `describeEmptySummary` with a translator, for the panel and the host's notifications), the turn notifications
+  host's notifications), the sentences of a halted turn, of a check command that did not pass, and of an empty summary
+  (`turnEndText.ts`: `describeHalt`, `describeCheckFailure`, and `describeEmptySummary` with a translator, for the panel and the host's notifications), the turn notifications
   (`notifications.ts`: `TurnEvent`, what the chat controller reports through its optional `turnEvents` port;
   `notifyTurnEvent`, at most one notification per event from the view's visibility, the window's focus, and the user
   value of `brokeCode.notifications`, its severity and text, a command cut to its first line, and "Show chat" over the
@@ -122,7 +122,8 @@ This file says which file holds which responsibility. Update it when a module ga
   offers, and `PLAN_BLOCKED_TOOLS`), the turn limits (`limits.ts`: `brokeCode.maxToolSteps`, `brokeCode.contextSizes`, and `brokeCode.autoCompact` parsing,
   `userLimits`, their user values only, `StepCount`, the one step count of a turn, which direct calls and a script's
   calls share,
-  the token estimate at a model's characters per token and the most characters that fit, exact in tenths, the
+  the token estimate at a model's characters per token and the most characters that fit, exact in tenths,
+  `resultBudget`, the most characters of one tool result, the
   context-full threshold, the typed size check, and `brokeCode.commandTimeoutSeconds` parsing), the failure-loop
   detector (`failureLoop.ts`: `FailureLoopTracker`, `MAX_REPEATED_ERRORS`, and `REPEATED_ERROR_NUDGE`, which nudges on
   the second matching tool error, reads between them or not, and halts on the third with `repeatedErrors`;
@@ -133,8 +134,9 @@ This file says which file holds which responsibility. Update it when a module ga
   when given (the eval bench only), `environment`, the child's whole environment in place of the host's, and
   `launcher`, a program and its arguments placed before `<shell> -c <command>`, and
   `commandShell` picks the shell), its output (`commandOutput.ts`: `CapturedOutput` keeps the start and end of a stream
-  in 1 MiB and cuts it for the result, `CommandOutputFiles` is the port a cut output is saved through, and
-  `TemporaryOutputFiles` saves it in the window's temporary folder), and the read tools (`tools.ts`: `list_files` over the mention reader, `read_file` over the same read and its own line range, header, and notice, `search`
+  in 1 MiB and cuts it for the result, `outputSections` shares the result's room between stdout and stderr, `CommandOutputFiles` is the port a cut output is saved through, and
+  `TemporaryOutputFiles` saves it in the window's temporary folder), the cut of a result to its budget
+  (`resultBudget.ts`: `fitResult`, which counts the header and notice too, `firstLines`, `leadingLines`, and the cut of one long line), and the read tools (`tools.ts`: `list_files` over the mention reader, `read_file` over the same read and its own line range, header, and notice, `search`
   over ripgrep with its candidate paths, PDF files left out (`SKIP_PDF_ARGS`, `isPdfPath`), bounded `ok` or `error` results, each also reaching the loaded skills' folders
   by absolute path), the write tools (`writeTools.ts`:
   `write_file` and `edit_file` plan a change `{ path, target, before, after }` and never write; an applier port writes
@@ -153,7 +155,9 @@ This file says which file holds which responsibility. Update it when a module ga
   rejection text, and the decisions of the editor side: which change diffs to close,
   the unsaved-editor check over the open documents, the mode setting from its user value), Full access
   (`fullAccess.ts`: the denied commands and their match, the sandbox profile and the launcher a sandboxed command runs
-  with), the question tool
+  with), the check command (`checkCommand.ts`: its workspace storage, `checkCommand` and `saveCheckCommand`,
+  `MAX_CHECKS`, the texts its step holds, `isCheckStep`, `lastCheck`, and `endingCheck`, the last check of the turn a
+  reply ends; the controller's `runCheck` runs it), the question tool
   (`askUser.ts`: `ASK_USER_TOOL`, `askUser` checks the question and the options and asks the run context's
   `requestAnswer`, the request beside the approval request; the answer, or a cancellation on Stop), the
   tool runner (`toolRunner.ts`: the read and write tools over the
@@ -185,7 +189,7 @@ This file says which file holds which responsibility. Update it when a module ga
   under which reply; `unrevertedEffects`, the applied writes and run commands (Run or Full access's auto-approval) a removal from an index leaves on disk;
   `CONTINUE_TEXT`; `hasFinalAnswer`, whether the conversation ends on a final answer, which "Implement in ... mode"
   needs, and `IMPLEMENT_PLAN_TEXT`). `markdownCode.ts`, `suggestions.ts`, `reservedMentions.ts`, `modelList.ts`, `conversation.ts`,
-  `history.ts`, `lastTurn.ts`, `providerError.ts`, and `turnEndText.ts` import nothing from
+  `history.ts`, `lastTurn.ts`, `checkCommand.ts`, `providerError.ts`, and `turnEndText.ts` import nothing from
   `node:`, since the webview loads them. Unit tests sit next to them as `*.test.ts`, because `bun test` cannot load `vscode`. `tlsFixture.ts`
   generates test certificates with `/usr/bin/openssl` at test time; no private key is committed. `pdfFixture.ts`
   writes the test PDFs by hand and encrypts one with PDFKit at test time; no PDF is committed.
@@ -198,7 +202,8 @@ This file says which file holds which responsibility. Update it when a module ga
   view, API keys in `SecretStorage` and their dialog
   queue, the "Add provider" flow's Quick Pick, input boxes, and settings write in `addProvider.ts`, the
   file index's `findFiles` scan and watcher in `fileIndex.ts`, the turn limits and the command timeout from the user
-  settings and the "Set context size" input box in `contextSizes.ts`, the tool runner's wiring (the ripgrep candidates
+  settings and the "Set context size" input box in `contextSizes.ts`, the "Set the check command" input box in
+  `checkCommand.ts`, the tool runner's wiring (the ripgrep candidates
   from `vscode.env.appRoot` and `PATH`, the write tools behind `approvalApplier` around `recordingApplier`, all inside `reportingApplier` over what `fileDiagnostics.ts` reads: the documents, their diagnostics, and the answers of the TypeScript extension's `typescript.tsserverRequest` command, the `undo` port over the workspace folders
   and `hasUnsavedChanges`, the command shell from
   `vscode.env.shell`, `$SHELL`, or `/bin/sh`), Code Mode's wiring (the `brokeCode.codeMode` user value, `process.execPath`

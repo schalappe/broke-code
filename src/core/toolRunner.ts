@@ -47,7 +47,7 @@ export function workspaceToolRunner(
         const { innerCalls: inner, scriptEnv } = context;
         // [>]: The turn gives both only to a reply's call of a send that offered run_script; a script never calls it.
         if (!inner || !scriptEnv) return { status: "error", text: "run_script: scripts cannot run in this call." };
-        return runScript(call.args.code ?? "", inner, context.signal, scriptEnv);
+        return runScript(call.args.code ?? "", inner, context.signal, scriptEnv, context.resultBudget);
       }
       if (offerAskUser && call.name === ASK_USER_TOOL.name) return askUser(call, context);
       if (call.name === LOAD_SKILL_TOOL.name) {
@@ -63,8 +63,9 @@ export function workspaceToolRunner(
       }
       const forScript = context.fromScript === true;
       const commandOutputRoot = commandEnv?.().outputFiles?.root();
-      const { skillRoots } = context;
-      return runReadTool(call, current, env, context.signal, { skillRoots, commandOutputRoot, forScript });
+      const { skillRoots, resultBudget } = context;
+      const options = { skillRoots, commandOutputRoot, forScript, resultBudget };
+      return runReadTool(call, current, env, context.signal, options);
     },
   };
 }

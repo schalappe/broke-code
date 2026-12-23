@@ -10,7 +10,7 @@ import { stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { type Decision, denialText, rejectionText } from "./approval";
 import type { ToolContext } from "./chatController";
-import { CapturedOutput, type CommandOutputFiles } from "./commandOutput";
+import { CapturedOutput, type CommandOutputFiles, outputSections } from "./commandOutput";
 import { SANDBOX_NOTE, sandboxedEnv } from "./fullAccess";
 import { accessFailureReason } from "./mentions";
 import type { ToolSpec } from "./toolCalls";
@@ -23,7 +23,7 @@ const TOOL = "run_command";
 export const RUN_COMMAND_TOOL: ToolSpec = {
   name: TOOL,
   description:
-    "Run a shell command once the user approves it, and get its exit code, stdout, and stderr. The command runs with the user's shell, without a terminal: it cannot read input, so pass every answer on the command line. When stdout or stderr is over 2,000 lines or 1 MiB, its first 500 and last 1,500 lines are shown, with a line between them saying how many are left out and, when the output was saved, the absolute path of a file to read it in with read_file or search. The command is stopped when it runs too long, and the result says so with the output so far. Processes it leaves running in the background are stopped once it ends.",
+    "Run a shell command once the user approves it, and get its exit code, stdout, and stderr. The command runs with the user's shell, without a terminal: it cannot read input, so pass every answer on the command line. When stdout or stderr is over 2,000 lines or 1 MiB, or would take too much of your context, its start and a longer part of its end are shown, at most its first 500 and last 1,500 lines, with a line between them saying how many are left out and, when the output was saved, the absolute path of a file to read it in with read_file or search. The command is stopped when it runs too long, and the result says so with the output so far. Processes it leaves running in the background are stopped once it ends.",
   args: [
     {
       name: "command",
@@ -102,7 +102,7 @@ const GROUP_POLL_MS = 20;
 export async function runCommandTool(
   call: ToolCall,
   roots: WorkspaceRoot[],
-  context: Pick<ToolContext, "signal" | "requestApproval">,
+  context: Pick<ToolContext, "signal" | "requestApproval" | "resultBudget">,
   env: CommandEnv,
 ): Promise<ToolResult> {
   if (context.signal.aborted) return stopped(TOOL);
@@ -137,7 +137,9 @@ export async function runCommandTool(
         roots.map((root) => root.path),
         homedir(),
       );
-      const result = await runCommand({ command, cwd }, context, sandboxed);
+      const { signal, resultBudget = Number.POSITIVE_INFINITY } = context;
+      const roomForNote = { signal, resultBudget: resultBudget - SANDBOX_NOTE.length - 1 };
+      const result = await runCommand({ command, cwd }, roomForNote, sandboxed);
       return result.status === "error" ? { ...result, text: `${result.text}\n${SANDBOX_NOTE}` } : result;
     }
   }
@@ -176,8 +178,8 @@ function errorCode(error: unknown): string {
  * Run approved `request` as `<shell> -c <command>`, after `env.launcher` when given: hidden, in its own process group,
  * stdin closed, with `env.environment`, else the host's environment inherited. Never rejects. The result starts with
  * `exit code N`, `killed by <signal>`, or `stopped after N seconds` at the timeout, then a `stdout:` and a `stderr:`
- * section (`CapturedOutput.section`), each cut to its first 500 and last 1,500 lines when over 2,000 lines or 1 MiB,
- * and then saved through `env.outputFiles`; it is `ok` only on exit code 0.
+ * section (`outputSections`), each cut to its first 500 and last 1,500 lines when over 2,000 lines or 1 MiB, to less when
+ * the result would pass `context.resultBudget`, and then saved through `env.outputFiles`; it is `ok` only on exit code 0.
  *
  * The timeout and `context.signal` (Stop) end the whole group, a pipeline's other processes included: SIGTERM, then
  * SIGKILL after the grace. Processes the command leaves in its group once the shell exits are stopped the same way,
@@ -188,10 +190,10 @@ function errorCode(error: unknown): string {
  */
 export function runCommand(
   request: CommandRequest,
-  context: Pick<ToolContext, "signal">,
+  context: Pick<ToolContext, "signal" | "resultBudget">,
   env: CommandEnv,
 ): Promise<ToolResult> {
-  const { signal } = context;
+  const { signal, resultBudget: budget = Number.POSITIVE_INFINITY } = context;
   if (signal.aborted) return Promise.resolve(stopped(TOOL));
   const graceMs = env.killGraceMs ?? DEFAULT_KILL_GRACE_MS;
   const kill = env.kill ?? process.kill;
@@ -256,9 +258,8 @@ export function runCommand(
       // [>]: A run that settled already saved its output: a late close must not save it again.
       if (settled) return;
       const { timeoutMs, outputFiles } = env;
-      settle(
-        commandResult({ exit, ending, groupEnd, signalFailures, timeoutMs, graceMs, stdout, stderr, outputFiles }),
-      );
+      const output = { stdout, stderr, outputFiles, budget };
+      settle(commandResult({ exit, ending, groupEnd, signalFailures, timeoutMs, graceMs, ...output }));
     };
     /**
      * `killRunningCommands` sent SIGKILL, or failed to (`failure`, its code). A run not yet stopping ends as stopped; a
@@ -439,6 +440,7 @@ function commandResult(run: {
   stdout: CapturedOutput;
   stderr: CapturedOutput;
   outputFiles: CommandOutputFiles | undefined;
+  budget: number;
 }): ToolResult {
   const unreachable = run.groupEnd === "unreachable";
   if (run.ending === "stopped" && run.signalFailures.length === 0) return stopped(TOOL);
@@ -449,8 +451,11 @@ function commandResult(run: {
       : stopped(TOOL).text;
     return { status: "error", text: `${first}\n${failures}` };
   }
-  const { stdout, stderr, outputFiles } = run;
-  const sections = `${stdout.section("stdout", outputFiles)}\n${stderr.section("stderr", outputFiles)}`;
+  /** The result's text: `first`, the two streams in the room the other lines leave, then `last`. */
+  const text = (first: string, last: string) => {
+    const room = run.budget - first.length - 1 - last.length;
+    return `${first}\n${outputSections(run.stdout, run.stderr, run.outputFiles, room)}${last}`;
+  };
   if (run.ending === "timeout") {
     const seconds = run.timeoutMs / 1000;
     // [>]: "stopped after N seconds" only once the stop happened; the step row reads that first line.
@@ -458,12 +463,12 @@ function commandResult(run: {
       ? `timed out after ${seconds} seconds; its processes could not be stopped and may still be running`
       : `stopped after ${seconds} seconds`;
     const tail = failures === "" ? "" : `\n${failures}`;
-    return { status: "error", text: `${first}\n${sections}${tail}` };
+    return { status: "error", text: text(first, tail) };
   }
   const leftover = run.ending === "leftover" ? `\n\n${leftoverLine(run.groupEnd, run.graceMs)}${failures}` : "";
   const code = run.exit?.code ?? null;
   const first = code !== null ? `exit code ${code}` : `killed by ${run.exit?.signal ?? "an unknown signal"}`;
-  return { status: code === 0 ? "ok" : "error", text: `${first}\n${sections}${leftover}` };
+  return { status: code === 0 ? "ok" : "error", text: text(first, leftover) };
 }
 
 /** What became of the processes the command left running, as true when the result settles. */

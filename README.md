@@ -335,12 +335,16 @@ The agent has three read tools. They run without asking you, inside the workspac
 skills loaded in the conversation (see [Skills](#skills)), and the temporary folder that holds long command output.
 
 - **read_file** reads a file, with the same limits as a mention. It refuses binary files and files other than PDFs
-  over 1 MiB, and shows at most 2,000 lines. It can read a range of lines, so the agent reads on past the first 2,000: a cut read
+  over 1 MiB, and shows at most 2,000 lines. It can read a range of lines, so the agent reads on past a cut: a cut read
   tells it the line to read on from, and the step's row shows the range after the path (`big.log 2001-4000`). It reads a
   PDF of up to 32 MiB as its selectable text, cut to 1 MiB as a mention cuts it, so a line range can pick out pages.
 - **list_files** lists the direct children of a folder.
 - **search** searches the workspace with ripgrep, either the copy your editor ships or the `rg` on your `PATH`. It
   skips hidden files, files that `.gitignore` ignores, PDF files, and symlinks, and stops after 30 seconds.
+
+One tool result takes at most a fifth of the model's context, so a long file, list, or command output does not fill it.
+A longer result is cut, and tells the model how to get the rest. A larger [context size](#context-size-and-step-limit)
+gives longer results. Mentions and skills keep their own limits.
 
 The agent also has two write tools. They ask you first, and work inside the workspace folders only, never in a skill
 folder outside them.
@@ -433,12 +437,13 @@ one. You get **Run**, **Reject**, and an optional reason.
   runs without a terminal, in the first workspace folder unless the model names another folder of the workspace. It
   cannot read input, because it gets end of file at once.
 
-The model receives the exit code, then stdout and stderr. When one of them is over 2,000 lines or 1 MiB, the model gets
-its first 500 and last 1,500 lines, so the error at the end is not lost, and a line between them says how many lines
-were left out. broke-code then saves that output, at most 1 MiB of its start and end, in a private temporary folder,
-and the model can read the rest there with **read_file** and **search**. The folder belongs to the window, holds the 20
-newest files, and is removed when the window closes. broke-code reports a command as an error if it exits with a code
-other than 0 or gets killed.
+The model receives the exit code, then stdout and stderr. When one of them is over 2,000 lines or 1 MiB, or too long
+for the model's context, the model gets its start and a longer part of its end (at most 500 and 1,500 lines), so the
+error at the end is not lost, and a line between them says how many lines were left out. broke-code then saves that
+output, at most 1 MiB of its start and end, in a private temporary folder, and tells the model where. The model can look
+there for the lines left out with **read_file** and **search**, which both cut a very long line. The folder belongs to
+the window, holds the 20 newest files, and is removed when the window closes. broke-code reports a command as an error
+if it exits with a code other than 0 or gets killed.
 
 You can decide from the keyboard too. The Command Palette has **broke-code: Accept the proposed change**, **Run the
 proposed command**, **Reject the proposed change or command**, **Show the proposed change**, **Stop the reply**, and
@@ -468,6 +473,22 @@ still running.
 Unlike the file tools, a command can go outside the workspace. It runs with your rights, so it can read, change, or
 delete anything you can. broke-code checks only the folder it starts in. Your approval is the guard, so read the whole
 command before you click **Run**.
+
+A turn can also check its own work. Run **broke-code: Set the check command** from the Command Palette and type a
+command, such as `bun test`. When a turn that changed files reaches its answer, broke-code runs that command by
+itself, without asking, in the first workspace folder. It runs in the Full access sandbox whatever the mode, with the
+same time limit as any command. broke-code keeps it for the workspace, never in a setting, so a repository cannot
+bring its own. Leave the box empty to turn it off, which is the default.
+
+- The chat shows each run as a **check_command** row under the answer, marked automatic. It counts as one tool step.
+- If it fails, the agent reads the output and goes on. It runs again only after the agent changed another file, and at
+  most twice per turn. If the last run failed, a red line under the last answer says the check command still fails.
+- A command on the denied list does not run, and the chat says why.
+- It does not run in Plan, after **Stop**, or after a turn that failed or reached a limit. **Stop** also ends a check
+  that is running.
+
+The command runs the code the agent just wrote, without your click. The sandbox limits what it can write, not what it
+can read or send over the network. **Undo changes** does not undo what it did.
 
 The agent can ask you a question with **ask_user**, in every mode. It is told to ask when your request names one
 thing and several match, such as a function that two files define under the same name, instead of changing them all
@@ -499,7 +520,8 @@ message stays where it is on screen when its turn folds, unless too little is le
 single step stays unfolded. The turn in progress never folds, so a running step and a change that waits for you always
 show.
 
-The agent turn ends when the model answers with text and no tool call. It also ends in these cases:
+The agent turn ends when the model answers with text and no tool call, unless the check command, if you set one, then
+fails and sends the agent back to work. It also ends in these cases:
 
 - you click **Stop**, at any step;
 - the model writes three malformed tool calls in a row, and a message says so;
@@ -956,7 +978,7 @@ The eval bench measures broke-code's tool calls on two local models with Ollama,
 - **Slash** sends the skill task's question after `/` and the skill's name, which loads the skill for the model.
 - **Hidden** repeats the slash task with a skill kept from the model, which only you can load, next to an unrelated
   skill the model may load.
-- **Range** gives the code on the last line of a 2,400-line file, by reading on past its first 2,000 lines.
+- **Range** gives the code on the last line of a 2,400-line file, by reading on past the lines its first read shows.
 - **Ask** renames a function that two files define under the same name, by asking which one first. The bench
   answers the question, as you do in the chat.
 

@@ -34,7 +34,8 @@ under the last reply while no `/compact` summary follows the last user message.
 _Avoid_: regenerate, redo, rerun
 
 **Final answer**:
-The last entry of a conversation when it is a reply that is not a summary, ended `done`, and holds text. While Plan is
+The last entry of a conversation, or the one before it when the **check command** ran on it, when that entry is a
+reply that is not a summary, ended `done`, and holds text. While Plan is
 on, it carries the "Implement in ... mode" button (see **Mode**).
 _Avoid_: last reply, plan entry
 
@@ -60,6 +61,14 @@ under one row that says what the steps did ("Read 3 files, changed 1 file, ran 1
 steps; the last reply, and a step after it, stay in view. Each step there has one kind (read, listed, searched, loaded,
 edited, ran, or other); paths count once after a lexical cleanup (`a.ts` and `./a.ts` are one file). The row wraps in a narrow panel.
 _Avoid_: tool use, action, iteration
+
+**Check command**:
+A shell command the user sets for the workspace, such as `bun test`, which an agent turn that wrote a file runs on its
+own once it reaches its final answer, without a click and in the **sandbox**. Each run is a **tool step** named
+`check_command`, though no call asked for it and the model cannot call it. A failure goes back to the model and the
+turn goes on; it runs at most twice per turn, and the chat says so when the turn ends with it still failing. Kept in the
+workspace's storage, never in a setting, so a repository cannot ship one. Off until set.
+_Avoid_: hook, verify command, test command, post-turn command
 
 **Code Mode**:
 The experimental user setting `brokeCode.codeMode`, off by default: a send offers the `run_script` tool, so the model
@@ -132,13 +141,14 @@ above."
 _Avoid_: agent mode, approval mode, permission mode
 
 **Sandbox**:
-The macOS `sandbox-exec` profile a command runs in when Full access runs it without a click: every write outside the
+The macOS `sandbox-exec` profile a command runs in when it runs without a click, in Full access or as the **check
+command** in any mode: every write outside the
 workspace folders, the temporary folders, and the cache folders fails with "Operation not permitted"; reads and the
 network stay open. A command the user clicked Run on never runs in it.
 _Avoid_: jail, container
 
 **Denied command**:
-An entry Full access refuses a command for, without running it: a built-in one (`sudo`, `git push --force`, ...) or one
+An entry Full access refuses a command for, and any mode the **check command**, without running it: a built-in one (`sudo`, `git push --force`, ...) or one
 of the user setting `brokeCode.deniedCommands`. It catches a known risky command early and is never the guard, since a
 command can be spelled to slip past it; the sandbox is.
 _Avoid_: blocklist, blacklist, forbidden command
@@ -147,6 +157,11 @@ _Avoid_: blocklist, blacklist, forbidden command
 The window's private temporary folder that holds what a command wrote when its result shows only the start and the end.
 The read tools may read it, the write tools may not, and it is removed when the window closes.
 _Avoid_: log folder, output cache
+
+**Result budget**:
+The most characters one tool result may hold: a fifth of the model's context at the model's characters per token. The
+2,000-line and byte caps still apply. A mention, a loaded skill, and the result of an **inner call** have none.
+_Avoid_: result cap, output limit
 
 **Queued message**:
 A message the user sends while a reply is in flight (an agent turn or a summary). It waits, under the message box,

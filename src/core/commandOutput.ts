@@ -9,6 +9,7 @@ import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MAX_MENTION_LINES } from "./mentions";
+import { endOf, leadingLines, startOf } from "./resultBudget";
 
 /** Bytes kept of each of stdout and stderr: also the largest text file `read_file` reads. */
 const MAX_OUTPUT_BYTES = 1024 * 1024;
@@ -20,6 +21,8 @@ const END_LINES = MAX_MENTION_LINES - START_LINES;
 /** Bytes given up at the cut so the saved file, its line saying what was dropped included, stays within the cap. */
 const DROPPED_LINE_ROOM = 128;
 const NEWLINE = 10;
+/** Leads to the path of a saved output, which ends the notice so the model copies nothing after it. */
+const TOOLS_CAN_OPEN = "read_file and search (they cut very long lines) can open";
 
 /**
  * Where a cut output is saved. `root`: the real path of the folder the files lie in, which the read tools may enter;
@@ -65,26 +68,34 @@ export class CapturedOutput {
   /**
    * The stream as the result shows it: `name:` then its lines without the final line break, or `name: (empty)`. Over
    * the caps, its first 500 and last 1,500 lines, with one line between them saying how many are left out and naming
-   * the file `files` saved the kept text in, if it did.
+   * the file `files` saved the kept text in, if it did. A section longer than `room` characters is cut the same way, the
+   * start a quarter of the room and the end the rest, at whole lines unless one line alone is longer than its part.
    */
-  section(name: string, files: CommandOutputFiles | undefined): string {
-    const text = this.text(name, files);
+  section(name: string, files: CommandOutputFiles | undefined, room = Number.POSITIVE_INFINITY): string {
+    const text = this.text(name, files, room - name.length - 2);
     return text === "" ? `${name}: (empty)` : `${name}:\n${text}`;
   }
 
-  private text(name: string, files: CommandOutputFiles | undefined): string {
+  private text(name: string, files: CommandOutputFiles | undefined, room: number): string {
     if (this.buffer === undefined) return "";
-    if (this.totalBytes > MAX_OUTPUT_BYTES) return this.textPastByteCap(this.buffer, name, files);
+    if (this.totalBytes > MAX_OUTPUT_BYTES) return this.textPastByteCap(this.buffer, name, files, room);
     const bytes = this.buffer.subarray(0, this.totalBytes);
     const lines = linesOf(endAtCharacter(bytes));
-    if (lines.length <= MAX_MENTION_LINES) return lines.join("\n");
+    if (lines.length <= MAX_MENTION_LINES) {
+      const whole = lines.join("\n");
+      if (whole.length <= room) return whole;
+    }
     const path = save(files, name, bytes);
-    const where = path === undefined ? "" : `; read_file and search can read the whole ${name} in ${path}`;
-    const notice = `[truncated: ${lineCount(lines.length - MAX_MENTION_LINES)} left out here${where}]`;
-    return [...lines.slice(0, START_LINES), notice, ...lines.slice(-END_LINES)].join("\n");
+    const where = path === undefined ? "" : `; ${TOOLS_CAN_OPEN} the whole ${name} saved in ${path}`;
+    const notice = (omitted: number, cut: boolean) =>
+      `[truncated: ${lineCount(omitted)} left out ${cut ? "or cut " : ""}here${where}]`;
+    // [>]: Of 2,000 lines or fewer, the two parts overlap here; the shares of `room`, which the whole text passes, keep
+    // them apart.
+    const parts = { start: lines.slice(0, START_LINES), end: lines.slice(-END_LINES), startCut: false, endCut: false };
+    return joinParts(parts, lines.length, notice, room);
   }
 
-  private textPastByteCap(buffer: Buffer, name: string, files: CommandOutputFiles | undefined): string {
+  private textPastByteCap(buffer: Buffer, name: string, files: CommandOutputFiles | undefined, room: number): string {
     const oldest = this.ringPosition();
     const ring = Buffer.concat([buffer.subarray(oldest), buffer.subarray(START_BYTES, oldest)]);
     // [>]: Each part gives up its bytes next to the cut, whose nearest one tells whether the part ends, or starts, on
@@ -98,27 +109,83 @@ export class CapturedOutput {
     const endLines = linesOf(endAtCharacter(end));
     // [>]: The cut line's own line break opens the end part: what follows it is the first line to show.
     if (ring[DROPPED_LINE_ROOM - 1] !== NEWLINE && end[0] === NEWLINE) endLines.shift();
-    const shownStart = startLines.slice(0, START_LINES);
-    const shownEnd = endLines.slice(-END_LINES);
-    const partial =
-      (startCut && startLines.length <= START_LINES ? 1 : 0) + (endCut && endLines.length <= END_LINES ? 1 : 0);
+    const parts = {
+      start: startLines.slice(0, START_LINES),
+      end: endLines.slice(-END_LINES),
+      startCut: startCut && startLines.length <= START_LINES,
+      endCut: endCut && endLines.length <= END_LINES,
+    };
     const totalLines = this.newlines + (this.lastByte === NEWLINE ? 0 : 1);
-    const omitted = totalLines - (shownStart.length + shownEnd.length - partial);
 
     const dropped = this.totalBytes - start.length - end.length;
     const path = save(files, name, Buffer.concat([start, Buffer.from(`\n[${dropped} bytes left out here]\n`), end]));
     const where =
-      path === undefined
-        ? ""
-        : `; read_file and search can read the start and end of ${name}, at most 1 MiB, in ${path}`;
-    const notice = `[truncated: ${lineCount(omitted)} left out or cut here${where}]`;
-    return [...shownStart, notice, ...shownEnd].join("\n");
+      path === undefined ? "" : `; ${TOOLS_CAN_OPEN} the start and end of ${name}, at most 1 MiB, saved in ${path}`;
+    const notice = (omitted: number) => `[truncated: ${lineCount(omitted)} left out or cut here${where}]`;
+    return joinParts(parts, totalLines, notice, room);
   }
 
   /** Where the ring's next byte goes, which is where its oldest one lies once it is full. */
   private ringPosition(): number {
     return START_BYTES + ((this.totalBytes - START_BYTES) % END_BYTES);
   }
+}
+
+/**
+ * The `stdout` and `stderr` sections, one under the other, in `room` characters: the shorter one takes half of it at
+ * most, and the other what is left.
+ */
+export function outputSections(
+  stdout: CapturedOutput,
+  stderr: CapturedOutput,
+  files: CommandOutputFiles | undefined,
+  room: number,
+): string {
+  const both = room - 1;
+  const half = Math.floor(both / 2);
+  // [>]: Compared without `files`: only the sections the result shows save their output.
+  if (stdout.section("stdout", undefined).length <= stderr.section("stderr", undefined).length) {
+    const shorter = stdout.section("stdout", files, half);
+    return `${shorter}\n${stderr.section("stderr", files, both - shorter.length)}`;
+  }
+  const shorter = stderr.section("stderr", files, half);
+  return `${stdout.section("stdout", files, both - shorter.length)}\n${shorter}`;
+}
+
+/** The two parts shown of a stream. `startCut`, `endCut`: the part's line next to the cut shows only partly. */
+type Parts = { start: string[]; end: string[]; startCut: boolean; endCut: boolean };
+
+/**
+ * `parts` narrowed to `room` characters, with `notice(omitted, cut)` between them: `omitted` counts the lines of the
+ * stream's `totalLines` not shown whole, `cut` says one of them shows partly.
+ */
+function joinParts(
+  parts: Parts,
+  totalLines: number,
+  notice: (omitted: number, cut: boolean) => string,
+  room: number,
+): string {
+  const { start, end, startCut, endCut } = narrowed(parts, room - notice(totalLines, true).length - 2);
+  const whole = start.length + end.length - (startCut ? 1 : 0) - (endCut ? 1 : 0);
+  return [...start, notice(totalLines - whole, startCut || endCut), ...end].join("\n");
+}
+
+/** `parts` as they are when `room` characters hold them, else the start in a quarter of it and the end in the rest. */
+function narrowed(parts: Parts, room: number): Parts {
+  const { start, end } = parts;
+  if (start.join("\n").length + end.join("\n").length <= room) return parts;
+  const startRoom = Math.max(0, Math.floor(room / 4));
+  const endRoom = Math.max(0, room - startRoom);
+  const startCount = leadingLines(start, startRoom);
+  const endCount = leadingLines([...end].reverse(), endRoom);
+  const startAlone = startCount === 0 && start.length > 0;
+  const endAlone = endCount === 0 && end.length > 0;
+  return {
+    start: startAlone ? [startOf(start[0]!, startRoom)] : start.slice(0, startCount),
+    end: endAlone ? [endOf(end[end.length - 1]!, endRoom)] : end.slice(end.length - endCount),
+    startCut: startAlone || (parts.startCut && startCount === start.length),
+    endCut: endAlone || (parts.endCut && endCount === end.length),
+  };
 }
 
 function lineCount(count: number): string {

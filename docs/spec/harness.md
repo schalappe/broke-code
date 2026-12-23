@@ -42,17 +42,23 @@ This file specifies the agent loop: the body tool calls, the tools, the approval
   `load_skill`, and `ask_user`.
 - `read_file(path, start_line?, end_line?)` reads a file under the mention caps (binary or over 1 MiB refused whole; a
   PDF up to 32 MiB reads as its extracted text, cut at 1 MiB)
-  and shows lines `start_line` to `end_line`, 1-based and inclusive, at most 2,000 of them (#100). Left out,
+  and shows lines `start_line` to `end_line`, 1-based and inclusive, at most 2,000 of them (#100), fewer when the
+  result would pass the result budget ("Context budget and summaries" below). Left out,
   `start_line` is 1 and `end_line` the last line; either may come alone, and an `end_line` past the end reads to it.
   Lines are counted as the 2,000-line cut counts them (`\n`, `\r\n`, and `\r` each end one; a final break ends the last
   line, not a new one), each kept with its break as written.
   - A read that shows the whole file is today's mention block, byte for byte: `@<path> (file, N lines)` and the fenced
-    text. A read that shows part of it, by its range or by the 2,000-line cut, has the header
+    text. A read that shows part of it, by its range or by either cut, has the header
     `@<path> (file, lines A-B of T)` (`line A of T` for one line), `A` and `B` the lines shown and `T` the file's
     count. When the cut stopped before the line asked for (`end_line`, or the last line), the result ends with
     `[truncated: N more lines not shown; read on with start_line B+1]`, `N` the lines from `B+1` to that line; a range
-    that ended where asked has no notice. Mentions, `list_files`, `search`, `load_skill`, and the reserved mentions
-    keep `[truncated: N more lines not shown]`.
+    that ended where asked has no notice. When the first line asked for alone passes the budget, the result shows its
+    start and says so, and names the line after it, so the model never reads the same line again for more:
+    `[truncated: line A is cut after C of its L characters, and read_file cannot show the rest of it; N more lines not
+    shown; read on with start_line A+1]`, without the last two parts when it is the last line asked for. Mentions,
+    `load_skill`, and the reserved mentions keep `[truncated: N more lines not shown]`. `search` ends a cut result with
+    `[truncated: N more lines not shown; narrow the search with a more precise pattern or a path]`, and `list_files`
+    with `[truncated: N more lines not shown; to narrow the search, list a subfolder or use search]`.
   - Errors, as `error` results. Before any read: a value that, trimmed, is not digits only, at least 1, and a safe
     integer (`read_file: start_line "2,001" is not a whole number of 1 or more.`, the value cut like other excerpts);
     `end_line` before `start_line`. After the read: `start_line` past the last line, giving the line count
@@ -62,7 +68,7 @@ This file specifies the agent loop: the body tool calls, the tools, the approval
   - A `.pdf` file reads as its PDF text, as a mention attaches it (`docs/spec/mentions.md`): its lines are the PDF
     text's, so a range reads pages by their `[page N of T]` lines, and a script's `read_file` gets the same text. The
     cut note of a PDF text that is not whole is never one of its lines, and names only the pages the PDF read did not
-    keep whole, never the lines the 2,000-line cut leaves out, which its `start_line` notice counts on its own. The
+    keep whole, never the lines the 2,000-line cut or the budget leaves out, which its `start_line` notice counts on its own. The
     model reads it once per result, below
     the block (after the `start_line` notice when there is one), for a range too; a whole read's header also ends with
     `, truncated`. A script's text ends with the note as its own last line only when the lines read reach the text's
@@ -543,8 +549,14 @@ choice is read once per send, with the tools; everything after a call is read (t
     `[truncated: N lines left out or cut here]`, since a long line at the cut may show in part. Over 1 MiB, only the
     first 256 KiB and a rolling last 768 KiB are kept, less a few bytes at the cut, both cut between UTF-8 characters,
     so fewer lines may show. Memory stays at 1 MiB per stream whatever the command writes.
+  - The whole result also stays within the result budget ("Context budget and summaries" below). The shorter of the two
+    sections takes at most half of the room (`outputSections`), the other what is left. A section over its room shows
+    its start in a quarter of it and its end in the rest, at whole lines, with the same line between them; a line longer
+    than its part is cut, the line between then saying `left out or cut here`.
   - The kept text of a cut stream is also saved, and the line between the two parts names the file by its absolute
-    path. The file holds the whole stream, or, over 1 MiB, its start and its end with a line `[N bytes left out here]`
+    path, last, and says that the read tools cut very long lines: `; read_file and search (they cut very long lines)
+    can open the whole stdout saved in <path>`, or, over 1 MiB, `... can open the start and end of stdout, at most
+    1 MiB, saved in <path>`. The file holds the whole stream, or, over 1 MiB, its start and its end with a line `[N bytes left out here]`
     between them, 1 MiB at most, so `read_file` takes it. `CommandEnv.outputFiles` is the port; the extension passes
     `TemporaryOutputFiles`: one folder per window in the system's temporary folder (0700, files 0600), made at the
     first save, the 20 newest files kept, removed on deactivation (a host that crashes leaves it to the system). A file
@@ -581,6 +593,43 @@ choice is read once per send, with the tools; everything after a call is read (t
     yet stopping ends as stopped, a timeout or a leftover cleanup keeps its reason. Accepted limit: a host that crashes never calls it, so a process that ignores SIGTERM can then
     outlive it.
 
+## Check command
+
+- "broke-code: Set the check command" (`broke-code.setCheckCommand`, Command Palette) opens an input box holding the
+  current value. A text sets the workspace's check command, trimmed; an empty one clears it; Escape changes nothing. A
+  failed save shows an error. It is kept in the workspace memento (`brokeCode.checkCommand`), never in a setting, so a
+  repository cannot ship one (ADR 0002, addendum of 2026-12-23). A stored value that is no text reads as none.
+- When a turn reaches its final answer and has recorded a write since the check command last ran (an applied write, a
+  script's included), the controller runs it (`runCheck`) before the turn ends. So never in Plan, which writes nothing,
+  nor after Stop, a failed reply, or a halt. The memento is read then, so a change made during the turn counts.
+- It is `run_command`'s own run (`runCommandTool`), accepted without a click in every mode: the first workspace folder,
+  the same shell, timeout, output caps, and the Full access sandbox. The reply holding the answer stays `streaming`
+  meanwhile, and `ChatState.checkRunning` holds the command. Stop ends it as it ends a command: the reply ends
+  `stopped`, with no step.
+- Each run is a tool step after the answer it ran on: `name` `check_command`, `args` `{ command }`, the status and text of
+  the run, `approval` `auto`. It takes one step of the turn's count. A turn at its step limit has already halted before
+  any answer, with the `stepLimit` sentence, so the check does not run then; a check that fails on the last step halts
+  the turn on `stepLimit`.
+- Exit code 0 ends the turn `done`. The answer stays the turn's last reply, so Retry, Edit, "Undo changes" (which says
+  commands are not undone), the queue, and `hasFinalAnswer` act on it as without a check. The result goes to the model
+  with the next message, joined to it.
+- Any other result (another exit code, a signal, the timeout, a shell that cannot start) goes to the model as a
+  `<tool_result tool="check_command" status="error">` user message, for a native provider too since no native call asked
+  for it, and the turn goes on. The result ends with one sentence (`checkRequest`): "This check runs when you finish a
+  turn that changed files. Fix the cause, or explain what blocks it."
+- It runs again only after a further write, and at most twice per turn (`MAX_CHECKS`). The second failure's sentence says
+  it will not run again and asks what still fails; the model then ends the turn with its answer.
+- A command that matches a denied command (`deniedEntry`, in every mode) does not run: its step is an `error` with no
+  `approval` and says which entry matched. It ends the turn, as does a check with no workspace folder to run in, since
+  the model could change nothing about either.
+- A turn whose last check did not pass never looks successful: its last reply carries a line in the error color
+  (`docs/spec/chat-panel.md`), and its notification is a warning.
+- Accepted limits. When a failed check takes the turn's last step, the turn halts on `stepLimit` without a further
+  answer about the failure. When an automatic summary runs right after a failed check, the summary does not carry the
+  check's output, so the model may answer without fixing it; the chat still shows the failure.
+- The model cannot call it: `check_command` is never offered, a call by that name is an unknown tool's malformed step,
+  which `isCheckStep` tells apart by its status, and the system prompt does not mention it.
+
 ## Replies, history, and the agent turn
 
 - Reasoning output (`<think>` tags, `reasoning`, or `reasoning_content`) shows collapsed in the chat. The parser
@@ -613,7 +662,10 @@ choice is read once per send, with the tools; everything after a call is read (t
   known tool or a wrapper, starting a line) after it (`replyCut`), cancels the request, and the reply ends `done` at the
   end of that call (ADR 0001, 2026-11-10 and 2026-11-12): models forge results of calls that never ran, and Gemma on
   vLLM once repeated one call for 24 minutes. An opening with no complete call before it stops nothing.
-- When a reply ends, its answer goes through the parser. Text and no call: the turn ends. A call: the answer is cut
+- When a reply ends, its answer goes through the parser. Text and no call: the turn ends, unless the check
+  command has to run first (above). It then ends when that check passes or never ran (a denied command, no workspace
+  folder); a check that failed goes back to the model and the turn goes on, and after two runs the turn ends on the
+  model's next answer, even with the check still failing. A call: the answer is cut
   at the end of the call block, so the chat and the history never hold the text after it, then the tool runs with the
   turn's context (`ToolRunner.run(call, { signal, requestApproval, requestAnswer })`, the abort signal, the approval
   request, and the question request), a tool step entry records its name, arguments, status, text, and approval, and the loop requests again.
@@ -647,7 +699,7 @@ choice is read once per send, with the tools; everything after a call is read (t
   neither does a repeated `ok` `run_command`, since polling is legitimate. Stop ends the turn at once, during a reply or a tool
   run: the step in flight is dropped, nothing later runs, and the record is saved as it stands. A failed reply ends
   the turn `failed`; so does an unexpected exception inside the turn (a bug), with an `internal` error giving its
-  message, logged with its stack, so the composer never stays locked. Truncate tool results longer than about 2,000 lines and say so in the result.
+  message, logged with its stack, so the composer never stays locked. A tool result is cut at 2,000 lines or at the result budget, whichever is smaller, and says so.
 
 ## Code Mode
 
@@ -680,7 +732,8 @@ what the script prints or returns goes back to the model. It is an experimental 
   argument, every required one given; a refused call throws in the script. A call resolves with the result text when
   the result is `ok` and throws an `Error` holding it otherwise, a rejection by the user included. `read_file` resolves
   with the lines asked for exactly as stored (no header, no fence, no notice) and throws when the 2,000-line cap would
-  cut them, naming the range to read in parts; its step keeps the mention block. Calls run one at a time, in arrival
+  cut them, naming the range to read in parts; its step keeps the mention block. The result budget never applies to a
+  call a script makes: its result does not go to the model. Calls run one at a time, in arrival
   order, so `Promise.all` works but runs them in turn. The script ends when it returns or throws, or when its output
   passes the limit: then the call it did not wait for that is running is aborted, the calls queued behind it never
   run, a call it makes afterwards throws `run_script: the script has ended; this call was not made.`, and the step
@@ -690,7 +743,9 @@ what the script prints or returns goes back to the model. It is an experimental 
   cancelled approval or a stopped command): "Undo changes" marks a write that landed, the history names it, and
   Retry's and Edit's warning counts a command that started (`docs/spec/chat-panel.md`). Only Stop drops a step.
 - The step's text: each printed line in order, then the returned value (a string as is, anything else as JSON), cut
-  at 2,000 lines with the usual notice. Nothing printed or returned gives an `ok` text telling the model to print what
+  at 2,000 lines, or at the lines the result budget holds, with the usual notice; a first line that alone passes the
+  budget shows its start, then `[truncated: line 1 is cut after C of its L characters; N more lines not shown]` (the
+  last part only when lines follow). Nothing printed or returned gives an `ok` text telling the model to print what
   it needs. An uncaught error makes the step `error`, ending `run_script: the script stopped on an error: <message>`,
   the message cut to 2,000 characters and `…`. The host applies these cuts and the output limit below to the end
   frame it receives, since the child is untrusted and a script that leaves the vm can write that frame itself.
@@ -820,6 +875,7 @@ what the script prints or returns goes back to the model. It is an experimental 
   | Write approval | information | `broke-code is waiting for your decision: {0}`, the request's summary (the path), never cut |
   | Command approval | information | the same text with the command cut (below) |
   | Turn `done` | information | `broke-code finished its turn.` |
+  | Turn `done`, its last check command not passed (`checkFailed`) | warning | `broke-code finished its turn, but the check command did not pass.` |
   | `/compact` `done` with a summary text | information | `broke-code summarized the conversation.` |
   | `/compact` `done` with no text | warning | the chat's sentence, `The model's reply held no summary.` |
   | `failed`, a summary or not | warning | `broke-code failed: {0}`, the chat's message for that failure (`describeProviderError`), without its technical detail |
@@ -843,6 +899,18 @@ what the script prints or returns goes back to the model. It is an experimental 
 
 ## Context budget and summaries
 
+- The result budget (`resultBudget` in `limits.ts`): one tool result holds at most a fifth of the model's context, in
+  characters at the model's ratio (below): `floor(size * t / 50)`, `t` the ratio times 10. That is 26,214 characters
+  for 32,768 tokens at the starting ratio of 4, so the last 3 results, which are never left out, and the prompt fit
+  together. The controller computes it once per call, after the reply that made the call, so a ratio that reply taught
+  counts, and passes it as `ToolContext.resultBudget`; the 2,000-line and byte caps still apply, the smaller wins. It
+  counts the whole text of the result, header, fence, and notice included (`fitResult`).
+  `read_file` shows part of its first line only when that line, whole and alone, passes the budget. In a `search` that
+  found matches or timed out, ripgrep's messages about the paths it could not search take at most a quarter of the
+  budget, then end with `…`, so the matches keep their room. The budget bounds `read_file`, `list_files`, `search`, `run_command`, and what a `run_script` script prints. `load_skill`, `ask_user`, the tools'
+  own error messages, and mentions are not cut by it, and a call a script makes gets none. A context too small for any
+  content gives the notice alone. The note a repeated error adds (`REPEATED_ERROR_NUDGE`) comes on top. A ratio that
+  falls after a result was cut does not cut it again.
 - Before each request of an agent turn, the first included, the controller estimates its size as the characters of the
   system prompt and of each history message's content (as `toHistory` builds it, joins included, reasoning excluded) divided by
   the model's characters per token (its ratio, next item), rounded up. Above `floor(size * 7 / 8)` of the model's context size (`fillsContext`, never a copy of its arithmetic),

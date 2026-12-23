@@ -120,6 +120,8 @@ export type ChatEntry =
    * its approval showed them. `undone`: a write step whose file "Undo changes" later restored or removed; the history
    * tells the model so, and never leaves its result out. `fromScript`: a call a `run_script` script made, recorded
    * before that script's own step; the history never sends it, since the model reads the script's output only.
+   * Named `check_command` and not `malformed`, it is a run of the check command: no call asked for it, and it follows
+   * the final answer it ran on (`isCheckStep`).
    */
   | {
       role: "tool";
@@ -315,6 +317,8 @@ export type ChatState = {
    * `run_script` call runs while its script runs: false only while a call the script made waits on its approval.
    */
   callRunning: boolean;
+  /** The check command running now, on the final answer the reply in flight holds; absent otherwise. */
+  checkRunning?: string;
   /** The rate limit wait holding the request of the reply in flight; absent otherwise, and from the reply's first text on. */
   rateLimit?: RateLimitWait;
   /**
