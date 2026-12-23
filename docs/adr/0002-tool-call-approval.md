@@ -207,6 +207,37 @@ settings are user settings, so a repository can neither turn Full access on nor 
 - The system prompt and the `run_command` description are unchanged: the model learns of the sandbox from a failed
   command's result, which ends with a line saying where writes are refused.
 
+## Addendum (2026-12-23): the check command runs without a click, in every mode
+
+Requested by the maintainer (schalappe). A turn could end with "done" while the project's tests failed. The user may now
+set a check command for the workspace, and a turn that wrote a file runs it when it reaches its final answer. This is
+the second case of a command run without a click, and the first one outside Full access.
+
+- The click is replaced by the user's own typing: the user wrote the whole command in an input box, and the model can
+  neither write, change, nor call it. `check_command` is no offered tool, and a call by that name stays an unknown one.
+- The command is kept in the workspace memento, as Plan is, never in a setting: a repository's `settings.json` cannot
+  ship one, and it is off until set.
+- What it runs is still the model's work: `bun test` executes the files the model just wrote. So it always runs in the
+  Full access sandbox, in Ask and Auto-edit too, and the denied commands apply to it at each run.
+- It takes the path of `run_command` (`runCommandTool`), its approval answered by the controller, so the timeout, the
+  Stop, the output caps, and the sandbox are the same code.
+- Its step follows the answer it ran on, with no new field: the record stays at version 2 (ADR 0003), and the history
+  sends its result as a `user` message for a native provider too, since no native call asked for it (ADR 0009).
+- It runs at most twice per turn, the second time only after another write, so a check the model cannot fix costs a
+  bounded number of steps. A turn that ends with its last check not passed ends `done`, since the model gave its answer,
+  but the chat and the notification say that the check did not pass. A failed check that takes the turn's last step
+  halts it on the step limit instead.
+- A check that never ran (a denied command, no workspace folder) ends the turn and is not sent back for a fix: the
+  model could change nothing about it.
+
+Considered: **a user setting** (`brokeCode.checkCommand`), rejected since a check command belongs to one project and a
+user setting applies to all; **asking for Run each time**, rejected since the turn would wait at its very end, when the
+user has often left; **a system prompt rule asking the model to run the tests**, rejected since the model may skip it.
+
+Accepted cost: as any Full access command, the check can read the user's files and use the network, now also in Ask,
+where every other command waits for Run. No eval was run for this change: the system prompt is unchanged, and the
+sentence sent after a failed check is not measured.
+
 ## Addendum (2026-12-23): "Always run" remembers one exact command
 
 Requested by the maintainer (schalappe). In Ask and Auto-edit the user clicked Run again and again for the same

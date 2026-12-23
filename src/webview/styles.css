@@ -1320,6 +1320,11 @@ p.loading::before {
   background: var(--bc-fg-dim);
 }
 
+/* The answer above may claim success: a check that did not pass takes the error color, as a failed step does. */
+.mark.check-failed {
+  color: var(--bc-error);
+}
+
 /*
  * The turn's actions under a reply: Retry, Continue, and "Undo changes", secondary buttons on one line that wraps, the
  * hint that commands are neither listed nor undone after them.

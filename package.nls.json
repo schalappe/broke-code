@@ -4,6 +4,7 @@
   "view.chat.name": "Chat",
   "command.setApiKey.title": "Set API key",
   "command.addProvider.title": "Add provider",
+  "command.setCheckCommand.title": "Set the check command",
   "command.generateCommitMessage.title": "Generate commit message",
   "command.addSelectionToChat.title": "Add selection to chat",
   "command.editSelection.title": "Edit selection",

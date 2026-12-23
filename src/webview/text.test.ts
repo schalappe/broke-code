@@ -660,6 +660,42 @@ describe("describeAnnouncement", () => {
     );
   });
 
+  test("says the check command runs, then how it ended: finished on a pass, still failing otherwise", () => {
+    const flight = state([ask, reply("streaming")]);
+    const running = state([ask, reply("streaming")], { checkRunning: "bun test" });
+    expect(describeAnnouncement(flight, running)).toBe("Running bun test");
+    const check = (status: "ok" | "error"): ChatEntry => ({
+      role: "tool",
+      name: "check_command",
+      args: { command: "bun test" },
+      status,
+      text: "exit code 1",
+      approval: "auto",
+    });
+    expect(describeAnnouncement(running, state([ask, reply("done"), check("ok")]))).toBe("Reply finished.");
+    const failing = "The check command still fails: it failed the last time it ran.";
+    expect(describeAnnouncement(running, state([ask, reply("done"), check("error"), reply("waiting")]))).toBe(failing);
+    const last = state([ask, reply("done"), check("error"), reply("streaming")]);
+    expect(describeAnnouncement(last, state([ask, reply("done"), check("error"), reply("done")]))).toBe(failing);
+  });
+
+  test("a summary ends as finished, whatever the check of the turn before it", () => {
+    const failed: ChatEntry = {
+      role: "tool",
+      name: "check_command",
+      args: { command: "bun test" },
+      status: "error",
+      text: "exit code 1",
+      approval: "auto",
+    };
+    const turn = [ask, reply("done"), failed, reply("done")];
+    const summarizing = state([...turn, reply("streaming", { summary: true })]);
+    const summarized = [...turn, reply("done", { summary: true })];
+    expect(describeAnnouncement(summarizing, state(summarized))).toBe("Reply finished.");
+    // [>]: An automatic summary, which the turn's next reply follows in the same update.
+    expect(describeAnnouncement(summarizing, state([...summarized, reply("waiting")]))).toBe("Reply finished.");
+  });
+
   test("stays quiet on a failure, a reply ending on a call, another conversation, or nothing new", () => {
     const flight = state([ask, reply("streaming")]);
     expect(describeAnnouncement(flight, state([ask, reply("failed")]))).toBeUndefined();

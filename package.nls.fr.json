@@ -4,6 +4,7 @@
   "view.chat.name": "Discussion",
   "command.setApiKey.title": "Définir la clé d'API",
   "command.addProvider.title": "Ajouter un fournisseur",
+  "command.setCheckCommand.title": "Définir la commande de vérification",
   "command.generateCommitMessage.title": "Générer le message de commit",
   "command.addSelectionToChat.title": "Ajouter la sélection à la discussion",
   "command.editSelection.title": "Modifier la sélection",

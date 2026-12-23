@@ -6,6 +6,7 @@
  * panel and the controller decide from the same entries.
  */
 
+import { isCheckStep } from "./checkCommand";
 import { historyStart, isAutomaticSummary } from "./history";
 import type { ChatEntry } from "./protocol";
 
@@ -25,7 +26,7 @@ export type LastTurnActions = { user: number; reply: number; continues: boolean 
  * own automatic summary and an unsent summary (failed, stopped, halted, empty) do not count. Retry shows under the
  * turn's last reply that is not a summary (a summary that took the turn's only reply otherwise), whatever it ended on;
  * Continue also needs the last entry not to be a summary and that reply to have ended `stopped`, or `halted` on the
- * step limit or on malformed calls. A `contextFull` halt would only halt again.
+ * step limit, malformed calls, repeated errors, or repeated reads. A `contextFull` halt would only halt again.
  */
 export function lastTurnActions(entries: readonly ChatEntry[]): LastTurnActions | undefined {
   const user = entries.findLastIndex((entry) => entry.role === "user");
@@ -46,7 +47,8 @@ export function lastTurnActions(entries: readonly ChatEntry[]): LastTurnActions 
     (ended?.status === "halted" &&
       (ended.haltReason === "stepLimit" ||
         ended.haltReason === "malformedCalls" ||
-        ended.haltReason === "repeatedErrors"));
+        ended.haltReason === "repeatedErrors" ||
+        ended.haltReason === "repeatedReads"));
   const endsOnSummary = last.role === "assistant" && last.summary === true;
   return { user, reply, continues: stopped && !endsOnSummary };
 }
@@ -57,20 +59,20 @@ type Assistant = ChatEntry & { role: "assistant" };
 export const IMPLEMENT_PLAN_TEXT = "Implement the plan above.";
 
 /**
- * Whether the conversation ends on its final answer: its last entry is a reply that is not a summary, ended `done`,
- * and holds text. False during a reply, after a turn that failed, was stopped, or halted, and right after `/compact`,
+ * Whether the conversation ends on its final answer: its last entry, or the one before it when the check command ran on
+ * that answer, is a reply that is not a summary, ended `done`, and holds text. False during a reply, after a turn that failed, was stopped, or halted, and right after `/compact`,
  * whose summary is then the last entry. The one check of the panel's "Implement in ... mode" button and of
  * `ChatController.implementPlan`; whether Plan is on and Send would act are the caller's checks.
  */
 export function hasFinalAnswer(entries: readonly ChatEntry[]): boolean {
-  const last = entries.at(-1);
+  const last = entries.at(isCheckStep(entries.at(-1)) ? -2 : -1);
   return last?.role === "assistant" && last.summary !== true && last.status === "done" && last.content.trim() !== "";
 }
 
 /**
  * What removing the entries from index `from` on leaves on disk, since a removal reverts nothing: `writes`, the write
- * steps that applied and were not undone since; `commands`, the commands that ran, the user's Run and the
- * auto-approval of Full access or of an always-run command alike. The steps a script's calls made count as any other. A command whose step Stop dropped is not
+ * steps that applied and were not undone since; `commands`, the commands that ran, the user's Run, the auto-approval of
+ * Full access or of an always-run command, and the check command alike. The steps a script's calls made count as any other. A command whose step Stop dropped is not
  * counted, since nothing records it.
  */
 export function unrevertedEffects(entries: readonly ChatEntry[], from: number): { writes: number; commands: number } {
@@ -80,7 +82,8 @@ export function unrevertedEffects(entries: readonly ChatEntry[], from: number): 
     if (entry.role !== "tool") continue;
     const write = entry.name === "write_file" || entry.name === "edit_file";
     if (write && entry.status === "ok" && entry.undone !== true) writes += 1;
-    if (entry.name === "run_command" && (entry.approval === "accepted" || entry.approval === "auto")) commands += 1;
+    const command = entry.name === "run_command" || isCheckStep(entry);
+    if (command && (entry.approval === "accepted" || entry.approval === "auto")) commands += 1;
   }
   return { writes, commands };
 }

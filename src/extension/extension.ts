@@ -3,7 +3,7 @@
  * Activation entry point: wires settings, API keys, mentions (and the diagnostics `@problems`, the git diffs `@diff`,
  * and the selection `@selection` read), read tools, write tools and commands behind their approval, each turn's
  * written files recorded for "Undo changes" and listed in "Changed files" with their diffs, instruction files, skills, turn limits, file index, saved conversations, chat controller, chat view, `broke-code.setApiKey`,
- * `broke-code.addProvider`, `broke-code.generateCommitMessage`, `broke-code.editSelection` and its presets,
+ * `broke-code.addProvider`, `broke-code.setCheckCommand`, `broke-code.generateCommitMessage`, `broke-code.editSelection` and its presets,
  * `broke-code.convertToMarkdown`, `broke-code.manageAlwaysRun`, the notifications of a turn that ended or waits while
  * the chat is not in view, Code Mode (the experimental setting, its script runtime, and its per-window probe), and the
  * editor's entry points into the chat: `broke-code.addSelectionToChat` and the quick fix "Fix with broke-code"
@@ -16,6 +16,7 @@ import { CHAT_COMMANDS, type ChatCommand, runChatCommand } from "../core/chatCom
 import { ChatController, type InstructionReader, type SkillReader } from "../core/chatController";
 import type { ChatModel } from "../core/client";
 import { CodeModeSwitch, codeModeSetting, hostScriptEnv } from "../core/codeMode";
+import { TemporaryOutputFiles } from "../core/commandOutput";
 import { type CommandEnv, commandShell, killRunningCommands } from "../core/commands";
 import { directoryFiles } from "../core/conversationFiles";
 import { answerConversationSearch, ConversationStore } from "../core/conversationStore";
@@ -38,6 +39,7 @@ import { runAddProvider } from "./addProvider";
 import { ApiKeys } from "./apiKeys";
 import { DiffPreviews, hasUnsavedChanges, readDeniedCommands, readSettingMode, writeSettingMode } from "./approval";
 import { CHAT_VIEW_ID, ChatContextKeys, ChatView } from "./chatView";
+import { askCheckCommand } from "./checkCommand";
 import { registerCommitMessageCommand } from "./commitMessage";
 import { askContextSize, LIMIT_SETTINGS, readCommandTimeoutSeconds, readLimits } from "./contextSizes";
 import { registerEditSelectionCommand } from "./editSelection";
@@ -66,10 +68,13 @@ export function activate(context: vscode.ExtensionContext): void {
   const toolEnv = { ripgrepCandidates: ripgrepCandidates(vscode.env.appRoot, process.env.PATH) };
   const previews = new DiffPreviews();
   const writeHost: WriteApprovalHost = { preview: (change) => previews.preview(change), hasUnsavedChanges };
+  // [>]: One folder for the window, removed with the subscriptions below, after `deactivate` killed the commands.
+  const outputFiles = new TemporaryOutputFiles();
   // [>]: Read at each command, so a changed terminal profile or timeout reaches the next one.
   const commandEnv = (): CommandEnv => ({
     shell: commandShell(vscode.env.shell, process.env.SHELL),
     timeoutMs: readCommandTimeoutSeconds() * 1000,
+    outputFiles,
   });
   // [!]: Every write goes through `approvalApplier`: no build writes without a click unless the user setting says so.
   // Every command asks before it spawns: it waits for Run, except in Full access or when it is always run, both in the
@@ -207,6 +212,7 @@ export function activate(context: vscode.ExtensionContext): void {
         vscode.l10n,
       ),
     ),
+    vscode.commands.registerCommand("broke-code.setCheckCommand", () => askCheckCommand(context.workspaceState)),
     ...Object.entries(CHAT_COMMANDS).map(([command, id]) =>
       vscode.commands.registerCommand(id, () => runChatCommand(command as ChatCommand, controller)),
     ),
@@ -218,6 +224,7 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
     apiKeys.onDidChange((provider) => controller.keyChanged(provider)),
     fileIndex,
+    outputFiles,
     registerCommitMessageCommand(chatModel, providerSupport),
     registerEditSelectionCommand(chatModel, providerSupport, workspaceRoots),
     registerMarkdownConversionCommand(chatModel, providerSupport),
