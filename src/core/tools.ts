@@ -18,8 +18,8 @@ import {
   plural,
   type ReadMention,
   readMention,
-  truncationNotice,
 } from "./mentions";
+import { firstLines, fitResult, leadingLines, startOf, withoutBreak } from "./resultBudget";
 import type { ToolSpec } from "./toolCalls";
 import {
   type AccessFailure,
@@ -31,6 +31,7 @@ import {
   type RaceSeam,
   readWorkspaceEntry,
   resolveWorkspaceRoots,
+  splitLines,
   truncateLines,
   type WorkspaceRoot,
 } from "./workspaceFiles";
@@ -56,7 +57,7 @@ export const READ_TOOLS: ToolSpec[] = [
   {
     name: "read_file",
     description:
-      "Read a text file of the workspace. Returns its content in a fenced block under a header with its line count, or with the lines shown and the file's line count when only part of it shows. Binary files and text files over 1 MiB are refused. A PDF file (.pdf) reads as its selectable text instead, each page under a [page N of T] line: a PDF up to 32 MiB is read, and its text is cut at 1 MiB or 2,000 pages, with a [PDF text cut: ...] line naming the pages not shown in full. A PDF with no selectable text, such as a scan, is refused, and no text recognition runs. At most 2,000 lines are shown: a longer read is cut, with a note giving the start_line to read on from. For a folder, use list_files.",
+      "Read a text file of the workspace. Returns its content in a fenced block under a header with its line count, or with the lines shown and the file's line count when only part of it shows. Binary files and text files over 1 MiB are refused. A PDF file (.pdf) reads as its selectable text instead, each page under a [page N of T] line: a PDF up to 32 MiB is read, and its text is cut at 1 MiB or 2,000 pages, with a [PDF text cut: ...] line naming the pages not shown in full. A PDF with no selectable text, such as a scan, is refused, and no text recognition runs. At most 2,000 lines are shown, fewer when they would take too much of your context: a longer read is cut, with a note giving the start_line to read on from. For a folder, use list_files.",
     args: [
       {
         name: "path",
@@ -81,7 +82,7 @@ export const READ_TOOLS: ToolSpec[] = [
   {
     name: "list_files",
     description:
-      "List the direct children of a workspace folder, one per line, sorted by name, folders suffixed with /. Not recursive: list a subfolder to look inside it. Over 2,000 entries, the list is cut with a note. For a file, use read_file.",
+      "List the direct children of a workspace folder, one per line, sorted by name, folders suffixed with /. Not recursive: list a subfolder to look inside it. A list over 2,000 entries, or one that would take too much of your context, is cut with a note. For a file, use read_file.",
     args: [
       {
         name: "path",
@@ -95,7 +96,7 @@ export const READ_TOOLS: ToolSpec[] = [
   {
     name: "search",
     description:
-      "Search the workspace files with ripgrep for a regular expression (Rust regex syntax). Returns each matching line as path:line:text, long lines cut after 500 characters, at most 2,000 lines. Skips hidden files, files ignored by .gitignore, PDF files (read them with read_file), and symlinks. Stops after 30 seconds and returns what it found so far.",
+      "Search the workspace files with ripgrep for a regular expression (Rust regex syntax). Returns each matching line as path:line:text, long lines cut after 500 characters, at most 2,000 lines, fewer when they would take too much of your context. Skips hidden files, files ignored by .gitignore, PDF files (read them with read_file), and symlinks. Stops after 30 seconds and returns what it found so far.",
     args: [
       {
         name: "pattern",
@@ -121,13 +122,15 @@ export const READ_TOOLS: ToolSpec[] = [
  * `commandOutputRoot`: the real path of the folder cut command outputs are saved in, read the same way and no skill.
  * `forScript`: the call comes from a `run_script` script, so a `read_file` that reads also sets the result's
  * `forScript`: the lines asked for exactly as stored (no header, no fence, no notice), so a script can change them and
- * write them back, or an `error` when the 2,000-line cap would cut them, never a silently partial text. `seam`: for
- * tests, see `readWorkspaceEntry`.
+ * write them back, or an `error` when the 2,000-line cap would cut them, never a silently partial text. `resultBudget`:
+ * the most characters of an `ok` result (`ToolContext.resultBudget`), no limit when absent. `seam`: for tests, see
+ * `readWorkspaceEntry`.
  */
 export type ReadToolOptions = {
   skillRoots?: readonly string[];
   commandOutputRoot?: string;
   forScript?: boolean;
+  resultBudget?: number;
   seam?: RaceSeam;
 };
 
@@ -148,9 +151,9 @@ export async function runReadTool(
     return { status: "error", text: `${excerpt(call.name)} is not a read tool.` };
   }
   if (signal.aborted) return stopped(call.name);
-  const { skillRoots = [], commandOutputRoot, seam = {} } = options;
+  const { skillRoots = [], commandOutputRoot, seam = {}, resultBudget: budget = Number.POSITIVE_INFINITY } = options;
   const readOnlyRoots = commandOutputRoot === undefined ? skillRoots : [...skillRoots, commandOutputRoot];
-  const access: ReadAccess = { roots, readOnlyRoots, seam };
+  const access: ReadAccess = { roots, readOnlyRoots, seam, budget };
   if (roots.length === 0 && readOnlyRoots.length === 0) {
     return { status: "error", text: `${call.name}: no workspace folder is open.` };
   }
@@ -173,8 +176,11 @@ export async function runReadTool(
   }
 }
 
-/** What one read tool run may read: the workspace folders, the loaded skills' folders, and the command output folder. */
-type ReadAccess = { roots: WorkspaceRoot[]; readOnlyRoots: readonly string[]; seam: RaceSeam };
+/**
+ * What one read tool run may read: the workspace folders, the loaded skills' folders, and the command output folder;
+ * and `budget`, the most characters of its result.
+ */
+type ReadAccess = { roots: WorkspaceRoot[]; readOnlyRoots: readonly string[]; seam: RaceSeam; budget: number };
 
 /** Never rejects. `ripgrepRuns`: gets each ripgrep run `search` starts, settled once its process has exited. */
 async function runTool(
@@ -197,14 +203,13 @@ async function runTool(
 }
 
 /**
- * `read_file`: lines `start_line` to `end_line` of the file, at most 2,000. A read that shows the whole file is
- * formatted as a mention; a part gets the `lines A-B of T` header, and a read the cap stopped short of the line asked
- * for ends with the `start_line` to read on from. A PDF's text that is not whole (`cutNote`) is said once per result:
+ * `read_file`: lines `start_line` to `end_line` of the file, at most 2,000, fewer when the result would pass the budget
+ * (`readResult`). A PDF's text that is not whole (`cutNote`) is said once per result:
  * below the block for the model, every time; as the last line of a script's text, only when it reaches the text's last
  * line, so parts read one after the other carry it once, where the text stops.
  */
 async function readFileTool(
-  { roots, readOnlyRoots, seam }: ReadAccess,
+  { roots, readOnlyRoots, seam, budget }: ReadAccess,
   args: Record<string, string>,
   forScript: boolean,
   signal: AbortSignal,
@@ -222,7 +227,6 @@ async function readFileTool(
     return { status: "error", text };
   }
 
-  const shown = displayPath(path);
   const { cutNote } = entry;
   const cut = cutLineRange(entry.text, range.start, range.end, MAX_MENTION_LINES);
   // [>]: An empty file has no line 1, yet reading it from the start is the whole file.
@@ -230,24 +234,7 @@ async function readFileTool(
     const text = `read_file: ${excerpt(path)}: start_line ${range.start} is past the last line; the file has ${plural(cut.total, "line", "lines")}.`;
     return { status: "error", text };
   }
-  if (range.start === 1 && cut.last === cut.total) {
-    const whole: ReadMention = {
-      path: shown,
-      kind: "file",
-      status: cutNote === undefined ? "attached" : "truncated",
-      lines: cut.total,
-      content: entry.text,
-      omitted: 0,
-      ...(cutNote === undefined ? {} : { cutNote }),
-    };
-    const result: ToolResult = { status: "ok", text: formatMention(whole) };
-    return forScript ? { ...result, forScript: { status: "ok", text: withCutNote(entry.text, cutNote) } } : result;
-  }
-  const lines = range.start === cut.last ? `line ${cut.last}` : `lines ${range.start}-${cut.last}`;
-  const block = fencedBlock(`@${shown} (file, ${lines} of ${cut.total})`, cut.text);
-  const notice = `[truncated: ${cut.omitted} more lines not shown; read on with start_line ${cut.last + 1}]`;
-  const below = [...(cut.omitted > 0 ? [notice] : []), ...(cutNote === undefined ? [] : [cutNote])];
-  const result: ToolResult = { status: "ok", text: [block, ...below].join("\n") };
+  const result = fitResult(budget, (room) => readResult(displayPath(path), range.start, cut, cutNote, room));
   if (!forScript) return result;
   if (cut.omitted === 0) {
     const text = cut.last === cut.total ? withCutNote(cut.text, cutNote) : cut.text;
@@ -256,6 +243,52 @@ async function readFileTool(
   const parts = `read it in parts of at most ${MAX_MENTION_LINES} lines with start_line and end_line, such as start_line ${range.start} and end_line ${cut.last}`;
   const text = `read_file: ${excerpt(path)}: the lines asked for are more than a read returns (${MAX_MENTION_LINES}); ${parts}.`;
   return { ...result, forScript: { status: "error", text } };
+}
+
+/**
+ * What `read_file` shows of `cut`, the lines from `start` on, in `room` characters. The whole file is formatted as a
+ * mention; a part gets the `lines A-B of T` header, and one that stops short of the line asked for ends with the
+ * `start_line` to read on from. A first line longer than `room` shows its start alone, and the notice goes on to the
+ * line after it: read again from the same line, it would be cut at the same place. `firstLine`: see `fitResult`; a
+ * later line can lengthen the fence, so without it a first line that fits alone would be cut and its rest skipped.
+ */
+function readResult(
+  path: string,
+  start: number,
+  cut: ReturnType<typeof cutLineRange>,
+  cutNote: string | undefined,
+  room: number,
+): { result: ToolResult; shown: number; firstLine?: number } {
+  const { text, lines, partOf } = firstLines(cut.text, room);
+  const last = start - 1 + lines;
+  const shown = text.length;
+  const firstLine = lines > 1 ? withoutBreak(splitLines(text)[0]!).length : undefined;
+  if (start === 1 && last === cut.total && partOf === undefined) {
+    const whole: ReadMention = {
+      path,
+      kind: "file",
+      status: cutNote === undefined ? "attached" : "truncated",
+      lines: cut.total,
+      content: text,
+      omitted: 0,
+      ...(cutNote === undefined ? {} : { cutNote }),
+    };
+    return { result: { status: "ok", text: formatMention(whole) }, shown, firstLine };
+  }
+  const range = start === last ? `line ${last}` : `lines ${start}-${last}`;
+  const block = fencedBlock(`@${path} (file, ${range} of ${cut.total})`, text);
+  const omitted = cut.omitted + cut.last - last;
+  const cuts = [
+    ...(partOf === undefined
+      ? []
+      : [`line ${last} is cut after ${shown} of its ${partOf} characters, and read_file cannot show the rest of it`]),
+    ...(omitted > 0 ? [`${omitted} more lines not shown; read on with start_line ${last + 1}`] : []),
+  ];
+  const below = [
+    ...(cuts.length > 0 ? [`[truncated: ${cuts.join("; ")}]`] : []),
+    ...(cutNote === undefined ? [] : [cutNote]),
+  ];
+  return { result: { status: "ok", text: [block, ...below].join("\n") }, shown, firstLine };
 }
 
 /** A script's `text` ending with `cutNote` as a line of its own, when there is one. */
@@ -287,11 +320,11 @@ function lineNumber(name: string, value: string | undefined, fallback: number): 
 }
 
 async function listFilesTool(
-  { roots, readOnlyRoots, seam }: ReadAccess,
+  { roots, readOnlyRoots, seam, budget }: ReadAccess,
   path: string | undefined,
 ): Promise<ToolResult> {
   const wholeWorkspace = path === undefined || path === "" || path === ".";
-  if (wholeWorkspace && roots.length > 1) return { status: "ok", text: formatMention(rootListing(roots)) };
+  if (wholeWorkspace && roots.length > 1) return listingResult(rootListing(roots), budget);
   const shown = wholeWorkspace ? "." : path;
   const mention = await readMention(roots, shown, seam, readOnlyRoots);
   const failure = failureOf(mention);
@@ -300,7 +333,21 @@ async function listFilesTool(
     return { status: "error", text: `list_files: ${excerpt(shown)}: the path is a file. Use read_file to read it.` };
   }
   if (failure) return refused("list_files", shown, failure, mention.cause);
-  return { status: "ok", text: formatMention({ ...mention, path: displayPath(shown) }) };
+  return listingResult({ ...mention, path: displayPath(shown) }, budget);
+}
+
+/** A folder `listing`, already cut to 2,000 entries, as the result of `list_files`: fewer when it would pass `budget`. */
+function listingResult(listing: PathMention, budget: number): ToolResult {
+  const names = listing.content === "" ? [] : listing.content.split("\n");
+  return fitResult(budget, (room) => {
+    const count = leadingLines(names, room);
+    const omitted = listing.omitted + names.length - count;
+    if (omitted === 0) return { result: { status: "ok", text: formatMention(listing) }, shown: listing.content.length };
+    const content = names.slice(0, count).join("\n");
+    const block = formatMention({ ...listing, status: "truncated", lines: count, content, omitted: 0 });
+    const notice = `[truncated: ${omitted} more lines not shown; to narrow the search, list a subfolder or use search]`;
+    return { result: { status: "ok", text: `${block}\n${notice}` }, shown: content.length };
+  });
 }
 
 /**
@@ -444,7 +491,8 @@ async function searchTool(
     const tried = env.ripgrepCandidates.length > 0 ? env.ripgrepCandidates.map((c) => `\n- ${c}`).join("") : " none";
     return { status: "error", text: `search: ripgrep (rg) was not found. Paths tried:${tried}` };
   }
-  const run = runRipgrep(ripgrep, pattern, scope, env.searchTimeoutMs ?? DEFAULT_SEARCH_TIMEOUT_MS, signal);
+  const timeoutMs = env.searchTimeoutMs ?? DEFAULT_SEARCH_TIMEOUT_MS;
+  const run = runRipgrep(ripgrep, pattern, scope, timeoutMs, signal, access.budget);
   ripgrepRuns.push(run);
   return run;
 }
@@ -513,7 +561,7 @@ function literalGlob(path: string): string {
 
 /**
  * Run ripgrep over `scope`. Keeps the first 2,000 output lines and counts the rest, so memory stays bounded whatever
- * the output. Resolves once the process has exited, also when the timeout or `signal` killed it.
+ * the output; the result shows fewer when it would pass `budget`. Resolves once the process has exited, also when the timeout or `signal` killed it.
  */
 function runRipgrep(
   ripgrep: string,
@@ -521,6 +569,7 @@ function runRipgrep(
   scope: SearchScope,
   timeoutMs: number,
   signal: AbortSignal,
+  budget: number,
 ): Promise<ToolResult> {
   return new Promise((resolve) => {
     const lines: string[] = [];
@@ -593,7 +642,14 @@ function runRipgrep(
     child.on("close", (code) => {
       if (partialLine !== "") keep(partialLine);
       const messages = shownMessages(stderr, scope) + (stderrCut ? "\n…" : "");
-      settle(withSkipped(searchResult({ lines, omitted, code, ending, timeoutMs, messages }), code, ending, scope));
+      settle(
+        fitResult(budget, (room) => {
+          const shown = lines.slice(0, leadingLines(lines, room));
+          const left = omitted + lines.length - shown.length;
+          const found = searchResult({ lines: shown, omitted: left, code, ending, timeoutMs, messages, budget });
+          return { result: withSkipped(found, code, ending, scope), shown: shown.join("\n").length };
+        }),
+      );
     });
   });
 }
@@ -605,27 +661,36 @@ function searchResult(run: {
   ending: "timeout" | "stopped" | undefined;
   timeoutMs: number;
   messages: string;
+  budget: number;
 }): ToolResult {
   if (run.ending === "stopped") return stopped("search");
-  const found = run.lines.length > 0;
-  const listing = found ? run.lines.join("\n") + (run.omitted > 0 ? `\n${truncationNotice(run.omitted)}` : "") : "";
+  const found = run.lines.length + run.omitted > 0;
+  const notice = `[truncated: ${run.omitted} more lines not shown; narrow the search with a more precise pattern or a path]`;
+  const listing = [...run.lines, ...(run.omitted > 0 ? [notice] : [])].join("\n");
   if (run.ending === "timeout") {
     const seconds = run.timeoutMs / 1000;
     const note = found
       ? `${listing}\n[search stopped after ${seconds} seconds: other matches may exist]`
       : `No match before the search stopped after ${seconds} seconds.`;
     // [>]: ripgrep may have reported a read error before the cap: the model must not lose it.
-    const text = run.messages ? `${note}\n\nSome paths could not be searched:\n${run.messages}` : note;
+    const text = run.messages ? `${note}\n\n${missedPaths(run.messages, run.budget)}` : note;
     return { status: "ok", text };
   }
   if (run.code === 0) return { status: "ok", text: listing };
   if (run.code === 1) return { status: "ok", text: NO_MATCH };
   // [>]: ripgrep exits 2 on any error, also after finding matches elsewhere: a partial success, not a failure.
   if (run.code === 2 && found) {
-    return { status: "ok", text: `${listing}\n\nSome paths could not be searched:\n${run.messages}` };
+    return { status: "ok", text: `${listing}\n\n${missedPaths(run.messages, run.budget)}` };
   }
   const exit = run.code === 2 ? "" : ` (exit code ${run.code})`;
   return { status: "error", text: `search: ripgrep failed${exit}:\n${run.messages || "no message"}` };
+}
+
+/** What says ripgrep missed some paths: its `messages`, in a quarter of `budget` so the matches keep their room. */
+function missedPaths(messages: string, budget: number): string {
+  const room = Math.floor(budget / 4);
+  const shown = messages.length <= room ? messages : `${startOf(messages, room)}…`;
+  return `Some paths could not be searched:\n${shown}`;
 }
 
 /**

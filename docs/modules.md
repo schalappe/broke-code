@@ -122,7 +122,8 @@ This file says which file holds which responsibility. Update it when a module ga
   offers, and `PLAN_BLOCKED_TOOLS`), the turn limits (`limits.ts`: `brokeCode.maxToolSteps`, `brokeCode.contextSizes`, and `brokeCode.autoCompact` parsing,
   `userLimits`, their user values only, `StepCount`, the one step count of a turn, which direct calls and a script's
   calls share,
-  the token estimate at a model's characters per token and the most characters that fit, exact in tenths, the
+  the token estimate at a model's characters per token and the most characters that fit, exact in tenths,
+  `resultBudget`, the most characters of one tool result, the
   context-full threshold, the typed size check, and `brokeCode.commandTimeoutSeconds` parsing), the failure-loop
   detector (`failureLoop.ts`: `FailureLoopTracker`, `MAX_REPEATED_ERRORS`, and `REPEATED_ERROR_NUDGE`, which nudges on
   the second consecutive matching tool error and halts on the third with `repeatedErrors`),
@@ -131,8 +132,9 @@ This file says which file holds which responsibility. Update it when a module ga
   when given (the eval bench only), `environment`, the child's whole environment in place of the host's, and
   `launcher`, a program and its arguments placed before `<shell> -c <command>`, and
   `commandShell` picks the shell), its output (`commandOutput.ts`: `CapturedOutput` keeps the start and end of a stream
-  in 1 MiB and cuts it for the result, `CommandOutputFiles` is the port a cut output is saved through, and
-  `TemporaryOutputFiles` saves it in the window's temporary folder), and the read tools (`tools.ts`: `list_files` over the mention reader, `read_file` over the same read and its own line range, header, and notice, `search`
+  in 1 MiB and cuts it for the result, `outputSections` shares the result's room between stdout and stderr, `CommandOutputFiles` is the port a cut output is saved through, and
+  `TemporaryOutputFiles` saves it in the window's temporary folder), the cut of a result to its budget
+  (`resultBudget.ts`: `fitResult`, which counts the header and notice too, `firstLines`, `leadingLines`, and the cut of one long line), and the read tools (`tools.ts`: `list_files` over the mention reader, `read_file` over the same read and its own line range, header, and notice, `search`
   over ripgrep with its candidate paths, PDF files left out (`SKIP_PDF_ARGS`, `isPdfPath`), bounded `ok` or `error` results, each also reaching the loaded skills' folders
   by absolute path), the write tools (`writeTools.ts`:
   `write_file` and `edit_file` plan a change `{ path, target, before, after }` and never write; an applier port writes

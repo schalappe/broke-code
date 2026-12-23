@@ -242,7 +242,7 @@ describe("runCommand", () => {
     try {
       const { text } = await run("seq 1 2001; seq 5001 8000 >&2", { outputFiles });
       const [stdout, stderr] = text.split("\nstderr:\n") as [string, string];
-      const pathIn = (section: string) => /can read the whole \w+ in (.+)\]/.exec(section)?.[1] ?? "";
+      const pathIn = (section: string) => /the whole \w+ saved in (.+)\]/.exec(section)?.[1] ?? "";
       expect(stdout).toContain("\n500\n[truncated: 1 line left out here;");
       expect(stderr).toContain("\n5500\n[truncated: 1000 lines left out here;");
       expect((await readFile(pathIn(stdout), "utf8")).split("\n")).toHaveLength(2002);

@@ -58,7 +58,7 @@ describe("CapturedOutput", () => {
     const files = memoryOutputFiles();
     const text = `${numbered(1, 2001)}\n`;
     expect(captured(text).section("stdout", files)).toBe(
-      `stdout:\n${numbered(1, 500)}\n[truncated: 1 line left out here; read_file and search can read the whole stdout in /out/stdout.txt]\n${numbered(502, 2001)}`,
+      `stdout:\n${numbered(1, 500)}\n[truncated: 1 line left out here; read_file and search (they cut very long lines) can open the whole stdout saved in /out/stdout.txt]\n${numbered(502, 2001)}`,
     );
     expect(files.saved.map(String)).toEqual([text]);
   });
@@ -93,7 +93,7 @@ describe("CapturedOutput", () => {
     expect(shown).toHaveLength(4);
     expect(shown[1]).toStartWith("STARTxxx");
     expect(shown[2]).toBe(
-      "[truncated: 1 line left out or cut here; read_file and search can read the start and end of stdout, at most 1 MiB, in /out/stdout.txt]",
+      "[truncated: 1 line left out or cut here; read_file and search (they cut very long lines) can open the start and end of stdout, at most 1 MiB, saved in /out/stdout.txt]",
     );
     expect(shown[3]).toEndWith("xxxEND");
     const saved = files.saved[0]!;
