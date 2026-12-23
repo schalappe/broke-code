@@ -8749,6 +8749,124 @@ describe("ChatController run_script", () => {
     });
     expect(unrevertedEffects(state().entries, 1)).toEqual({ writes: 0, commands: 1 });
   });
+
+  describe("a user's rejection and the failure loop", () => {
+    const editCall = (path: string) =>
+      `<edit_file>\n<path>${path}</path>\n<old>old_name</old>\n<new>new_name</new>\n</edit_file>`;
+    const commandCall = (command: string) => `<run_command>\n<command>\n${command}\n</command>\n</run_command>`;
+
+    /** A turn whose replies are `calls` then "Done.", its approvals settled in order by `decisions`, without a reason. */
+    async function decided(
+      calls: string[],
+      decisions: ("approve" | "reject")[],
+      options: Parameters<typeof scriptTurn>[1] = { ask: true, commands: true },
+    ) {
+      const { controller, state, sent } = await scriptTurn(
+        [...calls, "Done."].map((content) => ({ content })),
+        options,
+      );
+      const turn = controller.send("go");
+      let settled = 0;
+      for (const decision of decisions) {
+        // [>]: A turn that halts early opens no further request: the wait ends then, and the assertions tell why.
+        await until(state, (s) => (s.approval !== undefined && s.approval.id !== settled) || !isReplying(s));
+        if (!state().approval) break;
+        settled = state().approval!.id;
+        controller[decision](settled);
+      }
+      await turn;
+      const own = state().entries.flatMap((entry) => (entry.role === "tool" && !entry.fromScript ? [entry] : []));
+      const reply = state().entries.findLast((entry) => entry.role === "assistant");
+      return { own, reply, sent, nudged: own.map((step) => step.text.includes(REPEATED_ERROR_NUDGE)) };
+    }
+
+    test("three rejections of different edits, without a reason, add no note and never halt", async () => {
+      const paths = ["a.txt", "b.txt", "c.txt"];
+      for (const path of paths) writeFileSync(join(dir, path), "old_name()\n");
+      const { own, reply, sent, nudged } = await decided(paths.map(editCall), ["reject", "reject", "reject"]);
+
+      expect(reply).toMatchObject({ content: "Done.", status: "done" });
+      expect(sent()).toHaveLength(4);
+      expect(own.map((step) => step.approval)).toEqual(["rejected", "rejected", "rejected"]);
+      expect(nudged).toEqual([false, false, false]);
+      for (const path of paths) expect(text(path)).toBe("old_name()\n");
+    });
+
+    test("three rejections of the same command add no note and never halt", async () => {
+      const call = commandCall("echo ran > ran.txt");
+      const { own, reply, nudged } = await decided([call, call, call], ["reject", "reject", "reject"]);
+
+      expect(reply).toMatchObject({ content: "Done.", status: "done" });
+      expect(own.map((step) => step.approval)).toEqual(["rejected", "rejected", "rejected"]);
+      expect(nudged).toEqual([false, false, false]);
+      expect(existsSync(join(dir, "ran.txt"))).toBe(false);
+    });
+
+    test("a rejection between identical failures starts their count again", async () => {
+      const call = commandCall("exit 3");
+      const { own, reply, nudged } = await decided(
+        [call, call, call, call, call],
+        ["approve", "approve", "reject", "approve", "approve"],
+      );
+
+      expect(reply).toMatchObject({ content: "Done.", status: "done" });
+      expect(own.map((step) => `${step.status} ${step.approval}`)).toEqual([
+        "error accepted",
+        "error accepted",
+        "error rejected",
+        "error accepted",
+        "error accepted",
+      ]);
+      expect(nudged).toEqual([false, true, false, false, true]);
+    });
+
+    test("three identical failures of an approved command still halt", async () => {
+      const call = commandCall("exit 3");
+      const { reply, sent, nudged } = await decided([call, call, call], ["approve", "approve", "approve"]);
+
+      expect(reply).toMatchObject({ status: "halted", haltReason: "repeatedErrors" });
+      expect(sent()).toHaveLength(3);
+      expect(nudged).toEqual([false, true, false]);
+    });
+
+    test("three commands refused by the denied list in Full access still halt", async () => {
+      const call = commandCall("sudo ls");
+      const { own, reply, nudged } = await decided([call, call, call], [], { mode: "fullAccess", commands: true });
+
+      expect(reply).toMatchObject({ status: "halted", haltReason: "repeatedErrors" });
+      expect(own.map((step) => step.approval)).toEqual([undefined, undefined, undefined]);
+      expect(nudged).toEqual([false, true, false]);
+    });
+
+    test("three scripts stopped by a rejected call add no note and never halt", async () => {
+      writeFileSync(join(dir, "a.txt"), "old_name()\n");
+      const call = scriptCall('await edit_file({ path: "a.txt", old: "old_name", new: "new_name" });');
+      const { own, reply, nudged } = await decided([call, call, call], ["reject", "reject", "reject"]);
+
+      expect(reply).toMatchObject({ content: "Done.", status: "done" });
+      expect(own.map((step) => `${step.name} ${step.status}`)).toEqual(Array(3).fill("run_script error"));
+      expect(nudged).toEqual([false, false, false]);
+      expect(text("a.txt")).toBe("old_name()\n");
+    });
+
+    test("a script holding a rejected call starts the count of a failure repeated around it again", async () => {
+      writeFileSync(join(dir, "a.txt"), "old_name()\n");
+      const failing = scriptCall('await read_file({ path: "missing.txt" });');
+      const rejected = scriptCall('await edit_file({ path: "a.txt", old: "old_name", new: "new_name" });');
+      const { reply, nudged } = await decided([failing, failing, rejected, failing], ["reject"]);
+
+      expect(reply).toMatchObject({ content: "Done.", status: "done" });
+      expect(nudged).toEqual([false, true, false, false]);
+    });
+
+    test("three scripts stopped by the same failure, without a rejection, still halt", async () => {
+      const call = scriptCall('await read_file({ path: "missing.txt" });');
+      const { reply, nudged } = await decided([call, call, call], []);
+
+      expect(reply).toMatchObject({ status: "halted", haltReason: "repeatedErrors" });
+      expect(nudged).toEqual([false, true, false]);
+    });
+  });
 });
 
 describe("ChatController with Code Mode off", () => {
