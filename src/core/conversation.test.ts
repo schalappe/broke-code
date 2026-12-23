@@ -394,6 +394,23 @@ describe("conversation record", () => {
     expect(parse({ ...record(), version: 1 })).toEqual({ ok: false, reason: "unknown version 1" });
   });
 
+  test("reads back every halt reason, the record still at version 2", () => {
+    for (const haltReason of [
+      "malformedCalls",
+      "repeatedErrors",
+      "repeatedReads",
+      "stepLimit",
+      "contextFull",
+    ] as const) {
+      const halted = record({
+        entries: [{ role: "assistant", reasoning: "", content: "x", status: "halted", haltReason }],
+      });
+      const serialized = serializeConversation(halted);
+      expect(JSON.parse(serialized).version).toBe(2);
+      expect(parseConversation(serialized)).toEqual({ ok: true, record: halted });
+    }
+  });
+
   test("refuses a tool step or a call of the wrong shape, and a halt without its reason", () => {
     const user = { role: "user", content: "x", mentions: [], modelText: "x" };
     const reply = { role: "assistant", reasoning: "", content: "<a>b</a>", status: "done" };
