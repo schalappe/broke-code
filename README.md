@@ -15,7 +15,8 @@ runs shell commands until it is done.
 
 - Each change opens as a diff and waits for you to click **Accept** or **Reject** in the chat. Auto-approval in your
   user settings skips that step.
-- Each command waits for you to click **Run** or **Reject**, always.
+- Each command waits for you to click **Run** or **Reject**. **Always run** skips that step for one exact command, and
+  Full access for all of them; both run in a sandbox.
 - Plan mode asks the agent for a plan instead of changes.
 - You can follow each step and stop the agent at any time. The model's reasoning shows collapsed above its answer, and
   a finished turn folds its steps under one row.
@@ -371,7 +372,7 @@ The mode selector under the message box sets how you approve changes.
 
 - **Ask**, the default, waits for **Accept** or **Reject** on each change.
 - **Auto-edit** applies changes without asking. No diff opens, and the chat marks each such step auto-approved.
-  Commands still wait for **Run**.
+  Commands still wait for **Run**, except those you always run.
 - **Full access** applies changes and runs commands without asking. Each command runs in a macOS sandbox that refuses
   any write outside the workspace folders, the temporary folders, `~/Library/Caches`, `~/.cache`, and the package caches `~/.bun/install/cache`, `~/.npm`, `~/.cargo/registry`, `~/.cargo/git`, `~/go/pkg/mod`, `~/.gradle/caches`, and `~/.m2/repository`, however the command is written. Folders of
   installed programs, such as `~/.cargo/bin`, stay closed. Reads and the network stay open, so git, package managers, and builds work as usual. A command
@@ -410,15 +411,27 @@ your approval of each write in Ask. The button shows while Plan is on, under the
 no reply is in flight and that answer ended normally. It does not show after a stop, an error, or `/compact`. It is
 disabled while **Send** would not act. You can still leave Plan with the selector and type your own message.
 
-The agent can also run a shell command with **run_command**. It always asks you first, and no setting changes that.
-The chat shows the whole command under the call, with its line breaks, and the folder it runs in when the model names
-one. You get **Run**, **Reject**, and an optional reason.
+The agent can also run a shell command with **run_command**. It asks you first, except in Full access and for a command
+you always run. The chat shows the whole command under the call, with its line breaks, and the folder it runs in when
+the model names one. You get **Always run**, **Run**, **Reject**, and an optional reason.
 
 - **Reject** runs nothing. The model reads that you rejected the command, with your reason if you gave one.
 - **Run** starts the command with your shell, as `<shell> -c <command>`, not as a login shell. broke-code uses the
   shell of your default terminal profile. Without one, it uses `$SHELL`, and without that, `/bin/sh`. The command
   runs without a terminal, in the first workspace folder unless the model names another folder of the workspace. It
   cannot read input, because it gets end of file at once.
+- **Always run** runs the command now, and runs it again later without asking, in Ask and Auto-edit. It covers this
+  exact command in this folder of this workspace: any other text or folder asks. Each of these runs, the first
+  included, uses the sandbox of Full access, so a command that writes outside the workspace fails there. To run it
+  outside the sandbox, first remove it with **broke-code: Manage always-run commands** in the Command Palette: the next
+  call then asks, and you can choose **Run**. The files the command runs, such as your tests or the scripts of
+  `package.json`, may have been changed by the agent since your click, and the sandbox leaves reads, the network, and
+  `.git` in the workspace open.
+
+**Always run** does not show for a command that matches a denied command, built in or yours. If you deny a command
+later, it asks again. broke-code keeps the last 50 always-run commands in the editor's storage for the workspace, never
+in a settings file, so a repository cannot add one. To remove some, run **broke-code: Manage always-run commands** from
+the Command Palette.
 
 The model receives the exit code, then stdout and stderr, each cut to its first 2,000 lines and 1 MiB. broke-code
 reports a command as an error if it exits with a code other than 0 or gets killed.
@@ -448,7 +461,7 @@ terminal. broke-code does not stop a process that leaves the group, for example 
 detaches. When VS Code closes the window or reloads the extensions, broke-code sends SIGKILL at once to every command
 still running.
 
-Unlike the file tools, a command can go outside the workspace. It runs with your rights, so it can read, change, or
+Unlike the file tools, a command you **Run** can go outside the workspace. It runs with your rights, so it can read, change, or
 delete anything you can. broke-code checks only the folder it starts in. Your approval is the guard, so read the whole
 command before you click **Run**.
 
@@ -468,7 +481,8 @@ answers too.
 
 Each tool call shows as a compact row under the model's text. The row shows the tool, its main argument (a path, a
 search pattern, the whole command, or the first line of a question), and whether it worked with the size of its
-result, or the exit code for a command. Click the row to see the result the model received.
+result, or the exit code for a command. A change or a command that ran without waiting for your click says
+"auto-approved" first. Click the row to see the result the model received.
 
 Once an agent turn ends, its steps fold under one row above the final answer that says what they did, such as "Read 3
 files, changed 1 file, ran 1 command, 1 failed (run_command)". The failed part comes last, in the error color, and
@@ -544,7 +558,7 @@ A workspace `settings.json` cannot turn it on.
 
 - The agent then has one more tool, **run_script**, in every mode, Plan included. In Plan, a script can only read.
 - Each tool call a script makes asks for your approval exactly as a direct call does: a change waits for **Accept** in
-  Ask, a command for **Run**, and Full access refuses its denied commands and runs the others in its sandbox. If you
+  Ask, a command for **Run** unless you always run it, and Full access refuses its denied commands and runs the others in its sandbox. If you
   reject a call, the script gets an error and decides what to do. A script cannot ask you a question or load a skill.
 - A script runs in a separate process of your editor, in a macOS sandbox that reads none of your files, writes
   nothing, starts no program, and reaches no network: it can act only through the tools. It stops after 10 seconds

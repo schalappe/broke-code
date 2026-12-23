@@ -52,7 +52,7 @@ export type ToolStepStatus = "ok" | "error" | "malformed";
 
 /**
  * How a tool step that changes the workspace was approved: `accepted` or `rejected` by the user, or `auto` by the
- * auto-approve setting. Absent for a tool that asks nothing, such as a read.
+ * auto-approve setting or as an always-run command. Absent for a tool that asks nothing, such as a read.
  */
 export type StepApproval = "accepted" | "rejected" | "auto";
 
@@ -60,16 +60,19 @@ export type StepApproval = "accepted" | "rejected" | "auto";
  * The approval request open in the chat: the user's Accept or Reject of the call the reply runs. `id`: the request's,
  * carried by the decision, so a decision for a request no longer open is ignored. `kind`: `write` (Accept and Reject)
  * or `command` (Run and Reject). `summary`: what it acts on, such as the file a write changes or the whole command.
- * `lines`: a write's added and removed lines. `preview`: a diff of the change opened beside the chat, which Show change
- * brings back.
+ * `cwd`: the folder a command runs in, as the model named it, when it named one. `lines`: a write's added and removed
+ * lines. `preview`: a diff of the change opened beside the chat, which Show change brings back. `alwaysRun`: the host
+ * offers "Always run" for this command; it decides again when the message arrives.
  */
 export type PendingApproval = {
   id: number;
   kind: "write" | "command";
   tool: string;
   summary: string;
+  cwd?: string;
   lines?: { added: number; removed: number };
   preview?: true;
+  alwaysRun?: true;
 };
 
 /**
@@ -444,6 +447,8 @@ export type WebviewMessage =
   | { type: "addProvider" }
   /** The user's decision on approval request `id` (`ChatState.approval`); `reason`: optional, as typed. */
   | { type: "approve"; id: number }
+  /** "Always run" on command request `id`: run it now and remember it, only when the host allows it. */
+  | { type: "alwaysRun"; id: number }
   | { type: "reject"; id: number; reason?: string }
   /** Show change: bring back the diff of approval request `id`, opened again if the user closed it. */
   | { type: "showChange"; id: number }
@@ -602,6 +607,8 @@ export function parseWebviewMessage(raw: unknown): WebviewMessage | undefined {
     }
     case "approve":
       return isRequestId(message.id) ? { type: "approve", id: message.id } : undefined;
+    case "alwaysRun":
+      return isRequestId(message.id) ? { type: "alwaysRun", id: message.id } : undefined;
     case "showChange":
       return isRequestId(message.id) ? { type: "showChange", id: message.id } : undefined;
     case "reject": {

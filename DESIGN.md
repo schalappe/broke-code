@@ -237,7 +237,7 @@ user's message). Borders and rules are 1px. No colored side stripe. The file and
   until hovered, focused, or pressed, when they take the secondary look. The pickers follow the same rule: dim
   text on the panel, one size down, their border back on hover and focus. Disabled during a reply, the model picker keeps that dim
   and drops the half opacity, since the model id is what the user reads there.
-- Secondary (New chat, History, Delete, Reject, a question's options, Retry, Add provider under the skipped providers, a queued message's
+- Secondary (New chat, History, Delete, Reject, Always run, a question's options, Retry, Add provider under the skipped providers, a queued message's
   Send now, Edit, and Remove, the turn's Retry, Retry anyway, Cancel, Continue, "Implement in ... mode", and Undo changes, the last message's Edit and the Cancel of its mark): a hairline box on the panel (`--bc-line`), the foreground as
   text; `--bc-fill-strong` when hovered or pressed (`aria-expanded="true"`).
 - Link (Open provider settings, Show change): the link color, underlined; on the decision block, the block's text
@@ -404,7 +404,8 @@ and the thread ends on its solid 9px node. "Waiting for your decision" is in wei
 path or command is never cut. Under it, for a write: its line counts (`+N −M`, in the editor font) and Show change,
 a link in the block's text color that brings the diff back, on a line of their own; then one line with the reason
 field, a compact row one size down, taking the room left, and Accept or Run and Reject after it; below about 300px the
-buttons wrap under the field. The field never outweighs Accept: it has no fill, an outline in `--bc-inverse-line` like
+buttons wrap under the field. A command may also offer Always run, outlined like Reject and before Run, its tooltip
+saying what it does; it has no key, and the three buttons wrap when they do not fit one line. The field never outweighs Accept: it has no fill, an outline in `--bc-inverse-line` like
 Reject's, the block's text color, its placeholder in `--bc-inverse-dim`, and its focus ring in the panel's color. No
 key in it decides, Enter included. On this block Accept or Run is the panel's own ground with the foreground as text, weight 600, since the
 theme's button color is not chosen for this ground and a high-contrast theme gives it no fill; Reject is outlined in
@@ -494,8 +495,8 @@ opacity over `--bc-fast`. Under `prefers-reduced-motion: reduce`, and when VS Co
   open, or a delete, or that the queue could not take: the request came from the panel, which already has the focus
   where the user put it, and History stays open. Such a text that arrives while the panel has no message box (no
   provider) waits and lands in the box when it comes back; an editor draft is dropped instead.
-- From the message box, Shift+Tab reaches Reject, then Accept or Run, then the reason field: the reason field comes
-  first in the DOM, then Accept or Run, then Reject, and nothing focusable may be added between them and the message
+- From the message box, Shift+Tab reaches Reject, then Accept or Run, then Always run when offered, then the reason
+  field: the reason field comes first in the DOM, then Always run, then Accept or Run, then Reject, and nothing focusable may be added between them and the message
   box. The mode selector therefore comes after the message box: Tab from the message box reaches it, then the
   reasoning effort, then Send, then
   Stop while a reply is in flight, then the queued messages' controls, which sit under the box for the same reason. A

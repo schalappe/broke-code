@@ -1,7 +1,7 @@
 /**
  * @module commands
- * The `run_command` tool: one shell command, run hidden in a workspace folder once the user clicks Run, or at once in
- * Full access mode's sandbox, its output and exit code returned to the model. `runCommandTool` checks the call and asks the approval; `runCommand` runs an
+ * The `run_command` tool: one shell command, run hidden in a workspace folder once the user clicks Run, or in the
+ * sandbox when Full access or "Always run" accepts it, its output and exit code returned to the model. `runCommandTool` checks the call and asks the approval; `runCommand` runs an
  * approved command. No `vscode` import: the host passes the shell and the timeout. Model-facing text is English and
  * never localized.
  */
@@ -93,8 +93,8 @@ const GROUP_POLL_MS = 20;
 
 /**
  * Run `call` in `roots`: check `command` and `cwd`, ask through `context.requestApproval`, then run it with `env`.
- * Never rejects. Nothing runs unless the user clicked Run or Full access accepted it, which runs it in the sandbox
- * over every workspace folder (`sandboxedEnv`), its `error` result ending with `SANDBOX_NOTE`. A rejection gives its
+ * Never rejects. Nothing runs unless the user clicked Run, or it was accepted with `sandbox` (Full access, or an
+ * always-run command), which runs it in the sandbox over every workspace folder (`sandboxedEnv`), its `error` result ending with `SANDBOX_NOTE`. A rejection gives its
  * `rejectionText`, a denial its `denialText`, a cancelled request the stopped error. Each approval runs the command
  * once.
  */
@@ -112,9 +112,10 @@ export async function runCommandTool(
   if (typeof cwd !== "string") return cwd;
   if (context.signal.aborted) return stopped(TOOL);
 
+  const named = call.args.cwd ? { namedCwd: call.args.cwd } : {};
   let decision: Decision;
   try {
-    decision = await context.requestApproval({ kind: "command", tool: TOOL, summary: command });
+    decision = await context.requestApproval({ kind: "command", tool: TOOL, summary: command, cwd, ...named });
   } catch (error) {
     console.error("broke-code: could not ask the approval of a command", error);
     return {

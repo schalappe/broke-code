@@ -414,6 +414,20 @@ describe("describeToolStep", () => {
     expect(describeToolStep({ ...step, approval: "auto" })).toBe("auto-approved, ok, +4 \u22121");
   });
 
+  test("a command run without a click says so before how it ended, however it ended; one the user ran does not", () => {
+    const command = { role: "tool", name: "run_command", args: { command: "ls" }, approval: "auto" } as const;
+    const ran = { ...command, status: "ok", text: "exit code 0\nstdout:\na\nstderr: (empty)" } as const;
+    expect(describeToolStep(ran)).toBe("auto-approved, exit code 0, 4 lines");
+    expect(describeToolStep({ ...ran, approval: "accepted" })).toBe("exit code 0, 4 lines");
+    const failed = { ...command, status: "error" } as const;
+    expect(describeToolStep({ ...failed, text: "exit code 3" })).toBe("auto-approved, exit code 3, 1 line");
+    expect(describeToolStep({ ...failed, text: "killed by SIGKILL" })).toBe("auto-approved, killed by SIGKILL, 1 line");
+    expect(describeToolStep({ ...failed, text: "stopped after 120 seconds" })).toBe(
+      "auto-approved, stopped after 120 seconds, 1 line",
+    );
+    expect(describeToolStep({ ...failed, text: "run_command: could not start." })).toBe("auto-approved, error, 1 line");
+  });
+
   test("a write saved without its counts says ok alone; a failed write counts its message's lines", () => {
     const { lines: _, ...unsized } = step;
     expect(describeToolStep(unsized)).toBe("ok");

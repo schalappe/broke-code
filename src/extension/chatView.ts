@@ -255,6 +255,13 @@ export class ChatView implements vscode.WebviewViewProvider {
       case "approve":
         controller.approve(message.id);
         return;
+      case "alwaysRun":
+        return void controller.alwaysRun(message.id).then((change) => {
+          if (change.kind !== "failed") return;
+          void vscode.window.showErrorMessage(
+            vscode.l10n.t("The command runs this once, but it could not be remembered: {0}", change.cause),
+          );
+        });
       case "showChange":
         return void controller.showChange(message.id);
       case "reject":

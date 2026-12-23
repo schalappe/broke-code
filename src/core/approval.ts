@@ -16,22 +16,26 @@ export type Preview = { show(): PromiseLike<void>; close(): PromiseLike<void> };
 
 /**
  * One approval request. `kind`: `write` for a change to a workspace file, which Auto-edit and Full access accept
- * without asking; `command` for a command to run, which waits for the user except in Full access. `tool`: the tool asking.
- * `summary`: what it acts on, as the chat shows it, such as the path a write changes. `lines`: the lines a write adds
- * and removes, as "Changed files" counts them. `preview`: opens what the user reviews; it is not opened when the
- * request is accepted without asking, and a preview that fails to open fails the request.
+ * without asking; `command` for a command to run, which waits for the user except in Full access or when it is always
+ * run (`alwaysRun.ts`). `tool`: the tool asking. `summary`: what it acts on, as the chat shows it, such as the path a
+ * write changes; for a command, its exact text. `cwd`: the real path of the folder a command runs in.
+ * `namedCwd`: that folder as the model named it, for the chat, when it named one. `lines`: the lines a write adds and
+ * removes, as "Changed files" counts them. `preview`: opens what the user reviews; it is not opened when the request is
+ * accepted without asking, and a preview that fails to open fails the request.
  */
 export type ApprovalRequest = {
   kind: "write" | "command";
   tool: string;
   summary: string;
+  cwd?: string;
+  namedCwd?: string;
   lines?: LineCounts;
   preview?: () => Promise<Preview>;
 };
 
 /**
  * The answer to an approval request. `accept`: by the user or the mode the setting holds; `sandbox`, set only on a command Full
- * access accepted without asking, which must then run in the sandbox. `reject`: by the user, with the reason typed, if
+ * access accepted without asking or an always-run one, clicked or remembered, which must then run in the sandbox. `reject`: by the user, with the reason typed, if
  * any. `deny`: Full access refused a command that starts like `entry` of the denied commands, without asking; never
  * given for a write. `cancel`: Stop, navigation, or deactivation ended the request; the tool must not act.
  */

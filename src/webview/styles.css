@@ -1880,6 +1880,12 @@ div.step-row:has(.step-status.loading)::before {
   border: none;
 }
 
+/* Three buttons when a command offers Always run: they wrap rather than push past a narrow panel. */
+.approval .actions {
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+}
+
 /* The reason is optional and secondary: no fill, an outline in the block's tint like Reject's, so Accept or Run stays
    the block's weightiest control. */
 .approval-reason {

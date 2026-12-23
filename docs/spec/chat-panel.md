@@ -75,8 +75,8 @@ live, the steps staged in `ChatState.scriptSteps`. Each entry renders once, insi
   result's start ending in its `[cut to save memory: N lines, C characters in all]` line, and its size counts the lines the result
   had whole, read from that line;
 - while a call the script made waits on its approval, the decision block, exactly as for a direct call, its row
-  labelled from that call's request (its tool, with the path or the command it asks about), never the script; one
-  decision block at a time, with the keyboard path and the Command Palette commands unchanged;
+  labelled from that call's request (its tool, with the path or the command it asks about, and the command's folder
+  when the script named one, "in <cwd>"), never the script; one decision block at a time, with the keyboard path and the Command Palette commands unchanged;
 - then the script's own result row (`run_script`, its status and size, opening to what the script printed), or,
   without it, the pending row: "running…" while it runs, "stopped, no result" after Stop or a reload, "no result"
   otherwise, then the reply's end ("Stopped").
@@ -254,7 +254,7 @@ inner steps included. The live rows and the saved ones are the same markup.
   queues meanwhile; ending `done` sends the first queued message, so a Retry resumes a paused queue) work as for any
   turn. Files written and commands run by the removed steps are not reverted: when `unrevertedEffects(entries, user +
   1)` counts a write step that applied and is not undone (`write_file` or `edit_file`, `ok`) or a `run_command` that
-  ran (`accepted` by the user's Run, or `auto` in Full access), a script's inner steps included, or "Undo changes" is offered for that turn (`ChatState.undo.reply` past the user entry), the
+  ran (`accepted` by the user's Run or "Always run", or `auto` in Full access or for an always-run command), a script's inner steps included, or "Undo changes" is offered for that turn (`ChatState.undo.reply` past the user entry), the
   panel's first click on Retry posts nothing: a line says what is not reverted and that "Undo changes" gets the files
   back first, the same button reads "Retry anyway" (the focus stays on it), and Cancel follows it; the second click
   posts `retry`, and Cancel, or any change of the turn's entries (one added or removed, a status, an `undone` mark,

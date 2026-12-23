@@ -142,6 +142,11 @@
         "category": "broke-code"
       },
       {
+        "command": "broke-code.manageAlwaysRun",
+        "title": "%command.manageAlwaysRun.title%",
+        "category": "broke-code"
+      },
+      {
         "command": "broke-code.focusChat",
         "title": "%command.focusChat.title%",
         "category": "broke-code"

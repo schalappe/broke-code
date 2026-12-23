@@ -1708,10 +1708,11 @@ const RUN_SCRIPT = "run_script";
 
 /**
  * The call an approval asks about, as its decision row shows it when a script made it: its tool, with the command
- * the user runs or the path the change writes.
+ * the user runs, and its folder when the script named one, or the path the change writes.
  */
-function requestedCall({ kind, tool, summary }: PendingApproval): PendingCall["call"] {
-  return { name: tool, args: kind === "command" ? { command: summary } : { path: summary } };
+function requestedCall({ kind, tool, summary, cwd }: PendingApproval): PendingCall["call"] {
+  if (kind === "write") return { name: tool, args: { path: summary } };
+  return { name: tool, args: { command: summary, ...(cwd ? { cwd } : {}) } };
 }
 
 /**
@@ -1811,8 +1812,11 @@ function useDecisionKeys(open: boolean) {
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
       const decision = decisionKey(event, document.activeElement);
       if (!decision) return;
-      const buttons = document.querySelectorAll<HTMLButtonElement>(".decision .approval .actions button");
-      const target = buttons[decision === "approve" ? 0 : 1];
+      // [>]: By the key each button names, not its place: "Always run" names none, so no key ever reaches it.
+      const keys = decision === "approve" ? "Meta+Enter" : "Meta+Backspace";
+      const target = document.querySelector<HTMLButtonElement>(
+        `.decision .approval .actions button[aria-keyshortcuts="${keys}"]`,
+      );
       if (!target) return;
       event.preventDefault();
       target.click();
@@ -1855,8 +1859,8 @@ function Approval({ approval }: { approval: PendingApproval }) {
 
 /**
  * A write's line counts and Show change, which brings its diff back, then Accept, Reject, and the optional reason sent
- * with a rejection, for `approval`. Each decision carries the request's id, so the host ignores one for a request
- * already closed; a blank reason is left out. Only the buttons decide: no key in the reason field does.
+ * with a rejection, for `approval`; a command has Run, after "Always run" when the host offers it. Each decision carries
+ * the request's id, so the host ignores one for a request already closed; a blank reason is left out. Only the buttons decide: no key in the reason field does.
  */
 export function ApprovalControls({
   approval,
@@ -1904,6 +1908,19 @@ export function ApprovalControls({
         onChange={(event) => setReason(event.target.value)}
       />
       <div className="actions">
+        {/* [>]: First in the DOM, so Shift+Tab from the message box still reaches Reject, then Run. */}
+        {approval.alwaysRun && (
+          <button
+            type="button"
+            className="secondary"
+            title={l10n.t(
+              "Run this exact command now, and later without asking, in the sandbox that keeps writes inside the workspace",
+            )}
+            onClick={() => post({ type: "alwaysRun", id })}
+          >
+            {l10n.t("Always run")}
+          </button>
+        )}
         <button
           type="button"
           title={command ? l10n.t("Run (⌘Enter)") : l10n.t("Accept (⌘Enter)")}
@@ -2652,7 +2669,7 @@ function describeMode(mode: Mode): string {
     case "ask":
       return l10n.t("Each change waits for Accept or Reject.");
     case "autoEdit":
-      return l10n.t("Changes are written without asking. Commands still wait for Run.");
+      return l10n.t("Changes are written without asking. Commands still wait for Run, except those you always run.");
     case "fullAccess":
       return l10n.t(
         "Changes are written and commands run without asking. Commands run in a sandbox that keeps their writes inside the workspace, and denied commands are refused.",

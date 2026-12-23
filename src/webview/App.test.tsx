@@ -960,6 +960,51 @@ describe("approval", () => {
       expect(posted).toEqual([{ type: "approve", id: 8 }]);
     });
 
+    describe("Always run", () => {
+      const offered = { ...commandApproval, alwaysRun: true as const };
+      const entries: ChatEntry[] = [{ role: "user", content: "Hi", mentions: [] }, running];
+
+      test("shows only when the host offers it, its tooltip saying later runs go without asking, in the sandbox", () => {
+        expect(commandTurn([running], commandApproval)).not.toContain("Always run");
+        const html = commandTurn([running], offered);
+        expect(html).toContain(">Always run<");
+        expect(html).toContain("later without asking, in the sandbox that keeps writes inside the workspace");
+      });
+
+      test("a click posts the request id alone; ⌘Enter still runs once and ⌘Backspace rejects", async () => {
+        const { act } = await import("react");
+        await withPanel(stateWith(true, { entries, approval: offered }), async ({ textarea, click }) => {
+          const press = (key: string) =>
+            act(async () => {
+              window.dispatchEvent(
+                new KeyboardEvent("keydown", { key, metaKey: true, bubbles: true, cancelable: true }),
+              );
+            });
+          await click("Always run");
+          textarea.focus();
+          await press("Enter");
+          await press("Backspace");
+          expect(posted).toEqual([
+            { type: "alwaysRun", id: 8 },
+            { type: "approve", id: 8 },
+            { type: "reject", id: 8 },
+          ]);
+        });
+      });
+
+      test("from the message box, Shift+Tab reaches Reject, then Run, then Always run, then the reason", async () => {
+        await withPanel(stateWith(true, { entries, approval: offered }), async ({ host, textarea }) => {
+          const focusable = [
+            ...host.querySelectorAll<HTMLElement>("button, select, textarea, input, a[href], summary"),
+          ];
+          const box = focusable.indexOf(textarea);
+          const buttons = focusable.slice(box - 3, box).map((element) => element.textContent);
+          expect(buttons).toEqual(["Always run", "Run", "Reject"]);
+          expect(focusable[box - 4]?.className).toBe("approval-reason");
+        });
+      });
+    });
+
     test("a finished command shows the command, its exit code, and the result's size", () => {
       const step = (status: "ok" | "error", text: string): ChatEntry => ({
         role: "tool",
@@ -1893,7 +1938,7 @@ describe("mode selector", () => {
   });
 
   test("away from Ask, a line under the composer says what the mode does and describes the selector", async () => {
-    const AUTO_EDIT = "Changes are written without asking. Commands still wait for Run.";
+    const AUTO_EDIT = "Changes are written without asking. Commands still wait for Run, except those you always run.";
     await withPanel(stateWith(true), async ({ host, show }) => {
       expect(host.querySelector(".mode-hint")).toBeNull();
       expect(modeSelect(host).hasAttribute("aria-describedby")).toBe(false);
@@ -4760,6 +4805,16 @@ describe("a script's tool group", () => {
     expect(decision).toContain("waiting for your decision");
     expect(decision).not.toContain(">run_script<");
     expect(count(html, 'class="decision"')).toBe(1);
+  });
+
+  test("live: a command's approval shows the folder the script named, as a direct call's does", () => {
+    const decision = (named: { cwd?: string }) => {
+      const approval = { id: 7, kind: "command" as const, tool: "run_command", summary: "bun test", ...named };
+      const html = renderScript([reply("streaming")], { approval });
+      return html.slice(html.indexOf('class="decision"'));
+    };
+    expect(decision({ cwd: "lib/sub" })).toContain('<span class="step-arg">in lib/sub</span>');
+    expect(decision({})).not.toContain('class="step-arg"');
   });
 
   test("saved: each step once, the calls after the script's row, then the script's own result", () => {
