@@ -562,7 +562,10 @@ choice is read once per send, with the tools; everything after a call is read (t
   already halting on `stepLimit`) and halt the turn with reason `repeatedErrors` on the third (`MAX_REPEATED_ERRORS`).
   An `ok` step of a read tool (`READ_TOOLS`) between two failures changes nothing, so it keeps the streak when the next
   failure has the same tool and the same arguments; with other arguments that failure is a new attempt and starts a new
-  streak, even with the same error text. Any other `ok` step, or a `malformed` one, resets the streak. The same `ok`
+  streak, even with the same error text. Any other `ok` step, or a `malformed` one, resets the streak. A call the user
+  rejected, or a `run_script` call whose script made a call the user rejected, is a decision and not a failure: it
+  resets the streak, gets no note, and never halts the turn this way. A command the denied list refuses in Full access
+  still counts as a failure. The same `ok`
   read (tool, arguments, and exact result) repeated with no other step between gets a note (`REPEATED_READ_NUDGE`) on
   the third (when the turn is not already halting on `stepLimit`) and halts the turn with reason `repeatedReads` on the
   fifth (`MAX_REPEATED_READS`). A later re-read never counts, since the older result may have been left out of the

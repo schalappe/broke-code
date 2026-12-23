@@ -1097,7 +1097,7 @@ export class ChatController {
       // [>]: The display counts the instruction files and skills now, not at the first reply delta.
       this.emit();
       let malformedInARow = 0;
-      const failureLoop = new FailureLoopTracker();
+      let failureLoop = new FailureLoopTracker();
       /** This request was already compacted: at most one automatic summary per request. */
       let compacted = false;
       for (;;) {
@@ -1154,6 +1154,8 @@ export class ChatController {
         // left. Never refused here: the turn halts below as soon as the count reaches its limit.
         steps.take();
         let step: ChatEntry & { role: "tool" };
+        /** The user rejected this call, or one its script made. */
+        let rejected = false;
         if (parsed.kind === "call") {
           const { name, args, start, end } = parsed;
           // [!]: One call per reply. What follows it never reaches the chat or the history: a model that goes on writes
@@ -1184,6 +1186,7 @@ export class ChatController {
           }
           if (!ran) return settle("stopped");
           step = ran.step;
+          rejected = [step, ...(script?.steps ?? [])].some((made) => made.approval === "rejected");
           malformedInARow = 0;
         } else if (parsed.kind === "blocked") {
           const { name } = parsed;
@@ -1200,7 +1203,10 @@ export class ChatController {
           step = { role: "tool", name: parsed.name, args: {}, status: "malformed", text: parsed.message };
           malformedInARow += 1;
         }
-        const loopAction = failureLoop.record(step);
+        // [!]: A rejection is the user's decision, not a failure of the call: it is never recorded, and the count starts
+        // again. A command the denied list refuses has no approval, so it still counts.
+        if (rejected) failureLoop = new FailureLoopTracker();
+        const loopAction = rejected ? "none" : failureLoop.record(step);
         if ((loopAction === "nudge" || loopAction === "nudgeRead") && !steps.reached) {
           const note = loopAction === "nudge" ? REPEATED_ERROR_NUDGE : REPEATED_READ_NUDGE;
           step.text = step.text === "" ? note : `${step.text}\n\n${note}`;

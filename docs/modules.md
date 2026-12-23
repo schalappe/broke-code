@@ -127,7 +127,7 @@ This file says which file holds which responsibility. Update it when a module ga
   detector (`failureLoop.ts`: `FailureLoopTracker`, `MAX_REPEATED_ERRORS`, and `REPEATED_ERROR_NUDGE`, which nudges on
   the second matching tool error, reads between them or not, and halts on the third with `repeatedErrors`;
   `MAX_REPEATED_READS` and `REPEATED_READ_NUDGE`, a note on the third identical read in a row and a halt on the fifth
-  with `repeatedReads`),
+  with `repeatedReads`; `chatController.ts` starts a new tracker on a user's rejection instead of recording it),
   the command tool (`commands.ts`: `RUN_COMMAND_TOOL`, `runCommandTool` checks the call and the folder and asks the
   approval, `runCommand` runs an approved command in its own process group with an injected shell and timeout, and,
   when given (the eval bench only), `environment`, the child's whole environment in place of the host's, and
