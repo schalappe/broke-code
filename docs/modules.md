@@ -142,7 +142,9 @@ This file says which file holds which responsibility. Update it when a module ga
   `write_file` and `edit_file` plan a change `{ path, target, before, after }` and never write; an applier port writes
   it, `fileApplier` straight to disk for the tests and the eval, `approvalApplier` around it in the extension: the
   unsaved-editor check, the approval request, then the write; an applier's result carries `written`, the file's real
-  path, only when that change was written), the recorded changes (`recordedChanges.ts`: `recordingApplier`, opt-in,
+  path, only when that change was written), the error report of a written change (`errorReport.ts`: `reportingApplier`
+  around the approval and the write, `ErrorWatch`, which asks for the errors of a TypeScript or JavaScript file and waits
+  for those of another language to settle, with an injectable clock, and the `FileDiagnostics` port the host fills), the recorded changes (`recordedChanges.ts`: `recordingApplier`, opt-in,
   records into `RecordedChanges` each change its applier reports `written`, one `RecordedFile` per file, calling its
   `onRecord` with that file after each; `has`, whether a file is still in the set;
   `RecordedChanges.restore`, the per-file restore over the workspace roots and an unsaved-changes port, each file
@@ -202,7 +204,7 @@ This file says which file holds which responsibility. Update it when a module ga
   file index's `findFiles` scan and watcher in `fileIndex.ts`, the turn limits and the command timeout from the user
   settings and the "Set context size" input box in `contextSizes.ts`, the "Set the check command" input box in
   `checkCommand.ts`, the tool runner's wiring (the ripgrep candidates
-  from `vscode.env.appRoot` and `PATH`, the write tools behind `approvalApplier` around `recordingApplier`, the `undo` port over the workspace folders
+  from `vscode.env.appRoot` and `PATH`, the write tools behind `approvalApplier` around `recordingApplier`, all inside `reportingApplier` over what `fileDiagnostics.ts` reads: the documents, their diagnostics, and the answers of the TypeScript extension's `typescript.tsserverRequest` command, the `undo` port over the workspace folders
   and `hasUnsavedChanges`, the command shell from
   `vscode.env.shell`, `$SHELL`, or `/bin/sh`), Code Mode's wiring (the `brokeCode.codeMode` user value, `process.execPath`
   to the core's `hostScriptEnv`, the probe's warning notification, and the setting's change dropping the probe), the

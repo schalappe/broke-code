@@ -19,6 +19,7 @@ import { TemporaryOutputFiles } from "../core/commandOutput";
 import { type CommandEnv, commandShell, killRunningCommands } from "../core/commands";
 import { directoryFiles } from "../core/conversationFiles";
 import { answerConversationSearch, ConversationStore } from "../core/conversationStore";
+import { reportingApplier } from "../core/errorReport";
 import { readInstructionFiles } from "../core/instructions";
 import { contextOf } from "../core/limits";
 import { mentionReader } from "../core/mentionReader";
@@ -42,6 +43,7 @@ import { askCheckCommand } from "./checkCommand";
 import { registerCommitMessageCommand } from "./commitMessage";
 import { askContextSize, LIMIT_SETTINGS, readCommandTimeoutSeconds, readLimits } from "./contextSizes";
 import { registerEditSelectionCommand } from "./editSelection";
+import { fileDiagnostics } from "./fileDiagnostics";
 import { WorkspaceFileIndex } from "./fileIndex";
 import { gitDiffs } from "./git";
 import { registerMarkdownConversionCommand } from "./markdownConversion";
@@ -78,12 +80,17 @@ export function activate(context: vscode.ExtensionContext): void {
   // [!]: Every write goes through `approvalApplier`: no build writes without a click unless the user setting says so.
   // Every command asks before it spawns: it waits for Run, except in Full access, which runs it in the sandbox. Each write that
   // reaches the disk is recorded into its turn's changes, for "Undo changes". `ask_user` is offered: the chat shows
-  // its question and the controller sends the user's answer back.
+  // its question and the controller sends the user's answer back. A written change's result says which errors are new.
+  const diagnostics = fileDiagnostics(rawDiagnostic);
   const tools = workspaceToolRunner(
     workspaceRoots,
     toolEnv,
-    (roots, { requestApproval, changes }) =>
-      approvalApplier(recordingApplier(fileApplier(roots), changes), writeHost, requestApproval),
+    (roots, context) =>
+      reportingApplier(
+        (requestApproval) =>
+          approvalApplier(recordingApplier(fileApplier(roots), context.changes), writeHost, requestApproval),
+        { roots, diagnostics, context },
+      ),
     commandEnv,
     true,
   );

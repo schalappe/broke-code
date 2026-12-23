@@ -370,6 +370,20 @@ broke-code writes nothing if the file changed on disk since the model planned th
 changes to it. Save or revert them first. **Stop**, **New chat**, or opening another conversation while a change
 waits closes the diff and writes nothing.
 
+After a change is written, broke-code tells the model which errors are new in the file, so the model can fix them
+without you sending `@problems`. Expand the step to read them.
+
+- **TypeScript and JavaScript** files are checked on demand by VS Code's built-in TypeScript extension, open in a tab or
+  not, right before the change and right after it. Each check takes at most 2 seconds.
+- **Other languages** depend on their extension: broke-code waits up to 2 seconds after the change for it to report.
+  Some extensions, such as the one for JSON, report only for files open in a tab.
+- **Plain text** files are not checked.
+
+When the errors from before the change are not known, for example because VS Code had not finished checking the file,
+the model gets the file's errors and is told that some may have been there before. If VS Code reports nothing in time,
+nothing is added, which does not mean that the file has no error. Changes made by a
+[Code Mode](#code-mode-experimental) script are not checked.
+
 The mode selector under the message box sets how you approve changes.
 
 - **Ask**, the default, waits for **Accept** or **Reject** on each change.
