@@ -5,7 +5,8 @@
  * usage, stop, "Undo changes" and "Changed files" over the latest turn that wrote a file, and the workspace's saved
  * conversations (new chat, reopen, delete). The conversation shown is saved when a message is sent, at most every 500 ms while a reply streams, when a
  * call starts, after each tool step and each call a script completes, and when the turn ends, so a reload or crash
- * loses at most the reply streaming. Code Mode's `run_script` is offered per send through the `codeMode` port.
+ * loses at most the reply streaming. Code Mode's `run_script` is offered per send through the `codeMode` port, and
+ * the task list's `update_tasks` through the `taskList` port.
  * vscode-free: host passes key store, workspace memento, mention reader, conversation store, tool runner, instruction
  * file reader, skill reader, limits source, the auto-approve setting's reader and writer, the undo's workspace
  * roots and unsaved check, the changed files' diff editor, and the provider support memory through ports. The usage
@@ -67,7 +68,7 @@ import type { ProviderSupport } from "./providerSupport";
 import type { ParsedProviders, Provider } from "./providers";
 import { RecordedChanges, type RecordedFile, type RestoreOutcome } from "./recordedChanges";
 import { reservedMention } from "./reservedMentions";
-import { type InnerCalls, RUN_SCRIPT_TOOL, type ScriptEnv } from "./script";
+import { type InnerCalls, RUN_SCRIPT_TOOL, RUN_SCRIPT_TOOL_WITH_TASKS, type ScriptEnv } from "./script";
 import { SerialQueue } from "./serialQueue";
 import { findSlashSkill, loadSkillText, type SkillDiscovery } from "./skills";
 import { builtInCommand } from "./suggestions";
@@ -79,6 +80,7 @@ import {
   PLAN_BLOCKED_TOOLS,
   type Skill,
 } from "./systemPrompt";
+import { currentTaskList, taskListText, UPDATE_TASKS_TOOL } from "./taskList";
 import {
   EMPTY_REPLY,
   type ParsedReply,
@@ -209,7 +211,8 @@ export type LimitsSource = { read(): TurnLimits };
  * told each approval request that opens and each turn that ends `done`, `failed`, or `halted` (see `TurnEvent`), so
  * the host can notify a user who looks elsewhere; one that throws is logged and changes nothing; absent (the eval),
  * nothing is told. `codeMode`: whether a send offers `run_script`, asked once per send (see `CodeModePort`); absent,
- * no send offers it.
+ * no send offers it. `taskList`: whether the task list is on (ADR 0010), read once per send, and for the display at
+ * construction and by `taskListChanged`; absent or throwing means off.
  */
 export type ChatPorts = {
   apiKeys: KeyStore;
@@ -231,6 +234,7 @@ export type ChatPorts = {
   providerSupport: ProviderSupport;
   turnEvents?: (event: TurnEvent) => void;
   codeMode?: CodeModePort;
+  taskList?: () => boolean;
 };
 
 /**
@@ -437,6 +441,11 @@ export class ChatController {
   private readonly providerSupport: ProviderSupport;
   private readonly turnEvents: ((event: TurnEvent) => void) | undefined;
   private readonly codeMode: CodeModePort | undefined;
+  private readonly taskList: () => boolean;
+  /** The task list setting as last read, at each send and by `taskListChanged`: the display follows it between turns. */
+  private taskListOn: boolean;
+  /** What the turn in flight read of the setting, which the display follows until it settles; else `undefined`. */
+  private turnTaskListOn: boolean | undefined;
   /**
    * What the last chat request of the conversation shown reported, kept while the next one is in flight. Replaced when
    * a request ends, cleared when the conversation shown or the model is set. Memory only, never saved.
@@ -450,10 +459,11 @@ export class ChatController {
    * What the last send composed its prompt from, which the usage display counts for every conversation shown, since
    * the instruction files and skills are the workspace's, not a conversation's; before the first send, the tools
    * without them. The display composes it for the selected provider's protocol (`requestShape`), not the last send's.
+   * Its tools always hold `update_tasks`, which `requestShape` drops while the task list is off.
    */
   private promptParts: PromptParts;
-  /** The last `requestShape`, kept while its parts and protocol hold: the display asks for it at each delta. */
-  private shape: (RequestShape & { parts: PromptParts; native: boolean }) | undefined;
+  /** The last `requestShape`, kept while what it was composed from holds: the display asks for it at each delta. */
+  private shape: (RequestShape & { parts: PromptParts; native: boolean; taskListOn: boolean }) | undefined;
   /** Instruction files the usage display's summary request counts: the last ones a send or `/compact` read. */
   private instructionFiles: readonly InstructionFile[] = [];
 
@@ -487,9 +497,16 @@ export class ChatController {
     this.providerSupport = ports.providerSupport;
     this.turnEvents = ports.turnEvents;
     this.codeMode = ports.codeMode;
+    this.taskList = ports.taskList ?? (() => false);
+    this.taskListOn = this.readTaskList();
     this.plan = this.workspaceState.get<unknown>(PLAN_KEY) === true;
     // [>]: Instruction files and skills are read only at a send, never just to refresh the display.
-    this.promptParts = { tools: offeredTools(this.tools.tools, []), instructions: [], skills: [], mode: undefined };
+    this.promptParts = {
+      tools: offeredTools([...this.tools.tools, UPDATE_TASKS_TOOL], []),
+      instructions: [],
+      skills: [],
+      mode: undefined,
+    };
     this.conversation = this.freshConversation();
     this.state = {
       providers: [],
@@ -1004,6 +1021,10 @@ export class ChatController {
     this.limits = this.limitsSource.read();
     // [!]: Read once: `limitsChanged` during the turn reaches the usage display, never this turn.
     const { maxToolSteps, autoCompact } = this.limits;
+    // [!]: Read once too: it gates both the tool and the list the turn's requests end with.
+    const taskListOn = this.readTaskList();
+    this.taskListOn = taskListOn;
+    this.turnTaskListOn = taskListOn;
     // [!]: Plan is read once: the turn's tools and prompt hold until it ends. The auto-approve setting is not read
     // here: each write's request reads it (see `askApproval`).
     const mode: Mode | undefined = this.plan ? "plan" : undefined;
@@ -1075,11 +1096,15 @@ export class ChatController {
       }
 
       // [!]: The one Code Mode decision of the send: without it, the tools and the prompt are those before Code Mode.
-      const tools = offeredTools(
-        scriptEnv ? [...this.tools.tools, RUN_SCRIPT_TOOL] : this.tools.tools,
+      const available = offeredTools(
+        [...this.tools.tools, UPDATE_TASKS_TOOL, ...(scriptEnv ? [RUN_SCRIPT_TOOL] : [])],
         discovery.skills,
         mode,
       );
+      // [!]: Read once per send, like the tools: a native provider's requests carry them as `tools` (ADR 0009).
+      const native = provider.nativeToolCalls === true;
+      this.promptParts = { tools: available, instructions, skills: discovery.skills, mode };
+      const { tools, system, definitions } = this.requestShape(native, taskListOn);
       const steps = new StepCount(maxToolSteps);
       const setup: CallSetup = {
         turn,
@@ -1089,10 +1114,6 @@ export class ChatController {
         scriptEnv,
         blocked: this.scriptBlocked(mode),
       };
-      // [!]: Read once per send, like the tools: a native provider's requests carry them as `tools` (ADR 0009).
-      const native = provider.nativeToolCalls === true;
-      this.promptParts = { tools, instructions, skills: discovery.skills, mode };
-      const { system, definitions } = this.requestShape(native);
       this.instructionFiles = instructions;
       // [>]: The display counts the instruction files and skills now, not at the first reply delta.
       this.emit();
@@ -1103,7 +1124,9 @@ export class ChatController {
       for (;;) {
         // [!]: Read at each request, never once per turn: a reply that taught a lower ratio sizes the next request.
         const ratio = this.providerSupport.ratio(provider, model);
-        const { messages } = this.requestMessages(conversation, { system, contextSize, ratio, tools: definitions });
+        const taskList = taskListOn ? sentTaskList(conversation.entries) : undefined;
+        const budget = { system, contextSize, ratio, tools: definitions, taskList };
+        const { messages } = this.requestMessages(conversation, budget);
         // [>]: Never a provider error: no request goes. The reply that would have carried it ends halted.
         if (fillsContext(estimateTokens(messages, ratio, definitions), contextSize)) {
           if (!autoCompact || compacted) return settle("halted", "contextFull");
@@ -1550,6 +1573,7 @@ export class ChatController {
       settle: (status, haltReason) => {
         run.reply.status = status;
         this.state.callRunning = false;
+        this.turnTaskListOn = undefined;
         if (haltReason !== undefined) run.reply.haltReason = haltReason;
         this.emit();
         void this.save(conversation);
@@ -1741,6 +1765,30 @@ export class ChatController {
         console.error("broke-code: could not decide whether Code Mode is on; it is off for this send", error);
         return undefined;
       });
+  }
+
+  /** Whether the task list is on now; a port that throws despite its contract turns it off, logged. */
+  private readTaskList(): boolean {
+    try {
+      return this.taskList();
+    } catch (error) {
+      console.error("broke-code: could not read the task list setting; it is off", error);
+      return false;
+    }
+  }
+
+  /** Whether the display counts and shows the task list: as the turn in flight sends it, else as the setting is now. */
+  private taskListShown(): boolean {
+    return this.turnTaskListOn ?? this.taskListOn;
+  }
+
+  /**
+   * The task list setting changed: refresh the panel's list and usage. A turn in flight, and the panel with it, keeps
+   * what its send read until it ends.
+   */
+  taskListChanged(): void {
+    this.taskListOn = this.readTaskList();
+    this.emit();
   }
 
   /** Run `call`. A runner that rejects despite its contract gives an `error` result, logged. */
@@ -2212,16 +2260,18 @@ export class ChatController {
   }
 
   /**
-   * The system prompt and, for a native provider, the `tools` of a request built from `promptParts` (ADR 0009);
-   * composed again only when the parts or the protocol changed.
+   * The tools, the system prompt and, for a native provider, the `tools` field of a request built from `promptParts`
+   * (ADR 0009), as the task list is on or off; composed again only when one of these changed.
    */
-  private requestShape(native: boolean): RequestShape {
+  private requestShape(native: boolean, taskListOn: boolean): RequestShape {
     const kept = this.shape;
-    if (kept && kept.parts === this.promptParts && kept.native === native) return kept;
-    const { tools, instructions, skills, mode } = this.promptParts;
+    if (kept && kept.parts === this.promptParts && kept.native === native && kept.taskListOn === taskListOn)
+      return kept;
+    const { instructions, skills, mode } = this.promptParts;
+    const tools = withTaskList(this.promptParts.tools, taskListOn);
     const system = composeSystemPrompt(tools, instructions, skills, mode, native);
     const definitions = native ? toolDefinitions(tools) : undefined;
-    this.shape = { system, definitions, parts: this.promptParts, native };
+    this.shape = { tools, system, definitions, parts: this.promptParts, native, taskListOn };
     return this.shape;
   }
 
@@ -2268,8 +2318,10 @@ export class ChatController {
   private contextUsage(provider: Provider | undefined, model: string | undefined): ContextUsage {
     const context = contextOf(this.limits, model);
     const ratio = this.ratioOf(provider, model);
-    const { system, definitions } = this.requestShape(provider?.nativeToolCalls === true);
-    const budget = { system, contextSize: context.size, ratio, tools: definitions };
+    const taskListOn = this.taskListShown();
+    const { system, definitions } = this.requestShape(provider?.nativeToolCalls === true, taskListOn);
+    const taskList = taskListOn ? sentTaskList(this.conversation.entries) : undefined;
+    const budget = { system, contextSize: context.size, ratio, tools: definitions, taskList };
     const { messages, leftOut } = this.requestMessages(this.conversation, budget);
     const used = estimateTokens(messages, ratio, definitions);
     const full = fillsContext(used, context.size) ? this.fullContextOutcome(context.size, ratio) : undefined;
@@ -2292,6 +2344,7 @@ export class ChatController {
   private emit(): void {
     const script = this.script;
     this.state.scriptSteps = script?.conversation === this.conversation ? [...script.steps] : undefined;
+    this.state.taskList = this.taskListShown() ? currentTaskList(this.conversation.entries) : undefined;
     this.state.context = this.contextUsage(this.currentProvider(), this.state.model);
     this.state.undo = this.undoState();
     this.state.changedFiles = this.changedRows().map(({ realPath: _, ...row }) => row);
@@ -2340,6 +2393,21 @@ function turnEnd(reply: ChatEntry & { role: "assistant" }): TurnEnd | undefined 
   }
 }
 
+/**
+ * `tools`, which hold `update_tasks`, as a request offers them: without it while the task list is off; while it is on,
+ * `run_script` says that a script cannot call it.
+ */
+function withTaskList(tools: readonly ToolSpec[], on: boolean): readonly ToolSpec[] {
+  if (!on) return tools.filter((tool) => tool !== UPDATE_TASKS_TOOL);
+  return tools.map((tool) => (tool === RUN_SCRIPT_TOOL ? RUN_SCRIPT_TOOL_WITH_TASKS : tool));
+}
+
+/** The current task list of `entries` as a request ends with it; `undefined` without one. */
+function sentTaskList(entries: readonly ChatEntry[]): string | undefined {
+  const tasks = currentTaskList(entries);
+  return tasks && taskListText(tasks);
+}
+
 function waitingReply(): ChatEntry & { role: "assistant" } {
   return { role: "assistant", reasoning: "", content: "", status: "waiting" };
 }
@@ -2367,7 +2435,10 @@ function loadedSkillRoots(entries: readonly ChatEntry[], discovered: readonly Sk
  */
 type StreamedTools = { body: readonly ToolSpec[] } | { native: readonly ToolDefinition[] };
 
-/** What a turn composes its requests' prompt from: the tools it offers, the instruction files, the skills, the mode. */
+/**
+ * What a turn composes its requests' prompt from: its tools before `withTaskList`, the instruction files, the skills,
+ * the mode.
+ */
 type PromptParts = {
   tools: readonly ToolSpec[];
   instructions: readonly InstructionFile[];
@@ -2375,8 +2446,8 @@ type PromptParts = {
   mode: Mode | undefined;
 };
 
-/** A request's system prompt, and its `tools` when native. */
-type RequestShape = { system: string; definitions: readonly ToolDefinition[] | undefined };
+/** The tools a request offers, its system prompt, and its `tools` field when native. */
+type RequestShape = { tools: readonly ToolSpec[]; system: string; definitions: readonly ToolDefinition[] | undefined };
 
 /**
  * What a turn does with a reply: `none`, its final answer; `call`, the call to run, its block at `start`-`end` of the

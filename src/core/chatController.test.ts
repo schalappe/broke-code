@@ -8826,3 +8826,370 @@ describe("ChatController with Code Mode off", () => {
     expect(warned[0]).toContain("/nonexistent/runtime");
   });
 });
+
+describe("ChatController task list", () => {
+  let count = 0;
+  type SentCall = { function: { name: string; arguments: string } };
+  type Sent = {
+    messages: { role: string; content: string; tool_calls?: SentCall[] }[];
+    tools?: { function: { name: string } }[];
+  };
+  const tasksCall = (tasks: string) => `<update_tasks>\n<tasks>\n${tasks}\n</tasks>\n</update_tasks>`;
+  const nativeTasks = (id: string, tasks: string) => ({
+    content: "",
+    toolCalls: [{ id, name: "update_tasks", arguments: JSON.stringify({ tasks }) }],
+  });
+  const LEAD = "Your task list, to keep up to date with update_tasks:";
+  const OPEN = "[x] read\n[>] fix\n[ ] test";
+  const OPEN_TASKS = [
+    { text: "read", state: "done" as const },
+    { text: "fix", state: "current" as const },
+    { text: "test", state: "open" as const },
+  ];
+
+  /** Controller over the real tool runner, its provider answering with `script`; `taskList` absent: a build without it. */
+  async function taskTurn(
+    script: ScriptedReply[],
+    options: {
+      taskList?: () => boolean;
+      native?: boolean;
+      files?: MemoryFiles;
+      workspaceState?: ChoiceStore;
+      limits?: LimitsSource;
+      codeMode?: CodeModePort;
+    } = {},
+  ) {
+    const prefix = `tasks-${count++}`;
+    scripts.set(prefix, [...script]);
+    const { native, files = memoryFiles(), workspaceState = memoryStore(), ...ports } = options;
+    const states: ChatState[] = [];
+    const controller = new ChatController({
+      apiKeys: { get: async () => undefined },
+      workspaceState,
+      publish: (state) => states.push(structuredClone(state)),
+      mentions: noMentions,
+      store: new ConversationStore(files),
+      providerSupport: new ProviderSupport(),
+      tools: workspaceToolRunner(
+        () => [{ name: "ws", path: tmpdir() }],
+        { ripgrepCandidates: [] },
+        (roots) => fileApplier(roots),
+      ),
+      instructions: { read: async () => [] },
+      skills: noSkills,
+      ...ports,
+    });
+    const state = () => controller.snapshot;
+    const baseUrl = `http://localhost:${server.port}/${prefix}/v1`;
+    controller.setProviders({
+      providers: [{ name: "Agent", baseUrl, ...(native ? { nativeToolCalls: true as const } : {}) }],
+      skipped: [],
+    });
+    await until(state, (s) => s.model === "m");
+    return { controller, state, states, files, workspaceState, sent: () => (requests.get(prefix) ?? []) as Sent[] };
+  }
+  const on = () => true;
+  const last = (body: Sent | undefined) => body?.messages.at(-1);
+
+  test("a body request ends with the list, joined to the last user message, and no earlier message holds it", async () => {
+    const answer = tasksCall(OPEN);
+    const { controller, state, sent } = await taskTurn(
+      [{ content: answer }, { content: "Stuck." }, { content: "Ok." }],
+      {
+        taskList: on,
+      },
+    );
+    await controller.send("fix the parser");
+    await controller.send("go on");
+
+    const result = `<tool_result tool="update_tasks" status="ok">\nTask list updated: 1 of 3 done.\n</tool_result>`;
+    expect(sent()[0]!.messages[0]!.content).toContain("## update_tasks");
+    expect(sent()[0]!.messages[0]!.content).toContain("- For a task of three or more steps, call update_tasks");
+    expect(sent()[0]!.messages.slice(1)).toEqual([{ role: "user", content: "fix the parser" }]);
+    expect(sent()[1]!.messages.slice(1)).toEqual([
+      { role: "user", content: "fix the parser" },
+      { role: "assistant", content: answer },
+      { role: "user", content: `${result}\n\n${LEAD}\n${OPEN}` },
+    ]);
+    // [>]: The history before the last message is the one a provider cached, with no list left in it.
+    expect(sent()[2]!.messages.slice(1)).toEqual([
+      { role: "user", content: "fix the parser" },
+      { role: "assistant", content: answer },
+      { role: "user", content: result },
+      { role: "assistant", content: "Stuck." },
+      { role: "user", content: `go on\n\n${LEAD}\n${OPEN}` },
+    ]);
+    expect(JSON.stringify(state().entries)).not.toContain(LEAD);
+    expect(state().taskList).toEqual(OPEN_TASKS);
+  });
+
+  test("a native request that ends with a tool message holds the list in it, and adds no message", async () => {
+    const { controller, sent } = await taskTurn([nativeTasks("t1", OPEN), { content: "Stuck." }, { content: "Ok." }], {
+      taskList: on,
+      native: true,
+    });
+    await controller.send("fix the parser");
+    await controller.send("go on");
+
+    expect(sent()[0]!.tools!.map((tool) => tool.function.name)).toContain("update_tasks");
+    expect(sent()[1]!.messages.map((message) => message.role)).toEqual(["system", "user", "assistant", "tool"]);
+    expect(last(sent()[1])).toEqual({
+      role: "tool",
+      tool_call_id: "t1",
+      content: `Task list updated: 1 of 3 done.\n\n${LEAD}\n${OPEN}`,
+    } as never);
+    expect(sent()[2]!.messages[3]!.content).toBe("Task list updated: 1 of 3 done.");
+    expect(last(sent()[2])).toEqual({ role: "user", content: `go on\n\n${LEAD}\n${OPEN}` });
+  });
+
+  test("a finished list goes until its turn ends, then neither the requests nor the panel hold it", async () => {
+    const { controller, state, states, sent } = await taskTurn(
+      [{ content: tasksCall("[x] read") }, { content: "Done." }, { content: "Hi." }],
+      { taskList: on },
+    );
+    await controller.send("read it");
+    expect(last(sent()[1])!.content).toEndWith(`${LEAD}\n[x] read`);
+    expect(states.some((shown) => shown.taskList?.[0]?.state === "done")).toBe(true);
+    expect(state().taskList).toBeUndefined();
+    await controller.send("hello");
+    expect(last(sent()[2])).toEqual({ role: "user", content: "hello" });
+  });
+
+  test("a refused list changes nothing: the one before it still goes", async () => {
+    const { controller, state, sent } = await taskTurn(
+      [{ content: tasksCall(OPEN) }, { content: tasksCall("[>] a\n[>] b") }, { content: "Ok." }],
+      { taskList: on },
+    );
+    await controller.send("fix");
+    expect(last(sent()[2])!.content).toContain("update_tasks: 2 tasks are marked [>].");
+    expect(last(sent()[2])!.content).toEndWith(`${LEAD}\n${OPEN}`);
+    expect(state().taskList).toEqual(OPEN_TASKS);
+  });
+
+  test("the list survives /compact, whose own request does not hold it, then a reload", async () => {
+    const first = await taskTurn(
+      [{ content: tasksCall(OPEN) }, { content: "Stuck." }, { content: "The summary." }, { content: "Ok." }],
+      { taskList: on },
+    );
+    // [>]: The window's first load, which makes this conversation the one to reopen.
+    await first.controller.restore();
+    await first.controller.send("fix the parser");
+    await first.controller.compact();
+    expect(last(first.sent()[2])!.content).toEndWith(SUMMARY_REQUEST);
+    expect(JSON.stringify(first.sent()[2])).not.toContain(LEAD);
+    await first.controller.send("go on");
+    expect(first.sent()[3]!.messages.slice(1)).toEqual([
+      {
+        role: "user",
+        content: `Summary of the conversation so far:\n\nThe summary.\n\ngo on\n\n${LEAD}\n${OPEN}`,
+      },
+    ]);
+    const id = first.state().conversationId;
+    const savedReplies = () => JSON.parse(first.files.files.get(`${id}.json`)!).entries as ChatEntry[];
+    for (let waited = 0; contentOf(savedReplies().at(-1)) !== "Ok."; waited += 5) {
+      if (waited > 2000) throw new Error("the conversation was not saved");
+      await Bun.sleep(5);
+    }
+
+    const { files, workspaceState } = first;
+    const second = await taskTurn([{ content: "Ok." }], { taskList: on, files, workspaceState });
+    await second.controller.restore();
+    expect(second.state().conversationId).toBe(id);
+    expect(second.state().taskList).toEqual(OPEN_TASKS);
+    await second.controller.send("and now?");
+    expect(last(second.sent()[0])!.content).toEndWith(`and now?\n\n${LEAD}\n${OPEN}`);
+
+    // [>]: The setting off: a conversation that holds a list sends and shows none.
+    const third = await taskTurn([{ content: "Ok." }], { files, workspaceState });
+    await third.controller.restore();
+    expect(third.state().conversationId).toBe(id);
+    expect(third.state().taskList).toBeUndefined();
+    await third.controller.send("and now?");
+    expect(JSON.stringify(third.sent()[0])).not.toContain(LEAD);
+  });
+
+  test("the list counts in the usage shown and in the context check", async () => {
+    const long = Array.from({ length: 20 }, (_, index) => `[ ] ${index} ${"a".repeat(190)}`).join("\n");
+    const script = [{ content: tasksCall(long) }, { content: "Ok." }];
+    const roomy = await taskTurn(script, { taskList: on });
+    await roomy.controller.send("fix");
+    const withList = roomy.state().context.used;
+    const setting = { value: true };
+    const measured = await taskTurn(script, { taskList: () => setting.value });
+    await measured.controller.send("fix");
+    expect(measured.state().context.used).toBe(withList);
+    setting.value = false;
+    measured.controller.taskListChanged();
+    expect(measured.state().taskList).toBeUndefined();
+    // [>]: At 4 characters per token, about 1,000 tokens of list, plus the tool and its rule.
+    const listTokens = withList - measured.state().context.used;
+    expect(listTokens).toBeGreaterThan(900);
+
+    // [!]: A size the second request fits without the list, and not with it.
+    const sentTokens = estimateTokens(roomy.sent()[1]!.messages, 4);
+    const size = Math.ceil(((sentTokens - listTokens / 2) * 8) / 7);
+    const tight = await taskTurn(script, { taskList: on, limits: fixedLimits({ sizes: { m: size } }) });
+    await tight.controller.send("fix");
+    expect(tight.sent()).toHaveLength(1);
+    expect(tight.state().entries.at(-1)).toMatchObject({ status: "halted", haltReason: "contextFull" });
+  });
+
+  test("the setting is read once per send: a change during the turn reaches the next one", async () => {
+    let reads = 0;
+    let value = true;
+    const { controller, sent } = await taskTurn(
+      [{ content: tasksCall(OPEN) }, { content: "Ok." }, { content: "Ok." }],
+      {
+        taskList: () => {
+          reads++;
+          const read = value;
+          value = false;
+          return read;
+        },
+      },
+    );
+    value = true;
+    const before = reads;
+    await controller.send("fix");
+    expect(reads - before).toBe(1);
+    expect(last(sent()[1])!.content).toEndWith(`${LEAD}\n${OPEN}`);
+    await controller.send("go on");
+    expect(JSON.stringify(sent()[2]!.messages[0])).not.toContain("update_tasks");
+    expect(last(sent()[2])!.content).toBe("go on");
+  });
+
+  test("between turns the usage follows the setting, tool and rule included, before the first send too", async () => {
+    for (const native of [false, true]) {
+      const call = native ? nativeTasks("t1", OPEN) : { content: tasksCall(OPEN) };
+      const setting = { value: true };
+      const { controller, state, sent } = await taskTurn([call, { content: "Stuck." }, { content: "Ok." }], {
+        taskList: () => setting.value,
+        native,
+      });
+      /** Tokens of request `index` without its new user message: what the display counted just before that send. */
+      const sizeBefore = (index: number) => {
+        const { messages, tools } = sent()[index]!;
+        const counted = messages.slice(0, -1).map(({ content, tool_calls }) => ({
+          content,
+          ...(tool_calls ? { toolCall: tool_calls[0]!.function } : {}),
+        }));
+        return estimateTokens(counted, 4, tools);
+      };
+      const change = (value: boolean) => {
+        setting.value = value;
+        controller.taskListChanged();
+      };
+      const beforeFirst = state().context.used;
+      await controller.send("fix");
+      const withList = state().context.used;
+      change(false);
+      const off = state().context.used;
+      change(true);
+      expect(state().context.used).toBe(withList);
+      change(false);
+      await controller.send("go on");
+      expect(JSON.stringify([sent()[2]!.messages[0], sent()[2]!.tools])).not.toContain("update_tasks");
+      expect(off).toBe(sizeBefore(2));
+      expect(beforeFirst).toBe(sizeBefore(0));
+    }
+  });
+
+  test("the setting turned off during a turn: the panel keeps the turn's list and usage until it ends", async () => {
+    const setting = { value: true };
+    const { controller, state, sent } = await taskTurn(
+      [{ content: tasksCall(OPEN) }, { content: "Stuck." }, { content: "Ok." }],
+      { taskList: () => setting.value },
+    );
+    await controller.send("fix");
+    const turn = controller.send("go on");
+    const inFlight = state().context.used;
+    setting.value = false;
+    controller.taskListChanged();
+    expect(state().entries.at(-1)).toMatchObject({ status: "waiting" });
+    expect(state().context.used).toBe(inFlight);
+    expect(state().taskList).toEqual(OPEN_TASKS);
+    await turn;
+    expect(last(sent()[2])!.content).toEndWith(OPEN);
+    expect(state().context.used).toBeLessThan(inFlight);
+    expect(state().taskList).toBeUndefined();
+  });
+
+  test("off, throwing, or absent, every request is byte for byte the one of a build without the task list", async () => {
+    const logged = spyOn(console, "error").mockImplementation(() => {});
+    const bodyCall = { content: "<read_file>\n<path>missing.txt</path>\n</read_file>" };
+    const nativeCall = {
+      content: "",
+      toolCalls: [{ id: "r1", name: "read_file", arguments: JSON.stringify({ path: "missing.txt" }) }],
+    };
+    const throwing = () => {
+      throw new Error("no configuration");
+    };
+    try {
+      for (const native of [false, true]) {
+        const bodies: string[] = [];
+        for (const taskList of [undefined, () => false, throwing]) {
+          const script = [native ? nativeCall : bodyCall, { content: "Done." }];
+          const { controller, sent } = await taskTurn(script, { native, ...(taskList ? { taskList } : {}) });
+          await controller.send("read it");
+          expect(sent()).toHaveLength(2);
+          expect(last(sent()[1])!.role).toBe(native ? "tool" : "user");
+          bodies.push(JSON.stringify(sent()));
+        }
+        expect(bodies[0]).not.toContain("update_tasks");
+        expect(bodies[1]).toBe(bodies[0]!);
+        expect(bodies[2]).toBe(bodies[0]!);
+      }
+    } finally {
+      logged.mockRestore();
+    }
+  });
+
+  test("Plan offers update_tasks too", async () => {
+    const { controller, state, sent } = await taskTurn([{ content: tasksCall(OPEN) }, { content: "Ok." }], {
+      taskList: on,
+    });
+    await controller.setMode("plan");
+    await controller.send("fix");
+    expect(sent()[0]!.messages[0]!.content).toContain("# Plan mode");
+    expect(state().entries[2]).toMatchObject({ name: "update_tasks", status: "ok" });
+  });
+
+  test("run_script's description rules update_tasks out only while the task list is on", async () => {
+    const codeMode: CodeModePort = {
+      scriptEnv: async () => ({ runtime: [realpathSync(process.execPath)], environment: {}, readable: [] }),
+    };
+    for (const native of [false, true]) {
+      for (const [on, excluded] of [
+        [true, "run_script, load_skill, ask_user, and update_tasks"],
+        [false, "run_script, load_skill, and ask_user"],
+      ] as const) {
+        const { controller, sent } = await taskTurn([{ content: "Ok." }], { taskList: () => on, native, codeMode });
+        await controller.send("fix");
+        expect(JSON.stringify(sent()[0])).toContain(`each tool listed here except ${excluded} is an async function`);
+      }
+    }
+  });
+
+  test("a script cannot call update_tasks", async () => {
+    const code = 'await update_tasks({ tasks: "[ ] a" });';
+    const { controller, state, sent } = await taskTurn(
+      [{ content: `<run_script>\n<code>\n${code}\n</code>\n</run_script>` }, { content: "Ok." }],
+      {
+        taskList: on,
+        codeMode: {
+          scriptEnv: async () => ({ runtime: [realpathSync(process.execPath)], environment: {}, readable: [] }),
+        },
+      },
+    );
+    await controller.send("fix");
+    // [>]: run_script stays the last tool.
+    const system = sent()[0]!.messages[0]!.content;
+    expect(system.indexOf("## run_script")).toBeGreaterThan(system.indexOf("## update_tasks"));
+    expect(state().entries[2]).toMatchObject({
+      name: "run_script",
+      status: "error",
+      text: expect.stringContaining("update_tasks"),
+    });
+    expect(state().taskList).toBeUndefined();
+  });
+});

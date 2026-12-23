@@ -1,6 +1,6 @@
 # Harness
 
-This file specifies the agent loop: the body tool calls, the tools, the approvals, the history sent to the model, Code Mode, and the context budget. ADR 0001, 0002, 0003, 0005, 0008, and 0009 in `docs/adr/` record the decisions behind it.
+This file specifies the agent loop: the body tool calls, the tools, the approvals, the history sent to the model, Code Mode, the task list, and the context budget. ADR 0001, 0002, 0003, 0005, 0008, 0009, and 0010 in `docs/adr/` record the decisions behind it.
 
 ## Body tool calls
 
@@ -586,11 +586,12 @@ what the script prints or returns goes back to the model. It is an experimental 
   runtime: the `run_script` call gets its script environment and inner calls only in a send that offered it, and the
   tool runner itself never lists `run_script`. `run_script` comes last among the tools.
 - The tool. `run_script(code)`, its description unchanged from the eval's last iteration and no rule in the Rules
-  list (`docs/eval.md`). `code` is a multi-line argument, or the call's whole content when it does not start with
+  list (`docs/eval.md`); a send that also offers `update_tasks` adds it to the tools the description says a script
+  cannot call. `code` is a multi-line argument, or the call's whole content when it does not start with
   `<code>` (the bare form, ADR 0001, 2026-11-21). The malformed-call message shows the `<code>` form, which the parser
   accepts. The code is the body of an async function: `await` and `return` work at the top level. Its globals are the
   tool functions and `console.log` (and `console.error`, the same stream); no `require`, `process`, `fetch`, or timers.
-- The script API. Each tool the send offers but `run_script`, `load_skill`, and `ask_user` is an async function of the
+- The script API. Each tool the send offers but those named at the end of this section is an async function of the
   same name taking one object of its arguments (each value converted with `String()`, an `undefined` one dropped). The
   host checks each call before anything runs: a tool the script may call, one object of text values, no unknown
   argument, every required one given; a refused call throws in the script. A call resolves with the result text when
@@ -705,7 +706,33 @@ what the script prints or returns goes back to the model. It is an experimental 
   `undone`, never the `run_script` step. The Retry and Edit warning, "Changed files", and the hint about commands count
   inner steps as steps of the turn. Undo's lifetime is the same as for direct calls: memory only, lost at a reload,
   which restores the step rows and their saved `undone` marks.
-- Not callable from a script: `run_script` (a script never starts another), `load_skill`, and `ask_user`.
+- Not callable from a script: `run_script` (a script never starts another), `load_skill`, `ask_user`, and
+  `update_tasks`.
+
+## Task list
+
+The task list (ADR 0010) lets the model keep the steps of a long task in front of it. It is an experimental user
+setting, off by default, and lives in `taskList.ts`.
+
+- The setting. `brokeCode.taskList`: boolean, default `false`, `application` scope, tagged experimental, read from the
+  user value only (`taskListSetting`), once per send (`ChatPorts.taskList`). Off, or any value that is not `true`:
+  `update_tasks` is not offered, no list is sent or shown, and every request is byte for byte the one without the
+  feature. A change of the setting refreshes the panel at once (`taskListChanged`); a turn in flight keeps what its send
+  read, and the panel's list and usage with it until the turn ends. Between turns, and before the first send, the usage
+  display counts the tool, its rule, and the list only while the setting is on.
+- The tool. `update_tasks(tasks)`, offered in every mode, after the other tools and before `run_script`. `tasks` is the
+  whole list, one task per line: `[ ] text` (to do), `[>] text` (in progress), `[x] text` (done); blank lines are dropped.
+  It replaces the list, asks nothing, and changes no file. The result is `Task list updated: <done> of <total> done.` An
+  `error` says how to fix the call and leaves the list as it was: an empty list, a line without a marker and a text,
+  more than 20 tasks, a task over 200 characters, more than one `[>]`. A call is a tool step like any other.
+- The current list (`currentTaskList`): that of the latest `ok` `update_tasks` step of the whole conversation, whatever a
+  summary replaced, so it survives `/compact`, automatic compaction, and a reload. Derived from the entries, never
+  stored. A finished list, every task done, is current only until the turn that finished it ends.
+- Each request of an agent turn ends with the current list: `Your task list, to keep up to date with update_tasks:`, then
+  its lines, after a blank line at the end of the last user message. A native request that ends with a `tool` message
+  has it at the end of that message, so no message is added. It is never stored and never in an earlier message, so the
+  provider's prompt cache keeps its prefix. It counts in the size estimate, the left-out results, and the context check.
+  The summary request does not hold it.
 
 ## Notifications
 
@@ -819,7 +846,8 @@ what the script prints or returns goes back to the model. It is an experimental 
   cannot land during a turn (the selector is disabled and `setMode` ignored while a reply is in flight), and the
   usage display follows it at the next send, which composes the prompt of the new mode. The display counts the
   system prompt the last send composed, in any conversation shown, since instruction files and skills are the
-  workspace's; before the first send of the session, the one without instruction files or skills. It updates once a send has composed it, before the
+  workspace's; before the first send of the session, the one without instruction files or skills. Only the task list's part
+  follows its setting between turns (Task list, above). It updates once a send has composed it, before the
   request goes.
   Leaving results out is a deterministic cut, with no model call; a summary is asked for with `/compact` (below), or,
   with `brokeCode.autoCompact` on, by the turn itself (below).
@@ -912,6 +940,9 @@ what the script prints or returns goes back to the model. It is an experimental 
   distinct ones match it, such as two functions defined with the same name in two files, call `ask_user` to ask which
   before any write instead of changing them all or picking one; otherwise do not ask. Its wording was chosen on the
   eval's `ask` scenario (`docs/eval.md`). Without the tool, the rule is absent and the prompt is the one before #142.
+- When `update_tasks` is offered (Task list, above), its rule follows too: for a task of three or more steps, write the
+  whole list before the first step, then update it as each step ends; skip it for a simple request. Its wording is not
+  measured: no eval was run with it (`docs/eval.md`).
 - In a Plan turn, `offeredTools` also leaves out `write_file`, `edit_file`, and `run_command`, so their rules drop with
   them, and `composeSystemPrompt(tools, instructions, skills, mode)` replaces the role sentence with one saying the
   agent reads files, followed by a "Plan mode" paragraph: read what it needs, answer with a plan of the changes, file

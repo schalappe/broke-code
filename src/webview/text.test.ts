@@ -290,6 +290,12 @@ describe("describeFold", () => {
     expect(rowOf(ask, ask)).toBe("2 steps");
   });
 
+  test("counts an update_tasks step among the other steps, and its row shows no argument", () => {
+    const update = step("update_tasks", { tasks: "[>] a\n[ ] b" }, { text: "Task list updated: 0 of 2 done." });
+    expect(rowOf(read("a.ts"), update)).toBe("Read 1 file, 1 other step");
+    expect(mainArgument("update_tasks", { tasks: "[>] a\n[ ] b" })).toBeUndefined();
+  });
+
   test("words each kind in the singular and the plural", () => {
     const rows: [StepKind | "other", string, string][] = [
       ["read", "Read 1 file", "Read 2 files"],

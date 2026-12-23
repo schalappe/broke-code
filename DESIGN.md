@@ -269,6 +269,15 @@ shows only once the host has applied it, and a failed write leaves it as it was,
 pickers, and while a mode change is being written, when Send is disabled too (Enter sends nothing). The reasoning
 effort picker follows it, drawn the same way: both set the next turn, so the header keeps its line for the model.
 
+### Task list
+
+Above the message box, outside its field, before the context's notice: one block (`.task-list`) on `--bc-fill` with
+`--bc-edge`, radius 6px, one size down, only while there is a current list. Closed, one row: the task in progress, else
+the next one to do, cut to one line with an ellipsis (its tooltip holds it whole), then "2/5 tasks done" in dim text, then
+the chevron. Opened, a 1px rule, then every task in order, wrapped, its state in words at the right ("to do", "in
+progress", "done"): the task in progress is in weight 600 and a done one is dim, never the only cue. Past 20% of the
+panel's height the tasks scroll in their own box.
+
 ### Queued messages
 
 Under the message box, outside its field: one row per queued message, in order, on `--bc-fill` with `--bc-edge`,
@@ -503,6 +512,9 @@ opacity over `--bc-fast`. Under `prefers-reduced-motion: reduce`, and when VS Co
 - With a question open, Shift+Tab from the message box reaches Answer (unless the blank field disables it), then the
   answer field, then the options from last to first: the options come first in the DOM, then the field, then Answer,
   and nothing focusable may be added between them and the message box. A webview test pins this order, with a queue.
+- The task list sits between the conversation and the message box, so while an approval or a question is open it leaves
+  the tab order (`tabindex="-1"`): Shift+Tab still reaches the request first, and the pointer still opens the list. A
+  webview test pins it.
 - The `@` and `/` menus keep the focus in the message box (`aria-activedescendant`); the highlighted row is the
   visible focus there, so it must differ from its neighbours in every theme.
 - The message box takes the focus back when a reply ends, unless History is open: the focus then stays where the user

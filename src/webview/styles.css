@@ -1483,7 +1483,8 @@ button.changed-file:focus-visible {
 
 .reasoning summary,
 summary.step-row,
-.turn-fold > summary {
+.turn-fold > summary,
+.task-row {
   border-radius: var(--bc-radius-sm);
   cursor: pointer;
   list-style: none;
@@ -1491,7 +1492,8 @@ summary.step-row,
 
 .reasoning summary::-webkit-details-marker,
 summary.step-row::-webkit-details-marker,
-.turn-fold > summary::-webkit-details-marker {
+.turn-fold > summary::-webkit-details-marker,
+.task-row::-webkit-details-marker {
   display: none;
 }
 
@@ -1505,7 +1507,8 @@ summary.step-row::-webkit-details-marker,
 /* The mark of a row that opens: a chevron drawn from two borders at the end of the row, turned down once open. */
 .reasoning summary::after,
 summary.step-row::after,
-.turn-fold > summary::after {
+.turn-fold > summary::after,
+.task-row::after {
   content: "";
   flex: none;
   align-self: center;
@@ -1539,7 +1542,8 @@ summary.step-row::after {
 
 .reasoning[open] > summary::after,
 .step[open] > summary.step-row::after,
-.turn-fold[open] > summary::after {
+.turn-fold[open] > summary::after,
+.task-list[open] > .task-row::after {
   transform: translateY(calc(-1 * var(--bc-space-1))) rotate(45deg);
 }
 
@@ -2003,6 +2007,63 @@ p.question-text code {
 
 .decision button:focus-visible {
   outline-color: var(--bc-bg);
+}
+
+/* ---------- Task list ---------- */
+
+/* Over the message box: one filled row, the task in progress cut to one line, then the count and the chevron. Opened,
+   the tasks scroll in their own box, so a long list never takes the conversation's room. */
+.task-list {
+  background: var(--bc-fill);
+  border: 1px solid var(--bc-edge);
+  border-radius: var(--bc-radius);
+  font-size: var(--bc-fs-sm);
+}
+
+.task-row,
+.task-list li {
+  display: flex;
+  align-items: baseline;
+  gap: var(--bc-space-3);
+  padding: var(--bc-space-1) var(--bc-space-3);
+}
+
+.task-list ol {
+  max-height: 20vh;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  border-top: 1px solid var(--bc-line);
+  list-style: none;
+}
+
+.task-now {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.task-list li.current {
+  font-weight: 600;
+}
+
+.task-list li.done {
+  color: var(--bc-fg-dim);
+}
+
+.task-state {
+  flex: none;
+  color: var(--bc-fg-dim);
+  font-size: var(--bc-fs-xs);
+  font-variant-numeric: tabular-nums;
 }
 
 /* ---------- Composer ---------- */

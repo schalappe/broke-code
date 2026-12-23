@@ -82,6 +82,7 @@ import {
   stillReplacing,
 } from "./composer";
 import { moveHighlight, optionId, SuggestionMenu } from "./SuggestionMenu";
+import { TaskList } from "./TaskList";
 import {
   describeAnnouncement,
   describeContextTitle,
@@ -226,6 +227,13 @@ export function App({
             />
           </Announce.Provider>
         </QuoteTarget.Provider>
+      )}
+      {composerShown && state.taskList && (
+        <TaskList
+          key={`tasks ${state.conversationId}`}
+          tasks={state.taskList}
+          deciding={state.approval !== undefined || state.question !== undefined}
+        />
       )}
       {composerShown && state.model !== undefined && (
         <ContextNotice context={state.context} canAct={sendWouldAct(state)} />

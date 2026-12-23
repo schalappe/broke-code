@@ -54,11 +54,12 @@ provider that supports them (ADR 0001), so one contract covers the internal serv
   with the experimental setting `brokeCode.codeMode` on, `run_script`: Code Mode, one sandboxed JavaScript script that
   chains the other tools in one reply, each of its calls approved as a direct call (ADR 0008). Measured gain on
   grouped reads only, clear on `gemma4` and not on `qwen3.8`; `gemma4`'s `ask` scenario measured between 7/10 and
-  9/10 with it, against 9/10 without.
+  9/10 with it, against 9/10 without. With the experimental setting `brokeCode.taskList` on, `update_tasks`: the
+  agent's task list, shown in the panel and resent with each request of an agent turn (ADR 0010), not measured yet.
 - Four modes of one agent: Ask (each write waits for Accept or Reject, each command for Run), Auto-edit (writes are
   accepted at once), Full access (writes and commands at once, commands in a sandbox that keeps their writes in the
-  workspace, denied commands refused), Plan (the read tools and `ask_user` only, and `run_script` limited to them
-  with Code Mode on) (ADR 0002, ADR 0005).
+  workspace, denied commands refused), Plan (the read tools and `ask_user` only, `run_script` limited to them
+  with Code Mode on, and `update_tasks` with the task list on) (ADR 0002, ADR 0005).
 - The way back: "Undo changes" for a turn's writes, Retry, Continue, and Edit on the last turn.
 - Mentions (`@file`, `@folder`, `@problems`, `@diff`, `@selection`), slash commands (`/new`, `/model`, `/compact`,
   skills), queued messages, saved conversations per workspace with History.

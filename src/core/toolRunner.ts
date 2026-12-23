@@ -1,7 +1,7 @@
 /**
  * @module toolRunner
  * The tool runner of the read and write tools over the workspace, of `run_command`, of `load_skill`, of `ask_user`,
- * and of `run_script`, shared by the extension and the eval. They differ by the applier a write's planned change goes to: the
+ * of `update_tasks`, and of `run_script`, shared by the extension and the eval. They differ by the applier a write's planned change goes to: the
  * extension's asks the user first, the eval's writes at once; and by the command setup they pass. A command's approval
  * goes through the run context: the extension asks the user, the eval accepts at once.
  */
@@ -10,6 +10,7 @@ import type { ToolContext, ToolRunner } from "./chatController";
 import { type CommandEnv, RUN_COMMAND_TOOL, runCommandTool } from "./commands";
 import { RUN_SCRIPT_TOOL, runScript } from "./script";
 import { LOAD_SKILL_TOOL, loadSkill } from "./skills";
+import { UPDATE_TASKS_TOOL, updateTasks } from "./taskList";
 import { READ_TOOLS, type ReadToolEnv, runReadTool, stopped } from "./tools";
 import type { WorkspaceRoot } from "./workspaceFiles";
 import { type ChangeApplier, runWriteTool, WRITE_TOOLS } from "./writeTools";
@@ -24,7 +25,8 @@ import { type ChangeApplier, runWriteTool, WRITE_TOOLS } from "./writeTools";
  * run's `requestAnswer`; the extension turns it on, and so does the eval bench, except in its baseline run without
  * the tool. `run_script` is never in `tools`: the turn adds it when its send offers Code Mode (`ChatPorts.codeMode`),
  * and its call then runs under the run's `scriptEnv`, its script's calls through the run's `innerCalls`, which the
- * turn approves and records.
+ * turn approves and records. `update_tasks` is never in `tools` either: the turn adds it when its send offers the task
+ * list (`ChatPorts.taskList`).
  */
 export function workspaceToolRunner(
   roots: () => WorkspaceRoot[],
@@ -48,6 +50,7 @@ export function workspaceToolRunner(
         if (!inner || !scriptEnv) return { status: "error", text: "run_script: scripts cannot run in this call." };
         return runScript(call.args.code ?? "", inner, context.signal, scriptEnv);
       }
+      if (call.name === UPDATE_TASKS_TOOL.name) return updateTasks(call);
       if (offerAskUser && call.name === ASK_USER_TOOL.name) return askUser(call, context);
       if (call.name === LOAD_SKILL_TOOL.name) {
         if (context.signal.aborted) return stopped(call.name);

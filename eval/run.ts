@@ -1,8 +1,8 @@
 /**
  * @module run
  * One run of a scenario: the chat controller the extension runs, hosted through its ports with the read and
- * write tools, `run_command`, `load_skill`, `ask_user` (unless the target leaves it out), and `run_script` (only under
- * `--code-mode`) over a throwaway copy of the fixture under the system temporary directory, each write applied at once and recorded, each question answered at
+ * write tools, `run_command`, `load_skill`, `ask_user` (unless the target leaves it out), `run_script` (only under
+ * `--code-mode`), and `update_tasks` (only under `--task-list`) over a throwaway copy of the fixture under the system temporary directory, each write applied at once and recorded, each question answered at
  * once with the scenario's answer, each command approved at once (rejected in a scenario that says so) and run with
  * `/bin/sh` in the copy, inside the macOS sandbox with an allow-listed environment (`benchCommandEnv`: a reply may come
  * from a remote server, so a command gets none of the bench's variables, reads nothing under the user's home, and
@@ -93,7 +93,7 @@ export function benchCommandEnv(paths: BenchCommandPaths, benchEnv: NodeJS.Proce
  * Ollama). `maxToolSteps`: the turn's step limit, small so a looping model fails fast, unless the scenario sets its
  * own. `withoutAskUser`: `ask_user` is not offered, for the baseline that shows what the tool changes; absent, it is.
  * `codeMode`: `run_script` is offered, its scripts run by `benchScriptEnv`; absent, it is not, and the run is the one
- * before Code Mode. `native`: the provider uses native tool calls (ADR 0009); absent, body tool calls.
+ * before Code Mode. `taskList`: `update_tasks` is offered (ADR 0010); absent, it is not. `native`: the provider uses native tool calls (ADR 0009); absent, body tool calls.
  */
 export type RunTarget = {
   baseUrl: string;
@@ -102,6 +102,7 @@ export type RunTarget = {
   maxToolSteps: number;
   withoutAskUser?: true;
   codeMode?: true;
+  taskList?: true;
   native?: true;
 };
 
@@ -189,6 +190,7 @@ export async function playScenario(scenario: Scenario, target: RunTarget, tmpRoo
       providerSupport: new ProviderSupport(),
       // [>]: The bench probes its runtime once before any run (`benchScriptProblem`), so every send offers scripts.
       ...(scriptEnv ? { codeMode: { scriptEnv: async () => scriptEnv } } : {}),
+      taskList: () => target.taskList === true,
     });
 
     const provider = {

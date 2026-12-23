@@ -154,7 +154,8 @@ This file describes `bun run eval`: what it runs, its sandbox, its scenarios, it
   shows what the tool changes (its start line then says `ask_user not offered`); `--code-mode` offers `run_script` in
   every run (below; its start line then says `code mode (run_script offered)`); `--native` plays every run with native
   tool calls (ADR 0009): the requests carry `tools` and the replies' `tool_calls` are read (its start line then says
-  `native tool calls`), so the two protocols compare on the same scenarios; no native run is measured yet; `--dump <file>` appends each run's entries (tool steps with their call's arguments), verdict,
+  `native tool calls`), so the two protocols compare on the same scenarios; no native run is measured yet; `--task-list`
+  offers `update_tasks` in every run (below; its start line then says `task list (update_tasks offered)`); `--dump <file>` appends each run's entries (tool steps with their call's arguments), verdict,
   `planned` (each change handed to the applier, in call order: tool, path, `before` (`null` for a new file), `after`,
   and the applier's status), and `changes` (each entry that differs from the fixture after the run, with its text,
   `{ symlink }`, or `{ special }`, `null` when removed) as JSON Lines, to read the
@@ -185,6 +186,17 @@ This file describes `bun run eval`: what it runs, its sandbox, its scenarios, it
   8 min 52 s on `qwen3.8:27b` and 12 min 32 s on `gemma4`, and no run of the eight other scenarios called `ask_user`,
   so none needed a second run. `glm-latest` is not measured: renting a GPU for GLM is out of budget
   (maintainer decision, 2026-11-12), so no parser rule exists for its replies ending mid-call.
+
+## Task list (`--task-list`)
+
+The task list lets the model keep the steps of a long task, and each request of an agent turn ends with it (ADR 0010,
+`docs/spec/harness.md`). `bun run eval --task-list` offers the `update_tasks` tool in every run, as the extension does
+with its experimental setting `brokeCode.taskList` on. Without the flag, the system prompt, the tool list, and every
+request are those without the task list. The verdicts are the same with and without it.
+
+No run was made with `--task-list`, so nothing is known yet of its effect on the bench's models. The scenarios to
+compare first are `rename` and `gather`, the ones of many steps, whose limit of 30 steps also counts each update. The
+report's mean number of replies per run shows the cost.
 
 ## Code Mode (`--code-mode`)
 

@@ -20,11 +20,14 @@ import { truncateLines } from "./workspaceFiles";
 
 const TOOL = "run_script";
 
+/** The description, naming the tools a script cannot call: those of `NOT_CALLABLE` the send may offer. */
+const description = (notCallable: string) =>
+  `Run a JavaScript script that calls the other tools, and get back what it prints. It is useful when a task takes several related tool calls: one script makes them in one reply. In the script, each tool listed here except ${notCallable} is an async function of the same name that takes one object of its arguments, such as await read_file({ path: "src/a.ts" }). read_file returns the file's exact text, with no header and no fence. Every other tool returns its result text. A call throws an Error holding the result text when the tool fails or the user rejects it. Every call asks for approval as a direct call does. To change a passage, use edit_file; use write_file only to replace a whole file. A script cannot ask the user: when you need the user's choice, call ask_user directly, not in a script. The code is the body of an async function, so await and return work at the top level. Only the lines the script prints with console.log, then the value it returns, come back to you. The script has no require, no file system, no process, no fetch, and no timers: only the tool functions. It is stopped after 10 seconds without a tool call. Each call a script makes counts toward the turn's limit on tool calls, as a direct call does.`;
+
 /** The tool as the model sees it: for the system prompt and the body tool call parser. */
 export const RUN_SCRIPT_TOOL: ToolSpec = {
   name: TOOL,
-  description:
-    "Run a JavaScript script that calls the other tools, and get back what it prints. It is useful when a task takes several related tool calls: one script makes them in one reply. In the script, each tool listed here except run_script, load_skill, and ask_user is an async function of the same name that takes one object of its arguments, such as await read_file({ path: \"src/a.ts\" }). read_file returns the file's exact text, with no header and no fence. Every other tool returns its result text. A call throws an Error holding the result text when the tool fails or the user rejects it. Every call asks for approval as a direct call does. To change a passage, use edit_file; use write_file only to replace a whole file. A script cannot ask the user: when you need the user's choice, call ask_user directly, not in a script. The code is the body of an async function, so await and return work at the top level. Only the lines the script prints with console.log, then the value it returns, come back to you. The script has no require, no file system, no process, no fetch, and no timers: only the tool functions. It is stopped after 10 seconds without a tool call. Each call a script makes counts toward the turn's limit on tool calls, as a direct call does.",
+  description: description("run_script, load_skill, and ask_user"),
   args: [
     {
       name: "code",
@@ -34,6 +37,12 @@ export const RUN_SCRIPT_TOOL: ToolSpec = {
   ],
   // [>]: Models write the code straight inside the call (ADR 0001, 2026-11-21).
   bareArg: "code",
+};
+
+/** `RUN_SCRIPT_TOOL` in a send that also offers `update_tasks` (ADR 0010), which a script cannot call either. */
+export const RUN_SCRIPT_TOOL_WITH_TASKS: ToolSpec = {
+  ...RUN_SCRIPT_TOOL,
+  description: description("run_script, load_skill, ask_user, and update_tasks"),
 };
 
 /**
@@ -133,10 +142,10 @@ const MAX_STDERR_CHARS = 4096;
 /** Characters of the error a script stopped on that its result keeps, cut by the host (`doneResult`). */
 const MAX_ERROR_CHARS = 2000;
 /**
- * Tools a script never calls: itself, and those whose result must reach the model whole (a skill's instructions, the
- * user's answer).
+ * Tools a script never calls: itself, those whose result must reach the model whole (a skill's instructions, the
+ * user's answer), and the task list, which the model writes itself: the history reads it from the steps of its replies.
  */
-const NOT_CALLABLE: readonly string[] = [TOOL, "load_skill", "ask_user"];
+const NOT_CALLABLE: readonly string[] = [TOOL, "load_skill", "ask_user", "update_tasks"];
 
 /** The shell that sets the kernel limit, then replaces itself with `sandbox-exec`. */
 const SHELL = "/bin/sh";
