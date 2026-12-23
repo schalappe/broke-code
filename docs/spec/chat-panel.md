@@ -1,6 +1,6 @@
 # Chat panel behavior
 
-This file specifies what the chat panel does around a turn: the rate limit wait, folding, a script's rows, code block actions, Quote, the question block, queued messages, Retry, Continue, "Implement in ... mode", Edit, and the recall of earlier messages. `DESIGN.md` holds the look; `docs/spec/harness.md` holds the turn itself.
+This file specifies what the chat panel does around a turn: the rate limit wait, folding, a script's rows, code block actions, Quote, the question block, the task list, queued messages, Retry, Continue, "Implement in ... mode", Edit, and the recall of earlier messages. `DESIGN.md` holds the look; `docs/spec/harness.md` holds the turn itself.
 
 ## Rate limit wait
 
@@ -16,7 +16,7 @@ This file specifies what the chat panel does around a turn: the rate limit wait,
 
 - A turn runs from a user message to the entry before the next one or the next summary (`/compact`); it has ended unless it is the last turn and a
   reply is in flight. An ended turn keeps its last reply, and any tool step after it (a `stepLimit`, `malformedCalls`,
-  or `repeatedErrors`
+  `repeatedErrors`, or `repeatedReads`
   halt), in view, and folds every entry between its user message and that reply under one row when the fold holds at
   least 2 tool steps (`foldTurns`); any other turn renders as before, with no wrapper. The row is an uncontrolled
   `<details>`, closed when the turn ends, like the reasoning block, whose row says what the steps did (below). The turn in flight never folds, so a running step and
@@ -58,12 +58,26 @@ This file specifies what the chat panel does around a turn: the rate limit wait,
   on a visible entry under the row (maintainer decision, 2026-11-11). Known limit: a fold that leaves too little
   content under the view makes the browser lower the scroll position, moving the row down. It moves no focus.
 
+## The check command's row
+
+The check command (`docs/spec/harness.md`) runs on a turn's final answer and shows under it, as a call's row does:
+`check_command` with the whole command, "running…" while it runs (`ChatState.checkRunning`), then its step, "automatic,
+exit code 0, 3 lines". A step after the last reply stays in view when the turn folds, so a pass always shows; a failure
+the turn went on from folds among the failed steps.
+
+When the last check of an ended turn did not pass, the turn's last reply (`endingCheck`) ends with a line in the error
+color: "The check command still fails: it failed the last time it ran.", or, when nothing ran, "The check command did
+not run: " and the step's text. The line is derived from the entries, so it stays on that turn after later ones and in a
+conversation opened from History.
+
 ## A script's rows
 
 A reply whose call is `run_script` (Code Mode, `docs/spec/harness.md`) owns one tool group (`toolGroup`): the steps
 its script's calls made (`fromScript`), then its own step, the first tool step after them that a script did not make;
 live, the steps staged in `ChatState.scriptSteps`. Each entry renders once, inside the reply that owns it
-(`groupOwner`); a tool step no reply owns renders on its own, as before. In order, under the reply's narration:
+(`groupOwner`); a tool step no reply owns renders on its own, as before. A reply that ran several reads
+(`docs/spec/harness.md`) owns each of their steps too (`laterReads`), one ordinary row per read, in order; live, the
+completed ones then the one running ("running…"), from `ChatState.readRun`. For a script, in order, under the reply's narration:
 
 - the script's row: `run_script`, then the script's size alone ("12 lines", "1 line": the tool name says it is a
   script, and a narrow panel cuts the label from its end); it opens, as a tool
@@ -75,8 +89,8 @@ live, the steps staged in `ChatState.scriptSteps`. Each entry renders once, insi
   result's start ending in its `[cut to save memory: N lines, C characters in all]` line, and its size counts the lines the result
   had whole, read from that line;
 - while a call the script made waits on its approval, the decision block, exactly as for a direct call, its row
-  labelled from that call's request (its tool, with the path or the command it asks about), never the script; one
-  decision block at a time, with the keyboard path and the Command Palette commands unchanged;
+  labelled from that call's request (its tool, with the path or the command it asks about, and the command's folder
+  when the script named one, "in <cwd>"), never the script; one decision block at a time, with the keyboard path and the Command Palette commands unchanged;
 - then the script's own result row (`run_script`, its status and size, opening to what the script printed), or,
   without it, the pending row: "running…" while it runs, "stopped, no result" after Stop or a reload, "no result"
   otherwise, then the reply's end ("Stopped").
@@ -174,6 +188,17 @@ inner steps included. The live rows and the saved ones are the same markup.
   steps", and History's content search does not search tool results, so an answer is not found by it (both accepted,
   #143).
 
+## Task list
+
+- While `ChatState.taskList` is set (the current task list, `docs/spec/harness.md`, "Task list"), a block above the
+  message box shows it (`TaskList`): while it has an open task, and once finished until its turn ends. Closed by
+  default, it shows the task in progress, else the next one to do, else "All tasks are done", and the count ("2/5 tasks
+  done"); opened, every task in order with its state in words. The user's choice holds while the conversation stays
+  shown, and is not saved. Nothing in it posts a message.
+- While an approval or a question is open, the block leaves the tab order, so nothing focusable sits between that
+  request and the message box.
+- An `update_tasks` step's row shows no argument. A folded turn counts it among the "other steps".
+
 ## Queued messages
 
 - Queued messages (#70): while a reply is in flight, Send and Enter post `queueMessage { text, mentions }` (validated
@@ -226,8 +251,8 @@ inner steps included. The live rows and the saved ones are the same markup.
   or when a completed `/compact` summary follows the user entry (`historyStart` past it at a summary that is not
   automatic; maintainer decision: that summary is kept, so nothing is offered); otherwise Retry, under the turn's last
   reply that is not a summary (else the summary that took its only reply), whatever its status, and Continue too when
-  the last entry is no summary and that reply ended `stopped`, or `halted` on `stepLimit`, `malformedCalls`, or
-  `repeatedErrors`
+  the last entry is no summary and that reply ended `stopped`, or `halted` on `stepLimit`, `malformedCalls`,
+  `repeatedErrors`, or `repeatedReads`
   (`contextFull` would halt again: it keeps pointing to `/compact` and New chat). The panel renders them before "Undo
   changes" in one row, after "Changed files" and the undo's outcome (see `docs/spec/harness.md`), enabled when Send would act (`sendWouldAct`, the composer's one check). Each request carries
   what the panel showed (`ShownEntries`: `retry { shown }`, `continueTurn { shown }`, `shown` being `{ conversationId,
@@ -249,12 +274,12 @@ inner steps included. The live rows and the saved ones are the same markup.
   nothing: it appends a user entry whose typed text is `label` (the host passes `l10n.t("Continue")`, since the
   controller imports nothing from `vscode`) and whose model text is `CONTINUE_TEXT` (`Continue from where you
   stopped.`), no mention, no skill, and runs it as a send (`TurnStart` `continue`: a new step budget). After a
-  `stepLimit`, `malformedCalls`, or `repeatedErrors` halt, the last tool result and `CONTINUE_TEXT` go as one `user` message, joined after
+  `stepLimit`, `malformedCalls`, `repeatedErrors`, or `repeatedReads` halt, the last tool result and `CONTINUE_TEXT` go as one `user` message, joined after
   a blank line, as a typed message there does. Both go through `startTurn`, `send`'s turn start: Stop, saving, folding, and the queue (Send
   queues meanwhile; ending `done` sends the first queued message, so a Retry resumes a paused queue) work as for any
   turn. Files written and commands run by the removed steps are not reverted: when `unrevertedEffects(entries, user +
   1)` counts a write step that applied and is not undone (`write_file` or `edit_file`, `ok`) or a `run_command` that
-  ran (`accepted` by the user's Run, or `auto` in Full access), a script's inner steps included, or "Undo changes" is offered for that turn (`ChatState.undo.reply` past the user entry), the
+  ran (`accepted` by the user's Run or "Always run", or `auto` in Full access or for an always-run command) or a check command that ran, a script's inner steps included, or "Undo changes" is offered for that turn (`ChatState.undo.reply` past the user entry), the
   panel's first click on Retry posts nothing: a line says what is not reverted and that "Undo changes" gets the files
   back first, the same button reads "Retry anyway" (the focus stays on it), and Cancel follows it; the second click
   posts `retry`, and Cancel, or any change of the turn's entries (one added or removed, a status, an `undone` mark,
@@ -265,8 +290,8 @@ inner steps included. The live rows and the saved ones are the same markup.
   conversation's final answer shows one more secondary button in the last turn's actions, first in the row, in weight
   600, since carrying the plan out is the step the user came for: before Retry (and before "Retry anyway" and Cancel
   while Retry's confirmation is open) and "Undo changes". `hasFinalAnswer(entries)`
-  (`lastTurn.ts`, loaded by the webview and the controller alike) decides "the final answer": the last entry is an
-  assistant entry that is not a summary, ended `done`, with text that is not empty after trimming. So no button
+  (`lastTurn.ts`, loaded by the webview and the controller alike) decides "the final answer": the last entry, a check
+  command's step after it aside, is an assistant entry that is not a summary, ended `done`, with text that is not empty after trimming. So no button
   during a reply, after a turn that ended `failed`, `stopped`, or `halted`, after a `/compact` (its summary is then
   the last entry), or on an empty conversation; an automatic summary earlier in the turn changes nothing. The
   conversation does not record the mode of its turns, so the button shows under any such answer while Plan is on,
@@ -354,8 +379,12 @@ before, in the same conversation, and says at most one thing:
   {command}" for `run_command`, else "Running {tool} on {argument}" (`mainArgument`), or "Running {tool}" without
   one. A call that asks is named only once its approval is accepted, never as it shows nor after Reject, Stop, or an
   answer to a question. A `run_script` call is named by its size, never its code: "Running a script of {N} lines"
-  ("of 1 line"), once, as its call shows, and not again when it runs on after one of its calls' approvals;
-- the reply in flight ending: "Reply finished." when it ends `done` without a call, "Stopped", or the halt's reason.
+  ("of 1 line"), once, as its call shows, and not again when it runs on after one of its calls' approvals. Each read
+  of a run (`ChatState.readRun`) is named as it starts, even one identical to the read before it;
+- the check command starting: "Running {command}";
+- the reply in flight ending: "Reply finished." when it ends `done` without a call, or the check command's line above
+  when the turn's last check did not pass, "Stopped", or the halt's reason. A summary that ends `done` says "Reply
+  finished." whatever the check before it.
 
 It says nothing for a failed reply (its error block is an alert), a reply that ends on a call (its step follows),
 another conversation shown, or the first state. Copy adds its outcome, "Copied" or "Copy failed".

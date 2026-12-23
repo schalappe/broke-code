@@ -317,6 +317,48 @@ describe("benchScriptProblem", () => {
   });
 });
 
+describe("the --task-list flag, from the command line to the run", () => {
+  const bodies: string[] = [];
+  let replies: string[] = [];
+  const server = Bun.serve({
+    port: 0,
+    async fetch(request) {
+      if (new URL(request.url).pathname.endsWith("/models")) return Response.json({ data: [{ id: "m" }] });
+      bodies.push(await request.text());
+      const event = `data: ${JSON.stringify({ choices: [{ delta: { content: replies.shift() ?? "script exhausted" } }] })}\n\n`;
+      return new Response(`${event}data: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } });
+    },
+  });
+  afterAll(() => server.stop(true));
+
+  /** Plays `gather` once as `bun run eval` would with `flags`: a task list, then the answer. */
+  async function gatherWithTasks(flags: string[]) {
+    const options = parseBenchArgs(["--base-url", `http://localhost:${server.port}/v1`, ...flags]);
+    bodies.length = 0;
+    replies = ["<update_tasks>\n<tasks>\n[>] sum the files\n</tasks>\n</update_tasks>", "The total is 766."];
+    const parent = await mkdtemp(join(tmpdir(), "broke-code-bench-tasks-"));
+    try {
+      const { entries } = await playScenario(GATHER_SCENARIO, benchTarget(options, "m", undefined), parent);
+      return entries.find((entry) => entry.role === "tool");
+    } finally {
+      await rm(parent, { recursive: true, force: true });
+    }
+  }
+
+  test("under the flag, update_tasks is offered and the next request ends with the list", async () => {
+    expect(await gatherWithTasks(["--task-list"])).toMatchObject({ name: "update_tasks", status: "ok" });
+    expect(bodies[0]).toContain("## update_tasks");
+    expect(JSON.parse(bodies[1]!).messages.at(-1).content).toEndWith("\n[>] sum the files");
+    expect(startLine(parseBenchArgs(["--task-list"]))).toEndWith(", task list (update_tasks offered).");
+  });
+
+  test("without the flag, it is not offered, and the call is a malformed step", async () => {
+    expect(await gatherWithTasks([])).toMatchObject({ status: "malformed" });
+    expect(bodies[0]).not.toContain("update_tasks");
+    expect(startLine(parseBenchArgs([]))).not.toContain("task list");
+  });
+});
+
 describe("the --code-mode flag, from the command line to the run", () => {
   type ChatRequest = { messages: { role: string; content: string }[] };
   const systemPrompts: string[] = [];

@@ -5,6 +5,7 @@
  * conversations, and what the live region announces.
  */
 import * as l10n from "@vscode/l10n";
+import { CHECK_COMMAND, isCheckStep, lastCheck } from "../core/checkCommand";
 import type { ConversationSummary } from "../core/conversation";
 import { resultLineCount, stepResultLines } from "../core/history";
 import type { MentionResult } from "../core/mentions";
@@ -27,6 +28,7 @@ import {
 import type { SkippedProvider } from "../core/providers";
 import type { MentionKind } from "../core/reservedMentions";
 import {
+  describeCheckFailure as describeCheckFailureWith,
   describeEmptySummary as describeEmptySummaryWith,
   describeHalt as describeHaltWith,
 } from "../core/turnEndText";
@@ -189,11 +191,12 @@ function describeTruncated(kind: MentionKind, count: number): string {
  * line range shows it after the path as the model wrote it (`big.log 2001-4000`), its missing end left blank
  * (`big.log 2001-`) and its missing start shown as 1 (`big.log 1-50`), so two reads of one file differ. An `ask_user`
  * shows the first line of its question, never its options, whichever the model wrote first; nothing without a question.
- * A `run_script` shows none: its script has a row of its own (`describeScript`).
+ * A `run_script` shows none: its script has a row of its own (`describeScript`). Neither does an `update_tasks`, whose
+ * list shows above the message box.
  */
 export function mainArgument(name: string, args: Record<string, string>): string | undefined {
   if (name === "ask_user") return args.question?.trim().split("\n")[0]?.trim() || undefined;
-  if (name === "run_script") return undefined;
+  if (name === "run_script" || name === "update_tasks") return undefined;
   const { start_line: start, end_line: end } = args;
   if (name === "read_file" && args.path !== undefined && (start !== undefined || end !== undefined)) {
     return `${args.path} ${start ?? 1}-${end ?? ""}`;
@@ -215,20 +218,27 @@ export function describeScript(code: string): string {
  * approval showed them (none for a record saved before they were kept); the lines of the file `read_file` returned,
  * from its result's header; the result's lines for the other tools, the lines it had whole when an inner step's trace
  * cut it (`stepResultLines`). A call the user rejected says so, its reason in
- * the expanded result; one auto-approved says so before its status; a write "Undo changes" undid says so first.
+ * the expanded result; one auto-approved, a write or a command, says so before its status; a write "Undo changes" undid
+ * says so first. The check command, which no call asked for, says it is automatic instead.
  * Model-facing messages are English, never localized.
  */
 export function describeToolStep(step: ChatEntry & { role: "tool" }): string {
   if (step.status === "malformed") return step.text.split("\n")[0] ?? "";
   if (step.approval === "rejected") return l10n.t("rejected by you");
   if (stepNote(step) !== undefined) return l10n.t("you answered");
-  const ending = step.name === "run_command" ? describeCommandEnding(step.text) : undefined;
-  if (ending !== undefined) return l10n.t("{0}, {1}", ending, describeLines(stepResultLines(step)));
-  const size = stepSize(step);
-  const ok = size === undefined ? l10n.t("ok") : l10n.t("ok, {0}", size);
-  const status = step.status === "ok" ? ok : l10n.t("error, {0}", describeLines(stepResultLines(step)));
+  const status = describeOutcome(step);
+  if (isCheckStep(step) && describeCommandEnding(step.text) !== undefined) return l10n.t("automatic, {0}", status);
   const approved = step.approval === "auto" ? l10n.t("auto-approved, {0}", status) : status;
   return step.undone ? l10n.t("undone, {0}", approved) : approved;
+}
+
+/** How a call ended and its size: a command's own ending when it ran, else `ok` or `error`. */
+function describeOutcome(step: ChatEntry & { role: "tool" }): string {
+  const ending = step.name === "run_command" || isCheckStep(step) ? describeCommandEnding(step.text) : undefined;
+  if (ending !== undefined) return l10n.t("{0}, {1}", ending, describeLines(stepResultLines(step)));
+  if (step.status !== "ok") return l10n.t("error, {0}", describeLines(stepResultLines(step)));
+  const size = stepSize(step);
+  return size === undefined ? l10n.t("ok") : l10n.t("ok, {0}", size);
 }
 
 /**
@@ -388,8 +398,8 @@ function describeQuestion({ question, options }: NonNullable<ChatState["question
 
 /**
  * What the panel's live region says when the host posts `next` after `previous`, or `undefined` when nothing worth a
- * word changed: a call that waits for the user's decision, a question the agent asks, a call that starts running, or
- * the end of the reply in flight.
+ * word changed: a call that waits for the user's decision, a question the agent asks, a call that starts running (each
+ * read of a run, even one identical to the read before it), or the end of the reply in flight.
  * The focus never moves to tell them (DESIGN.md), so a screen reader would hear none of it otherwise. A failed reply
  * says nothing here, since its error block is an alert of its own; neither does a reply that ends on a call, since its
  * step follows; nor another conversation shown, since nothing happened in it.
@@ -400,10 +410,13 @@ export function describeAnnouncement(previous: ChatState, next: ChatState): stri
   const waiting = approval ? approval.id !== previous.approval?.id : question && question.id !== previous.question?.id;
   if (waiting) return approval ? describeWaiting(next) : question && describeQuestion(question);
   const call = runningCall(next);
-  if (call && !runningCall(previous)) {
+  // [>]: Told by the count of reads completed, never by the call: a model may repeat the same read.
+  const nextRead = next.readRun?.steps.length !== previous.readRun?.steps.length;
+  if (call && (nextRead || !runningCall(previous))) {
     // [>]: A script is announced once, as its call shows, by its size: never its code, nor again after each approval.
     if (call.name === "run_script") return shownCall(previous) === undefined ? describeRunningScript(call) : undefined;
-    if (call.name === "run_command" && call.args.command !== undefined) return l10n.t("Running {0}", call.args.command);
+    const command = call.name === "run_command" || call.name === CHECK_COMMAND;
+    if (command && call.args.command !== undefined) return l10n.t("Running {0}", call.args.command);
     const argument = mainArgument(call.name, call.args);
     return argument === undefined
       ? l10n.t("Running {0}", call.name)
@@ -415,8 +428,13 @@ export function describeAnnouncement(previous: ChatState, next: ChatState): stri
   if (before?.role !== "assistant" || after?.role !== "assistant") return undefined;
   if (before.status !== "waiting" && before.status !== "streaming") return undefined;
   switch (after.status) {
-    case "done":
-      return after.call ? undefined : l10n.t("Reply finished.");
+    case "done": {
+      if (after.call) return undefined;
+      // [>]: Never "finished" alone over a check that failed, whether the turn goes on to fix it or ends there. A
+      // summary answers nothing the check ran on, so it never repeats that failure.
+      const check = after.summary ? undefined : lastCheck(next.entries, next.entries.length - 1);
+      return (check && describeCheckFailure(check)) ?? l10n.t("Reply finished.");
+    }
     case "stopped":
       return l10n.t("Stopped");
     case "halted":
@@ -426,7 +444,10 @@ export function describeAnnouncement(previous: ChatState, next: ChatState): stri
   }
 }
 
-function describeRunningScript(call: ReplyCall): string {
+/** A call as the live region names it. */
+type NamedCall = Pick<ReplyCall, "name" | "args">;
+
+function describeRunningScript(call: NamedCall): string {
   const lines = resultLineCount(call.args.code ?? "");
   return lines === 1 ? l10n.t("Running a script of 1 line") : l10n.t("Running a script of {0} lines", lines);
 }
@@ -440,10 +461,19 @@ function shownCall(state: ChatState): ReplyCall | undefined {
 
 /**
  * The call the reply in flight runs now, as the host marks it (`ChatState.callRunning`): a call that waits on a
- * decision or an answer, or whose request was rejected, cancelled, or answered, is not running.
+ * decision or an answer, or whose request was rejected, cancelled, or answered, is not running. From the second read of
+ * a run on, it is `ChatState.readRun`'s, since the reply's own call stays the first read. The check command reads as one
+ * while it runs.
  */
-function runningCall(state: ChatState): ReplyCall | undefined {
-  return state.callRunning ? shownCall(state) : undefined;
+function runningCall(state: ChatState): NamedCall | undefined {
+  if (state.checkRunning !== undefined) return { name: CHECK_COMMAND, args: { command: state.checkRunning } };
+  const call = state.callRunning ? shownCall(state) : undefined;
+  return call && (state.readRun?.call ?? call);
+}
+
+/** The wording of a check that did not pass, with the panel's translator; see `describeCheckFailure` in the core. */
+export function describeCheckFailure(step: ChatEntry & { role: "tool" }): string | undefined {
+  return describeCheckFailureWith(step, l10n);
 }
 
 /** The empty summary's wording with the panel's translator; see `describeEmptySummary` in the core. */

@@ -3,21 +3,24 @@
  * Activation entry point: wires settings, API keys, mentions (and the diagnostics `@problems`, the git diffs `@diff`,
  * and the selection `@selection` read), read tools, write tools and commands behind their approval, each turn's
  * written files recorded for "Undo changes" and listed in "Changed files" with their diffs, instruction files, skills, turn limits, file index, saved conversations, chat controller, chat view, `broke-code.setApiKey`,
- * `broke-code.addProvider`, `broke-code.generateCommitMessage`, `broke-code.editSelection` and its presets,
- * `broke-code.convertToMarkdown`, the notifications of a turn that ended or waits while
- * the chat is not in view, Code Mode (the experimental setting, its script runtime, and its per-window probe), and the
- * editor's entry points into the chat: `broke-code.addSelectionToChat` and the quick fix "Fix with broke-code"
+ * `broke-code.addProvider`, `broke-code.setCheckCommand`, `broke-code.generateCommitMessage`, `broke-code.editSelection` and its presets,
+ * `broke-code.convertToMarkdown`, `broke-code.manageAlwaysRun`, the notifications of a turn that ended or waits while
+ * the chat is not in view, Code Mode (the experimental setting, its script runtime, and its per-window probe), the
+ * experimental task list setting, and the editor's entry points into the chat: `broke-code.addSelectionToChat` and the quick fix "Fix with broke-code"
  * (`broke-code.fixDiagnostic`).
  */
 import { homedir } from "node:os";
 import * as vscode from "vscode";
+import { manageAlwaysRun } from "../core/alwaysRun";
 import { CHAT_COMMANDS, type ChatCommand, runChatCommand } from "../core/chatCommands";
 import { ChatController, type InstructionReader, type SkillReader } from "../core/chatController";
 import type { ChatModel } from "../core/client";
 import { CodeModeSwitch, codeModeSetting, hostScriptEnv } from "../core/codeMode";
+import { TemporaryOutputFiles } from "../core/commandOutput";
 import { type CommandEnv, commandShell, killRunningCommands } from "../core/commands";
 import { directoryFiles } from "../core/conversationFiles";
 import { answerConversationSearch, ConversationStore } from "../core/conversationStore";
+import { reportingApplier } from "../core/errorReport";
 import { readInstructionFiles } from "../core/instructions";
 import { contextOf } from "../core/limits";
 import { mentionReader } from "../core/mentionReader";
@@ -29,6 +32,7 @@ import { fixDraft, parseDiagnostic } from "../core/quickFix";
 import { recordingApplier } from "../core/recordedChanges";
 import { editorSelection } from "../core/selection";
 import { describeSkillDiscovery, readSkills, type SkillDiscovery } from "../core/skills";
+import { taskListSetting } from "../core/taskList";
 import { workspaceToolRunner } from "../core/toolRunner";
 import { ripgrepCandidates } from "../core/tools";
 import type { WorkspaceRoot } from "../core/workspaceFiles";
@@ -37,9 +41,11 @@ import { runAddProvider } from "./addProvider";
 import { ApiKeys } from "./apiKeys";
 import { DiffPreviews, hasUnsavedChanges, readDeniedCommands, readSettingMode, writeSettingMode } from "./approval";
 import { CHAT_VIEW_ID, ChatContextKeys, ChatView } from "./chatView";
+import { askCheckCommand } from "./checkCommand";
 import { registerCommitMessageCommand } from "./commitMessage";
 import { askContextSize, LIMIT_SETTINGS, readCommandTimeoutSeconds, readLimits } from "./contextSizes";
 import { registerEditSelectionCommand } from "./editSelection";
+import { fileDiagnostics } from "./fileDiagnostics";
 import { WorkspaceFileIndex } from "./fileIndex";
 import { gitDiffs } from "./git";
 import { registerMarkdownConversionCommand } from "./markdownConversion";
@@ -65,20 +71,28 @@ export function activate(context: vscode.ExtensionContext): void {
   const toolEnv = { ripgrepCandidates: ripgrepCandidates(vscode.env.appRoot, process.env.PATH) };
   const previews = new DiffPreviews();
   const writeHost: WriteApprovalHost = { preview: (change) => previews.preview(change), hasUnsavedChanges };
+  // [>]: One folder for the window, removed with the subscriptions below, after `deactivate` killed the commands.
+  const outputFiles = new TemporaryOutputFiles();
   // [>]: Read at each command, so a changed terminal profile or timeout reaches the next one.
   const commandEnv = (): CommandEnv => ({
     shell: commandShell(vscode.env.shell, process.env.SHELL),
     timeoutMs: readCommandTimeoutSeconds() * 1000,
+    outputFiles,
   });
   // [!]: Every write goes through `approvalApplier`: no build writes without a click unless the user setting says so.
-  // Every command asks before it spawns: it waits for Run, except in Full access, which runs it in the sandbox. Each write that
-  // reaches the disk is recorded into its turn's changes, for "Undo changes". `ask_user` is offered: the chat shows
-  // its question and the controller sends the user's answer back.
+  // Every command asks before it spawns: it waits for Run, except in Full access or when it is always run, both in the
+  // sandbox. Each write that reaches the disk is recorded into its turn's changes, for "Undo changes". `ask_user` is offered: the chat shows
+  // its question and the controller sends the user's answer back. A written change's result says which errors are new.
+  const diagnostics = fileDiagnostics(rawDiagnostic);
   const tools = workspaceToolRunner(
     workspaceRoots,
     toolEnv,
-    (roots, { requestApproval, changes }) =>
-      approvalApplier(recordingApplier(fileApplier(roots), changes), writeHost, requestApproval),
+    (roots, context) =>
+      reportingApplier(
+        (requestApproval) =>
+          approvalApplier(recordingApplier(fileApplier(roots), context.changes), writeHost, requestApproval),
+        { roots, diagnostics, context },
+      ),
     commandEnv,
     true,
   );
@@ -129,6 +143,8 @@ export function activate(context: vscode.ExtensionContext): void {
     providerSupport,
     turnEvents: turnNotifier(() => view?.visible === true),
     codeMode,
+    // [!]: The user value only: a workspace never turns an experimental setting on.
+    taskList: () => taskListSetting(vscode.workspace.getConfiguration("brokeCode").inspect<unknown>("taskList")),
   });
   const fileIndex = new WorkspaceFileIndex();
   view = new ChatView(context.extensionUri, controller, {
@@ -195,6 +211,18 @@ export function activate(context: vscode.ExtensionContext): void {
       setApiKey(typeof provider === "string" ? provider : undefined),
     ),
     vscode.commands.registerCommand("broke-code.addProvider", addProvider),
+    vscode.commands.registerCommand("broke-code.manageAlwaysRun", () =>
+      manageAlwaysRun(
+        context.workspaceState,
+        {
+          pick: async (items, placeHolder) => vscode.window.showQuickPick(items, { canPickMany: true, placeHolder }),
+          showInfo: (message) => void vscode.window.showInformationMessage(message),
+          showError: (message) => void vscode.window.showErrorMessage(message),
+        },
+        vscode.l10n,
+      ),
+    ),
+    vscode.commands.registerCommand("broke-code.setCheckCommand", () => askCheckCommand(context.workspaceState)),
     ...Object.entries(CHAT_COMMANDS).map(([command, id]) =>
       vscode.commands.registerCommand(id, () => runChatCommand(command as ChatCommand, controller)),
     ),
@@ -203,9 +231,11 @@ export function activate(context: vscode.ExtensionContext): void {
       if (LIMIT_SETTINGS.some((setting) => event.affectsConfiguration(setting))) controller.limitsChanged();
       if (event.affectsConfiguration("brokeCode.mode")) controller.modeChanged();
       if (event.affectsConfiguration("brokeCode.codeMode")) codeMode.settingChanged();
+      if (event.affectsConfiguration("brokeCode.taskList")) controller.taskListChanged();
     }),
     apiKeys.onDidChange((provider) => controller.keyChanged(provider)),
     fileIndex,
+    outputFiles,
     registerCommitMessageCommand(chatModel, providerSupport),
     registerEditSelectionCommand(chatModel, providerSupport, workspaceRoots),
     registerMarkdownConversionCommand(chatModel, providerSupport),

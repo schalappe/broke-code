@@ -290,6 +290,12 @@ describe("describeFold", () => {
     expect(rowOf(ask, ask)).toBe("2 steps");
   });
 
+  test("counts an update_tasks step among the other steps, and its row shows no argument", () => {
+    const update = step("update_tasks", { tasks: "[>] a\n[ ] b" }, { text: "Task list updated: 0 of 2 done." });
+    expect(rowOf(read("a.ts"), update)).toBe("Read 1 file, 1 other step");
+    expect(mainArgument("update_tasks", { tasks: "[>] a\n[ ] b" })).toBeUndefined();
+  });
+
   test("words each kind in the singular and the plural", () => {
     const rows: [StepKind | "other", string, string][] = [
       ["read", "Read 1 file", "Read 2 files"],
@@ -412,6 +418,20 @@ describe("describeToolStep", () => {
     expect(describeToolStep({ ...step, approval: "auto", undone: true })).toBe("undone, auto-approved, ok, +4 \u22121");
     expect(describeToolStep({ ...step, approval: "accepted", undone: true })).toBe("undone, ok, +4 \u22121");
     expect(describeToolStep({ ...step, approval: "auto" })).toBe("auto-approved, ok, +4 \u22121");
+  });
+
+  test("a command run without a click says so before how it ended, however it ended; one the user ran does not", () => {
+    const command = { role: "tool", name: "run_command", args: { command: "ls" }, approval: "auto" } as const;
+    const ran = { ...command, status: "ok", text: "exit code 0\nstdout:\na\nstderr: (empty)" } as const;
+    expect(describeToolStep(ran)).toBe("auto-approved, exit code 0, 4 lines");
+    expect(describeToolStep({ ...ran, approval: "accepted" })).toBe("exit code 0, 4 lines");
+    const failed = { ...command, status: "error" } as const;
+    expect(describeToolStep({ ...failed, text: "exit code 3" })).toBe("auto-approved, exit code 3, 1 line");
+    expect(describeToolStep({ ...failed, text: "killed by SIGKILL" })).toBe("auto-approved, killed by SIGKILL, 1 line");
+    expect(describeToolStep({ ...failed, text: "stopped after 120 seconds" })).toBe(
+      "auto-approved, stopped after 120 seconds, 1 line",
+    );
+    expect(describeToolStep({ ...failed, text: "run_command: could not start." })).toBe("auto-approved, error, 1 line");
   });
 
   test("a write saved without its counts says ok alone; a failed write counts its message's lines", () => {
@@ -599,6 +619,24 @@ describe("describeAnnouncement", () => {
       expect(heard([flight, reading, { ...reading }])).toEqual(["Running read_file on src/a.ts", undefined]);
     });
 
+    test("each read of a run is named once as it starts, one identical to the read before it included", () => {
+      const read = (path: string) => ({ name: "read_file", args: { path } });
+      const done = (path: string) => ({ role: "tool" as const, ...read(path), status: "ok" as const, text: "" });
+      const entries = [ask, reply("streaming", { call: { ...read("a.ts"), start: 0, end: 4 } })];
+      const first = state(entries, { callRunning: true });
+      const second = state(entries, { callRunning: true, readRun: { steps: [done("a.ts")], call: read("b.ts") } });
+      const third = state(entries, {
+        callRunning: true,
+        readRun: { steps: [done("a.ts"), done("b.ts")], call: read("b.ts") },
+      });
+      expect(heard([flight, first, second, { ...second }, third])).toEqual([
+        "Running read_file on a.ts",
+        "Running read_file on b.ts",
+        undefined,
+        "Running read_file on b.ts",
+      ]);
+    });
+
     test("a command is named once Run is accepted, never before its request opens", () => {
       const running = state([ask, reply("streaming", { call: run })], { callRunning: true });
       expect(heard([flight, shown, deciding, running, stepped])).toEqual([
@@ -644,6 +682,42 @@ describe("describeAnnouncement", () => {
     expect(describeAnnouncement(flight, state([ask, reply("halted", { haltReason: "stepLimit" })]))).toBe(
       describeHalt("stepLimit"),
     );
+  });
+
+  test("says the check command runs, then how it ended: finished on a pass, still failing otherwise", () => {
+    const flight = state([ask, reply("streaming")]);
+    const running = state([ask, reply("streaming")], { checkRunning: "bun test" });
+    expect(describeAnnouncement(flight, running)).toBe("Running bun test");
+    const check = (status: "ok" | "error"): ChatEntry => ({
+      role: "tool",
+      name: "check_command",
+      args: { command: "bun test" },
+      status,
+      text: "exit code 1",
+      approval: "auto",
+    });
+    expect(describeAnnouncement(running, state([ask, reply("done"), check("ok")]))).toBe("Reply finished.");
+    const failing = "The check command still fails: it failed the last time it ran.";
+    expect(describeAnnouncement(running, state([ask, reply("done"), check("error"), reply("waiting")]))).toBe(failing);
+    const last = state([ask, reply("done"), check("error"), reply("streaming")]);
+    expect(describeAnnouncement(last, state([ask, reply("done"), check("error"), reply("done")]))).toBe(failing);
+  });
+
+  test("a summary ends as finished, whatever the check of the turn before it", () => {
+    const failed: ChatEntry = {
+      role: "tool",
+      name: "check_command",
+      args: { command: "bun test" },
+      status: "error",
+      text: "exit code 1",
+      approval: "auto",
+    };
+    const turn = [ask, reply("done"), failed, reply("done")];
+    const summarizing = state([...turn, reply("streaming", { summary: true })]);
+    const summarized = [...turn, reply("done", { summary: true })];
+    expect(describeAnnouncement(summarizing, state(summarized))).toBe("Reply finished.");
+    // [>]: An automatic summary, which the turn's next reply follows in the same update.
+    expect(describeAnnouncement(summarizing, state([...summarized, reply("waiting")]))).toBe("Reply finished.");
   });
 
   test("stays quiet on a failure, a reply ending on a call, another conversation, or nothing new", () => {

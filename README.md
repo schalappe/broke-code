@@ -15,7 +15,8 @@ runs shell commands until it is done.
 
 - Each change opens as a diff and waits for you to click **Accept** or **Reject** in the chat. Auto-approval in your
   user settings skips that step.
-- Each command waits for you to click **Run** or **Reject**, always.
+- Each command waits for you to click **Run** or **Reject**. **Always run** skips that step for one exact command, and
+  Full access for all of them; both run in a sandbox.
 - Plan mode asks the agent for a plan instead of changes.
 - You can follow each step and stop the agent at any time. The model's reasoning shows collapsed above its answer, and
   a finished turn folds its steps under one row.
@@ -91,7 +92,8 @@ again.
 
 ## Native tool calls
 
-By default the model writes each tool call in the text of its reply. If a provider supports the `tools` field of the
+By default the model writes each tool call in the text of its reply. One reply may hold up to five reads in a row
+(`read_file`, `list_files`, `search`); any other call runs alone. If a provider supports the `tools` field of the
 OpenAI chat API, you can switch it to native tool calls. Add `"toolCalls": "native"` to its entry:
 
 ```json
@@ -99,8 +101,8 @@ OpenAI chat API, you can switch it to native tool calls. Add `"toolCalls": "nati
 ```
 
 The agent's requests to that provider then list the tools in `tools`, and the model calls them through
-`tool_calls`. Everything else works the same: approvals, modes, the step limit, skills, and Code Mode. One call runs
-per reply, and any other calls in that reply are dropped. While the model writes a call, the chat does not show it.
+`tool_calls`. Everything else works the same: approvals, modes, the step limit, skills, and Code Mode. One native call
+runs per reply, reads included, and any other calls in that reply are dropped. While the model writes a call, the chat does not show it.
 `/compact`, commit messages, and **Edit selection** never send `tools`.
 
 The server has to be set up for it: vLLM, for example, needs a tool parser and a chat template that match the model.
@@ -331,16 +333,20 @@ conversation is saved. The command is in the Command Palette and in the editor's
 Each message starts an agent turn. The model may answer at once, or write a tool call in its reply. broke-code then
 runs the tool, sends the result back, and asks again, until the model answers with text and no call.
 
-The agent has three read tools. They run without asking you, inside the workspace folders and the folders of the
-skills loaded in the conversation (see [Skills](#skills)).
+The agent has three read tools. They run without asking you, inside the workspace folders, the folders of the
+skills loaded in the conversation (see [Skills](#skills)), and the temporary folder that holds long command output.
 
 - **read_file** reads a file, with the same limits as a mention. It refuses binary files and files other than PDFs
-  over 1 MiB, and shows at most 2,000 lines. It can read a range of lines, so the agent reads on past the first 2,000: a cut read
+  over 1 MiB, and shows at most 2,000 lines. It can read a range of lines, so the agent reads on past a cut: a cut read
   tells it the line to read on from, and the step's row shows the range after the path (`big.log 2001-4000`). It reads a
   PDF of up to 32 MiB as its selectable text, cut to 1 MiB as a mention cuts it, so a line range can pick out pages.
 - **list_files** lists the direct children of a folder.
 - **search** searches the workspace with ripgrep, either the copy your editor ships or the `rg` on your `PATH`. It
   skips hidden files, files that `.gitignore` ignores, PDF files, and symlinks, and stops after 30 seconds.
+
+One tool result takes at most a fifth of the model's context, so a long file, list, or command output does not fill it.
+A longer result is cut, and tells the model how to get the rest. A larger [context size](#context-size-and-step-limit)
+gives longer results. Mentions and skills keep their own limits.
 
 The agent also has two write tools. They ask you first, and work inside the workspace folders only, never in a skill
 folder outside them.
@@ -349,8 +355,7 @@ folder outside them.
 - **edit_file** replaces one exact passage of a file. If the passage appears zero times or more than once, the tool
   refuses the edit and never guesses.
 
-broke-code refuses a file tool's path outside the workspace and outside the folders of the loaded skills, and tells
-the model why.
+broke-code refuses a file tool's path outside those folders, and tells the model why.
 
 When the model asks to change a file, the editor opens a diff beside the chat, titled with the path. The left side
 shows the file as the model planned to change it, and the right side shows the proposed text. The chat shows
@@ -367,11 +372,25 @@ broke-code writes nothing if the file changed on disk since the model planned th
 changes to it. Save or revert them first. **Stop**, **New chat**, or opening another conversation while a change
 waits closes the diff and writes nothing.
 
+After a change is written, broke-code tells the model which errors are new in the file, so the model can fix them
+without you sending `@problems`. Expand the step to read them.
+
+- **TypeScript and JavaScript** files are checked on demand by VS Code's built-in TypeScript extension, open in a tab or
+  not, right before the change and right after it. Each check takes at most 2 seconds.
+- **Other languages** depend on their extension: broke-code waits up to 2 seconds after the change for it to report.
+  Some extensions, such as the one for JSON, report only for files open in a tab.
+- **Plain text** files are not checked.
+
+When the errors from before the change are not known, for example because VS Code had not finished checking the file,
+the model gets the file's errors and is told that some may have been there before. If VS Code reports nothing in time,
+nothing is added, which does not mean that the file has no error. Changes made by a
+[Code Mode](#code-mode-experimental) script are not checked.
+
 The mode selector under the message box sets how you approve changes.
 
 - **Ask**, the default, waits for **Accept** or **Reject** on each change.
 - **Auto-edit** applies changes without asking. No diff opens, and the chat marks each such step auto-approved.
-  Commands still wait for **Run**.
+  Commands still wait for **Run**, except those you always run.
 - **Full access** applies changes and runs commands without asking. Each command runs in a macOS sandbox that refuses
   any write outside the workspace folders, the temporary folders, `~/Library/Caches`, `~/.cache`, and the package caches `~/.bun/install/cache`, `~/.npm`, `~/.cargo/registry`, `~/.cargo/git`, `~/go/pkg/mod`, `~/.gradle/caches`, and `~/.m2/repository`, however the command is written. Folders of
   installed programs, such as `~/.cargo/bin`, stay closed. Reads and the network stay open, so git, package managers, and builds work as usual. A command
@@ -394,8 +413,9 @@ Auto-edit or Full access in one window applies to every window and project. A wo
 it. The selector is disabled while the agent works.
 
 The fourth mode, **Plan**, asks the agent for a plan instead of changes. The agent gets only the tools that change
-nothing (**read_file**, **list_files**, **search**, **ask_user**, **load_skill** when a skill is listed, and
-**run_script** when [Code Mode](#code-mode-experimental) is on). It answers with a plan of the
+nothing (**read_file**, **list_files**, **search**, **ask_user**, **load_skill** when a skill is listed,
+**run_script** when [Code Mode](#code-mode-experimental) is on, and **update_tasks** when the
+[task list](#task-list-experimental) is on). It answers with a plan of the
 changes, file by file, in order. broke-code writes nothing and runs no command. If the model still tries to write or
 run a command, the chat shows a failed step that says the tool is not available in Plan mode, and the model goes on.
 
@@ -410,18 +430,35 @@ your approval of each write in Ask. The button shows while Plan is on, under the
 no reply is in flight and that answer ended normally. It does not show after a stop, an error, or `/compact`. It is
 disabled while **Send** would not act. You can still leave Plan with the selector and type your own message.
 
-The agent can also run a shell command with **run_command**. It always asks you first, and no setting changes that.
-The chat shows the whole command under the call, with its line breaks, and the folder it runs in when the model names
-one. You get **Run**, **Reject**, and an optional reason.
+The agent can also run a shell command with **run_command**. It asks you first, except in Full access and for a command
+you always run. The chat shows the whole command under the call, with its line breaks, and the folder it runs in when
+the model names one. You get **Always run**, **Run**, **Reject**, and an optional reason.
 
 - **Reject** runs nothing. The model reads that you rejected the command, with your reason if you gave one.
 - **Run** starts the command with your shell, as `<shell> -c <command>`, not as a login shell. broke-code uses the
   shell of your default terminal profile. Without one, it uses `$SHELL`, and without that, `/bin/sh`. The command
   runs without a terminal, in the first workspace folder unless the model names another folder of the workspace. It
   cannot read input, because it gets end of file at once.
+- **Always run** runs the command now, and runs it again later without asking, in Ask and Auto-edit. It covers this
+  exact command in this folder of this workspace: any other text or folder asks. Each of these runs, the first
+  included, uses the sandbox of Full access, so a command that writes outside the workspace fails there. To run it
+  outside the sandbox, first remove it with **broke-code: Manage always-run commands** in the Command Palette: the next
+  call then asks, and you can choose **Run**. The files the command runs, such as your tests or the scripts of
+  `package.json`, may have been changed by the agent since your click, and the sandbox leaves reads, the network, and
+  `.git` in the workspace open.
 
-The model receives the exit code, then stdout and stderr, each cut to its first 2,000 lines and 1 MiB. broke-code
-reports a command as an error if it exits with a code other than 0 or gets killed.
+**Always run** does not show for a command that matches a denied command, built in or yours. If you deny a command
+later, it asks again. broke-code keeps the last 50 always-run commands in the editor's storage for the workspace, never
+in a settings file, so a repository cannot add one. To remove some, run **broke-code: Manage always-run commands** from
+the Command Palette.
+
+The model receives the exit code, then stdout and stderr. When one of them is over 2,000 lines or 1 MiB, or too long
+for the model's context, the model gets its start and a longer part of its end (at most 500 and 1,500 lines), so the
+error at the end is not lost, and a line between them says how many lines were left out. broke-code then saves that
+output, at most 1 MiB of its start and end, in a private temporary folder, and tells the model where. The model can look
+there for the lines left out with **read_file** and **search**, which both cut a very long line. The folder belongs to
+the window, holds the 20 newest files, and is removed when the window closes. broke-code reports a command as an error
+if it exits with a code other than 0 or gets killed.
 
 You can decide from the keyboard too. The Command Palette has **broke-code: Accept the proposed change**, **Run the
 proposed command**, **Reject the proposed change or command**, **Show the proposed change**, **Stop the reply**, and
@@ -448,9 +485,25 @@ terminal. broke-code does not stop a process that leaves the group, for example 
 detaches. When VS Code closes the window or reloads the extensions, broke-code sends SIGKILL at once to every command
 still running.
 
-Unlike the file tools, a command can go outside the workspace. It runs with your rights, so it can read, change, or
+Unlike the file tools, a command you **Run** can go outside the workspace. It runs with your rights, so it can read, change, or
 delete anything you can. broke-code checks only the folder it starts in. Your approval is the guard, so read the whole
 command before you click **Run**.
+
+A turn can also check its own work. Run **broke-code: Set the check command** from the Command Palette and type a
+command, such as `bun test`. When a turn that changed files reaches its answer, broke-code runs that command by
+itself, without asking, in the first workspace folder. It runs in the Full access sandbox whatever the mode, with the
+same time limit as any command. broke-code keeps it for the workspace, never in a setting, so a repository cannot
+bring its own. Leave the box empty to turn it off, which is the default.
+
+- The chat shows each run as a **check_command** row under the answer, marked automatic. It counts as one tool step.
+- If it fails, the agent reads the output and goes on. It runs again only after the agent changed another file, and at
+  most twice per turn. If the last run failed, a red line under the last answer says the check command still fails.
+- A command on the denied list does not run, and the chat says why.
+- It does not run in Plan, after **Stop**, or after a turn that failed or reached a limit. **Stop** also ends a check
+  that is running.
+
+The command runs the code the agent just wrote, without your click. The sandbox limits what it can write, not what it
+can read or send over the network. **Undo changes** does not undo what it did.
 
 The agent can ask you a question with **ask_user**, in every mode. It is told to ask when your request names one
 thing and several match, such as a function that two files define under the same name, instead of changing them all
@@ -468,7 +521,8 @@ answers too.
 
 Each tool call shows as a compact row under the model's text. The row shows the tool, its main argument (a path, a
 search pattern, the whole command, or the first line of a question), and whether it worked with the size of its
-result, or the exit code for a command. Click the row to see the result the model received.
+result, or the exit code for a command. A change or a command that ran without waiting for your click says
+"auto-approved" first. Click the row to see the result the model received.
 
 Once an agent turn ends, its steps fold under one row above the final answer that says what they did, such as "Read 3
 files, changed 1 file, ran 1 command, 1 failed (run_command)". The failed part comes last, in the error color, and
@@ -482,10 +536,15 @@ message stays where it is on screen when its turn folds, unless too little is le
 single step stays unfolded. The turn in progress never folds, so a running step and a change that waits for you always
 show.
 
-The agent turn ends when the model answers with text and no tool call. It also ends in these cases:
+The agent turn ends when the model answers with text and no tool call, unless the check command, if you set one, then
+fails and sends the agent back to work. It also ends in these cases:
 
 - you click **Stop**, at any step;
 - the model writes three malformed tool calls in a row, and a message says so;
+- the same tool call fails three times with nothing but successful reads between the failures, or the same tool fails
+  three times in a row with the same error, and a message says so;
+- the model repeats the same read five times in a row and gets the same result each time, and a message says so.
+  Reads the model asks for in one reply count here and above, but the turn ends only when a later reply repeats one;
 - the turn reaches 50 tool steps (or the limit you set), and a message says the turn reached the step limit;
 - the next request would fill the model's context even with its older tool results left out (below), and a message
   asks you to start a new chat.
@@ -544,7 +603,7 @@ A workspace `settings.json` cannot turn it on.
 
 - The agent then has one more tool, **run_script**, in every mode, Plan included. In Plan, a script can only read.
 - Each tool call a script makes asks for your approval exactly as a direct call does: a change waits for **Accept** in
-  Ask, a command for **Run**, and Full access refuses its denied commands and runs the others in its sandbox. If you
+  Ask, a command for **Run** unless you always run it, and Full access refuses its denied commands and runs the others in its sandbox. If you
   reject a call, the script gets an error and decides what to do. A script cannot ask you a question or load a skill.
 - A script runs in a separate process of your editor, in a macOS sandbox that reads none of your files, writes
   nothing, starts no program, and reaches no network: it can act only through the tools. It stops after 10 seconds
@@ -571,10 +630,32 @@ without it; whether Code Mode lowers that is not settled. The models of an inter
 conversation from Code Mode, opened by an older broke-code version, shows the script's calls as ordinary steps.
 The setting may change or be removed in a later version.
 
+### Task list (experimental)
+
+A small model can lose track during a long task. With the task list on, the agent can write down the steps of the task
+and check them off as it goes. It is off by default. To turn it on, set `brokeCode.taskList` to `true` in your **user**
+settings. A workspace `settings.json` cannot turn it on.
+
+```json
+"brokeCode.taskList": true
+```
+
+- The agent then has one more tool, **update_tasks**, in every mode, Plan included. It changes no file and asks you
+  nothing. The agent is told to skip it for a simple request.
+- The current list shows above the message box, on one line: the task in progress and how many are done. Click it to see
+  every task. It goes away once every task is done and the turn has ended.
+- Each request of an agent turn ends with the list while it is shown, so the model keeps it in view after `/compact`
+  too, and in a conversation you open again. The request `/compact` itself sends does not hold it.
+- Each update takes one reply and one tool step, so a turn can be longer and use more tokens.
+
+Known limits. The task list has not been measured on any model with broke-code (`docs/eval.md`). The setting may change
+or be removed in a later version.
+
 ### Retry or continue a turn
 
 Once no reply is in flight, the chat shows **Retry** under the last reply of the conversation. It also shows
-**Continue** when you stopped the turn with **Stop**, or when the turn reached the step limit or three malformed calls.
+**Continue** when you stopped the turn with **Stop**, or when the turn reached the step limit, three malformed calls,
+or a repeated failing call or read.
 Both buttons are disabled while **Send** would not act, for example with no model, or while a mode change or an undo
 runs.
 
@@ -935,7 +1016,7 @@ The eval bench measures broke-code's tool calls on two local models with Ollama,
 - **Slash** sends the skill task's question after `/` and the skill's name, which loads the skill for the model.
 - **Hidden** repeats the slash task with a skill kept from the model, which only you can load, next to an unrelated
   skill the model may load.
-- **Range** gives the code on the last line of a 2,400-line file, by reading on past its first 2,000 lines.
+- **Range** gives the code on the last line of a 2,400-line file, by reading on past the lines its first read shows.
 - **Ask** renames a function that two files define under the same name, by asking which one first. The bench
   answers the question, as you do in the chat.
 

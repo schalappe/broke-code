@@ -8,7 +8,7 @@
 import type { ChatMessage } from "./client";
 import { charactersOf, fillsContext, tokensOfCharacters, toolsCharacters } from "./limits";
 import type { ChatEntry, NativeToolCall } from "./protocol";
-import { bodyCallBlock, isWireToolName, type ToolDefinition, toolTagName } from "./toolCalls";
+import { bodyCallBlock, isWireToolName, READ_RUN_TOOLS, type ToolDefinition, toolTagName } from "./toolCalls";
 
 /** Tool steps at the end of the conversation whose results always go whole, whatever turn they belong to. */
 export const KEPT_RECENT_STEPS = 3;
@@ -22,13 +22,15 @@ export const LEFT_OUT_BLOCK = 4;
 /**
  * What a request is measured against: the system prompt it is sent with, the model's context size in tokens, and the
  * model's characters per token (`ProviderSupport.ratio`). `tools`: the definitions of a native request (ADR 0009),
- * which make its history native and count toward its size; absent or empty, a body request.
+ * which make its history native and count toward its size; absent or empty, a body request. `taskList`: the text the
+ * request ends with (`taskListText`, ADR 0010); absent, none.
  */
 export type HistoryBudget = {
   system: string;
   contextSize: number;
   ratio: number;
   tools?: readonly ToolDefinition[];
+  taskList?: string;
 };
 
 /** The history of a request, without its system message; `leftOut`: tool results replaced by a one-line notice. */
@@ -120,27 +122,42 @@ function isSentSummary(entry: ChatEntry): boolean {
  * message joined to it stays whole: the fewest steps that make the request fit, rounded up to a multiple of
  * `LEFT_OUT_BLOCK` and capped at the steps that may be replaced. The estimate counts the request as sent, joins
  * included. A script's group counts as one step there, in the kept recent steps and the summary request alike. Never
- * replaced: the last `KEPT_RECENT_STEPS` steps sent, every `load_skill` step (a second
+ * replaced: the last `KEPT_RECENT_STEPS` steps sent, every step of the latest reply that has any (a run of reads may
+ * hold more, and the model has not read them yet), every `load_skill` step (a second
  * load answers "already loaded" without the body, so the model could not get it back), every `ask_user` step (the
  * user's decision must stay in front of the model), every undone step, a script's group with an undone write, and a result
  * no longer than its replacement line. When the request cannot fit even then, the history goes whole and `leftOut` is
  * 0: nothing is sent, so nothing is left out. Pure and linear in the entries, since the usage display runs it at each
  * streamed delta: the same entries, system prompt, context size, and ratio always leave the same results out. A lower
  * ratio leaves as many or more out, never fewer.
+ *
+ * `budget.taskList` ends the last message, after a blank line, and counts in the estimate: only there, so the messages
+ * before the last go again unchanged and the provider's prompt cache keeps its prefix. A native request that ends with
+ * a `tool` message carries it in that message: a `user` message after it would break the alternation some chat
+ * templates require.
  */
 export function toHistory(
   entries: readonly ChatEntry[],
   userText: (entry: ChatEntry & { role: "user" }) => string,
-  { system, contextSize, ratio, tools }: HistoryBudget,
+  { system, contextSize, ratio, tools, taskList }: HistoryBudget,
 ): History {
   const { messages, steps } = sentMessages(entries, userText, tools !== undefined && tools.length > 0);
+  if (taskList !== undefined) {
+    const last = messages.at(-1);
+    if (last?.role === "tool") last.parts.push(taskList);
+    // [>]: After an answer, it stands for the end of the next user message, which only the usage display sizes.
+    else push(messages, "user", taskList);
+  }
   const whole = joined(messages);
   let characters = charactersOf(whole) + system.length + toolsCharacters(tools);
   const fits = () => !fillsContext(tokensOfCharacters(characters, ratio), contextSize);
   if (fits()) return { messages: whole, leftOut: 0 };
 
+  // [>]: The steps of one reply join in one message, so those of the latest reply share the last step's.
+  const latest = steps.findIndex((step) => step.at === steps.at(-1)!.at);
+  const older = steps.slice(0, Math.max(0, Math.min(latest, steps.length - KEPT_RECENT_STEPS)));
   let leftOut = 0;
-  for (const { at, part, step, whole: keep } of steps.slice(0, Math.max(0, steps.length - KEPT_RECENT_STEPS))) {
+  for (const { at, part, step, whole: keep } of older) {
     const content = keep ? undefined : leftOutResult(step, messages[at]!.role === "tool");
     if (content === undefined) continue;
     const parts = messages[at]!.parts;
@@ -373,13 +390,30 @@ export function toolGroup(
 }
 
 /**
- * The reply whose tool group (`toolGroup`) holds the tool step at `index`, or `undefined` for a step no reply owns (an
- * older record's, or a second step after one): the entry before the steps a script made just before it.
+ * The steps after the first one of a reply that ran several reads (`followingReads`), in order; empty for any other
+ * reply. They follow its tool group (`toolGroup`), and the panel renders them under the same reply.
+ */
+export function laterReads(entries: readonly ChatEntry[], reply: number): ToolStep[] {
+  const owner = entries[reply];
+  if (owner?.role !== "assistant" || !owner.call || !READ_RUN_TOOLS.includes(owner.call.name)) return [];
+  const reads: ToolStep[] = [];
+  let index = toolGroup(entries, reply).end;
+  for (let entry = entries[index]; entry?.role === "tool"; entry = entries[++index]) {
+    if (entry.fromScript || !READ_RUN_TOOLS.includes(entry.name)) break;
+    reads.push(entry);
+  }
+  return reads;
+}
+
+/**
+ * The reply whose tool group (`toolGroup`) or run of reads (`laterReads`) holds the tool step at `index`, or
+ * `undefined` for a step no reply owns (an older record's, or a second step after a call that is no read).
  */
 export function groupOwner(entries: readonly ChatEntry[], index: number): number | undefined {
   let at = index - 1;
-  while (at >= 0 && entries[at]!.role === "tool" && (entries[at] as ToolStep).fromScript) at--;
-  return at >= 0 && entries[at]!.role === "assistant" ? at : undefined;
+  while (at >= 0 && entries[at]!.role === "tool") at--;
+  if (at < 0 || entries[at]!.role !== "assistant") return undefined;
+  return index < toolGroup(entries, at).end + laterReads(entries, at).length ? at : undefined;
 }
 
 /** Leads each undo line of a script's group: an inner write the user undid after the script ran. */

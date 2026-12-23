@@ -211,7 +211,7 @@ const LINE = /[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+$/g;
  * The lines of `text`, each with its line break (`\r\n`, `\r`, or `\n`) as written. A final line break ends the last
  * line, not a new one; an empty text has no line.
  */
-function splitLines(text: string): string[] {
+export function splitLines(text: string): string[] {
   return text.match(LINE) ?? [];
 }
 

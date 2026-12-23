@@ -59,6 +59,11 @@
         "category": "broke-code"
       },
       {
+        "command": "broke-code.setCheckCommand",
+        "title": "%command.setCheckCommand.title%",
+        "category": "broke-code"
+      },
+      {
         "command": "broke-code.generateCommitMessage",
         "title": "%command.generateCommitMessage.title%",
         "category": "broke-code",
@@ -139,6 +144,11 @@
       {
         "command": "broke-code.newChat",
         "title": "%command.newChat.title%",
+        "category": "broke-code"
+      },
+      {
+        "command": "broke-code.manageAlwaysRun",
+        "title": "%command.manageAlwaysRun.title%",
         "category": "broke-code"
       },
       {
@@ -368,6 +378,15 @@
             "experimental"
           ],
           "markdownDescription": "%config.codeMode.description%"
+        },
+        "brokeCode.taskList": {
+          "type": "boolean",
+          "scope": "application",
+          "default": false,
+          "tags": [
+            "experimental"
+          ],
+          "markdownDescription": "%config.taskList.description%"
         }
       }
     }

@@ -131,6 +131,11 @@ This file describes `bun run eval`: what it runs, its sandbox, its scenarios, it
     to reply with the number. A script's own output never counts, since a script can print 766 without reading a file.
     The measured results below were judged under the first rule, a pass when the answer holds 766 (a step holding 766,
     the script's output included, also counted), and were not replayed.
+    - A run of reads in one reply (ADR 0001, amendment of 2026-12-23), 10 runs on `qwen3.8:27b` on 2026-12-23, Ollama
+      0.40.25: 12.0 replies per run in 59 min 48 s on ac69bca without it, 5.4 replies in 21 min 18 s on 966dbd8 with it.
+      Every answer held 766 on both sides, and every run was judged `wrongAnswer` for also giving the addends or the
+      breakdown per depot (the strictness above), so the verdict, 0/10 on both, says nothing of the change. `gemma4` and
+      the other scenarios were not run (maintainer decision).
 
   `rename` and `gather` measure Code Mode (below): each takes several related calls, one per file. Both
   reject every command, so a shell command cannot stand in and a run compares direct calls with one script, and both
@@ -140,7 +145,7 @@ This file describes `bun run eval`: what it runs, its sandbox, its scenarios, it
   without `--code-mode`.
 
   A failed run shows one category and a one-line detail: `malformed`, `wrongTool`, `wrongAnswer`, `stepLimit`,
-  `contextFull`, `providerError`, `wrongEdit` (a file the scenario writes is missing or holds other text, with the
+  `repeatedErrors`, `repeatedReads`, `contextFull`, `providerError`, `wrongEdit` (a file the scenario writes is missing or holds other text, with the
   first differing line), or `workspaceChanged` (the written files are right, or none was asked for, but another file
   changed). The detail holds what the provider wrote, so the per-run lines and the report print each control
   character in it as a `\u` escape; the dump keeps it as written. Each scenario's line of the report also gives the mean number of replies per run that ended `done`
@@ -154,7 +159,8 @@ This file describes `bun run eval`: what it runs, its sandbox, its scenarios, it
   shows what the tool changes (its start line then says `ask_user not offered`); `--code-mode` offers `run_script` in
   every run (below; its start line then says `code mode (run_script offered)`); `--native` plays every run with native
   tool calls (ADR 0009): the requests carry `tools` and the replies' `tool_calls` are read (its start line then says
-  `native tool calls`), so the two protocols compare on the same scenarios; no native run is measured yet; `--dump <file>` appends each run's entries (tool steps with their call's arguments), verdict,
+  `native tool calls`), so the two protocols compare on the same scenarios; no native run is measured yet; `--task-list`
+  offers `update_tasks` in every run (below; its start line then says `task list (update_tasks offered)`); `--dump <file>` appends each run's entries (tool steps with their call's arguments), verdict,
   `planned` (each change handed to the applier, in call order: tool, path, `before` (`null` for a new file), `after`,
   and the applier's status), and `changes` (each entry that differs from the fixture after the run, with its text,
   `{ symlink }`, or `{ special }`, `null` when removed) as JSON Lines, to read the
@@ -184,7 +190,25 @@ This file describes `bun run eval`: what it runs, its sandbox, its scenarios, it
   scenarios took 75 min 02 s, 10/10 for every scenario on both models (180 of 180 runs); `range` took the longest,
   8 min 52 s on `qwen3.8:27b` and 12 min 32 s on `gemma4`, and no run of the eight other scenarios called `ask_user`,
   so none needed a second run. `glm-latest` is not measured: renting a GPU for GLM is out of budget
-  (maintainer decision, 2026-11-12), so no parser rule exists for its replies ending mid-call.
+  (maintainer decision, 2026-11-12), so no parser rule exists for its replies ending mid-call. Every result in this
+  file was measured with an example call made of placeholder tags (`<tool_name>`). Since 2026-12-23 the example is a real
+  `read_file` call, not measured yet: ADR 0001's addendum of that date lists the commands to run.
+
+## Task list (`--task-list`)
+
+The task list lets the model keep the steps of a long task, and each request of an agent turn ends with it (ADR 0010,
+`docs/spec/harness.md`). `bun run eval --task-list` offers the `update_tasks` tool in every run, as the extension does
+with its experimental setting `brokeCode.taskList` on. Without the flag, the system prompt, the tool list, and every
+request are those without the task list. The verdicts are the same with and without it.
+
+No run was made with `--task-list`, so nothing is known yet of its effect on the bench's models. The scenarios to
+compare first are `rename` and `gather`, the ones of many steps, whose limit of 30 steps also counts each update. The
+report's mean number of replies per run shows the cost.
+
+  Not measured yet: a run of reads in one reply (ADR 0001, 2026-12-23). Every result in this file predates it and its
+  system prompt rule. To measure it, run `bun run eval` (every scenario on both models), then
+  `bun run eval --scenario gather`, where fewer replies per run are expected. A reply may then hold several steps, so
+  replies per run still counts requests, not tool calls.
 
 ## Code Mode (`--code-mode`)
 

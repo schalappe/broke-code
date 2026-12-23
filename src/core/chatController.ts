@@ -5,15 +5,19 @@
  * usage, stop, "Undo changes" and "Changed files" over the latest turn that wrote a file, and the workspace's saved
  * conversations (new chat, reopen, delete). The conversation shown is saved when a message is sent, at most every 500 ms while a reply streams, when a
  * call starts, after each tool step and each call a script completes, and when the turn ends, so a reload or crash
- * loses at most the reply streaming. Code Mode's `run_script` is offered per send through the `codeMode` port.
+ * loses at most the reply streaming. Code Mode's `run_script` is offered per send through the `codeMode` port, and
+ * the task list's `update_tasks` through the `taskList` port.
  * vscode-free: host passes key store, workspace memento, mention reader, conversation store, tool runner, instruction
  * file reader, skill reader, limits source, the auto-approve setting's reader and writer, the undo's workspace
  * roots and unsaved check, the changed files' diff editor, and the provider support memory through ports. The usage
  * display carries the counts the last chat request of the conversation shown reported.
  */
+import { type AlwaysRunEntry, alwaysRunSettled, isAlwaysRun, rememberAlwaysRun } from "./alwaysRun";
 import type { ApprovalRequest, Decision, Preview, SettingMode } from "./approval";
 import type { AnswerRequest, QuestionAnswer } from "./askUser";
+import { CHECK_COMMAND, checkCommand, checkRequest, deniedCheckText, lastCheck, MAX_CHECKS } from "./checkCommand";
 import { type ChatMessage, lateReasoning, listModels, type ProviderAccess, streamChat } from "./client";
+import { RUN_COMMAND_TOOL } from "./commands";
 import {
   CONVERSATION_VERSION,
   type ConversationRecord,
@@ -25,7 +29,7 @@ import {
   summarize,
 } from "./conversation";
 import type { ConversationStore } from "./conversationStore";
-import { FailureLoopTracker, REPEATED_ERROR_NUDGE } from "./failureLoop";
+import { FailureLoopTracker, REPEATED_ERROR_NUDGE, REPEATED_READ_NUDGE } from "./failureLoop";
 import { DEFAULT_DENIED_COMMANDS, deniedEntry } from "./fullAccess";
 import { type HistoryBudget, historyStart, innerStepTrace, sentEntries, summaryHistory, toHistory } from "./history";
 import { CONTINUE_TEXT, hasFinalAnswer, IMPLEMENT_PLAN_TEXT, type LastTurnActions, lastTurnActions } from "./lastTurn";
@@ -35,6 +39,7 @@ import {
   estimateTokens,
   fillsContext,
   parseLimits,
+  resultBudget,
   StepCount,
   type TurnLimits,
 } from "./limits";
@@ -65,9 +70,10 @@ import {
 } from "./protocol";
 import type { ProviderSupport } from "./providerSupport";
 import type { ParsedProviders, Provider } from "./providers";
+import { resultNotReturned } from "./readRun";
 import { RecordedChanges, type RecordedFile, type RestoreOutcome } from "./recordedChanges";
 import { reservedMention } from "./reservedMentions";
-import { type InnerCalls, RUN_SCRIPT_TOOL, type ScriptEnv } from "./script";
+import { type InnerCalls, RUN_SCRIPT_TOOL, RUN_SCRIPT_TOOL_WITH_TASKS, type ScriptEnv } from "./script";
 import { SerialQueue } from "./serialQueue";
 import { findSlashSkill, loadSkillText, type SkillDiscovery } from "./skills";
 import { builtInCommand } from "./suggestions";
@@ -79,8 +85,11 @@ import {
   PLAN_BLOCKED_TOOLS,
   type Skill,
 } from "./systemPrompt";
+import { currentTaskList, taskListText, UPDATE_TASKS_TOOL } from "./taskList";
 import {
+  type BodyCall,
   EMPTY_REPLY,
+  followingReads,
   type ParsedReply,
   parseToolCall,
   readNativeCall,
@@ -118,8 +127,8 @@ type ReplyRun = {
  * `requestApproval`: asks the user to accept or reject what the call is about to do, and settles with the decision.
  * The request shows in `ChatState.approval` with its preview open until the user decides; Stop, and the navigation
  * that stops the reply, cancel it and close the preview. A write is accepted at once, without a preview, while the
- * auto-approve setting is on; a command always waits. Rejects only when the preview cannot open, or when another
- * request of the run is still open. `requestAnswer`: asks the user the `ask_user` question, and settles with the
+ * auto-approve setting is on; a command waits, except in Full access or when it is always run. Rejects only when the
+ * preview cannot open, or when another request of the run is still open. `requestAnswer`: asks the user the `ask_user` question, and settles with the
  * answer. The question shows in `ChatState.question` until the user answers; Stop, and the navigation that stops the
  * reply, cancel it. Rejects only when another request of the run is still open. `skills`: the valid skills the send
  * discovered. `skillRoots`: the real folders of the skills loaded in the conversation, the ones the read tools may
@@ -131,6 +140,8 @@ type ReplyRun = {
  * recorded by the turn as a direct call is (`runCall`), and the runtime its script runs with; given together to the
  * `run_script` call of a send that offered it (`ChatPorts.codeMode`), never to another call or to a call a script made.
  * `fromScript`: set on a call a script made, so a tool may give the script a value of its own (`ToolResult.forScript`).
+ * `resultBudget`: the most characters the call's result may hold (`resultBudget` in `limits.ts`), computed once per
+ * call; absent on a call a script made, whose result never goes to the model.
  */
 export type ToolContext = {
   signal: AbortSignal;
@@ -143,6 +154,7 @@ export type ToolContext = {
   innerCalls?: InnerCalls;
   scriptEnv?: ScriptEnv;
   fromScript?: true;
+  resultBudget?: number;
 };
 
 /**
@@ -199,8 +211,8 @@ export type LimitsSource = { read(): TurnLimits };
  * model). `settingMode`: the mode setting, read at each approval request, so a change reaches the next write
  * or command of a turn in flight; absent or throwing means Ask. It also gives `ChatState.mode`, read at `modeChanged`
  * and after each `setMode`. `writeSettingMode`: writes the user value of that setting; rejects when the write fails;
- * absent, every write fails. `deniedCommands`: the commands Full access refuses, read at each command it would accept;
- * absent or throwing gives the defaults. `returnDraft`: puts a `paragraph` draft in the message box, delivered when the panel can take it: the queued
+ * absent, every write fails. `deniedCommands`: the commands Full access refuses and "Always run" never covers, read at
+ * each command; absent or throwing gives the defaults. `returnDraft`: puts a `paragraph` draft in the message box, delivered when the panel can take it: the queued
  * texts the controller takes out without sending them, or refuses to queue, so nothing typed is lost; absent, each is
  * logged as lost. `undo`: what "Undo changes" needs; absent (the eval), no turn is held and the button never shows.
  * `changeDiffs`: opens and closes the diffs of "Changed files"; absent, the rows still show and a click does nothing.
@@ -209,7 +221,8 @@ export type LimitsSource = { read(): TurnLimits };
  * told each approval request that opens and each turn that ends `done`, `failed`, or `halted` (see `TurnEvent`), so
  * the host can notify a user who looks elsewhere; one that throws is logged and changes nothing; absent (the eval),
  * nothing is told. `codeMode`: whether a send offers `run_script`, asked once per send (see `CodeModePort`); absent,
- * no send offers it.
+ * no send offers it. `taskList`: whether the task list is on (ADR 0010), read once per send, and for the display at
+ * construction and by `taskListChanged`; absent or throwing means off.
  */
 export type ChatPorts = {
   apiKeys: KeyStore;
@@ -231,6 +244,7 @@ export type ChatPorts = {
   providerSupport: ProviderSupport;
   turnEvents?: (event: TurnEvent) => void;
   codeMode?: CodeModePort;
+  taskList?: () => boolean;
 };
 
 /**
@@ -246,6 +260,13 @@ export type CodeModePort = { scriptEnv(signal: AbortSignal): Promise<ScriptEnv |
  * `cause`, logged, and the mode shown is still the one before (Plan stays on).
  */
 export type ModeChange = { kind: "written" | "unchanged" | "ignored" } | { kind: "failed"; cause: string };
+
+/**
+ * What "Always run" did: `remembered`, the command runs and later runs go without asking; `failed`, it runs this once
+ * but the save rejected with `cause`, logged, so it asks again; `ignored`, the request is not open or may not be always
+ * run, and nothing ran.
+ */
+export type AlwaysRunChange = { kind: "remembered" | "ignored" } | { kind: "failed"; cause: string };
 
 /**
  * What `/compact` did: `ran`, a summary reply ran to its end, whatever that end (done, failed, stopped, halted);
@@ -285,8 +306,9 @@ function effortKey(provider: string, model: string): string {
  * changed, with their text before the turn, in memory only. `steps`: the write steps of each file of `changes`, by
  * its real path, tied when the step is recorded to the file its write recorded (`written`: that file, for the call
  * running), never by reading the step's path again; a write recorded without a step (it landed after Stop) has none.
- * `reply`: its last reply, set once it has ended. `ranCommand`: the user ran one of its commands, which no undo
- * reverts. `rows`: "Changed files" as last named (see `nameRows`), one per file of `changes` then; `naming`: bumped
+ * `reply`: its last reply, set once it has ended. `ranCommand`: one of its commands ran, the check command included,
+ * which no undo reverts. `unchecked`: it recorded a write since the check command last ran; `checks`: the times it
+ * ran. `rows`: "Changed files" as last named (see `nameRows`), one per file of `changes` then; `naming`: bumped
  * per naming, so only the latest lands; `named`: the latest naming, which the turn awaits before it ends, so a settled
  * turn shows its rows.
  */
@@ -297,6 +319,8 @@ type Turn = {
   written: string | undefined;
   reply: ChatEntry | undefined;
   ranCommand: boolean;
+  unchecked: boolean;
+  checks: number;
   rows: ChangedRow[];
   naming: number;
   named: Promise<void>;
@@ -311,7 +335,7 @@ type ToolStep = ChatEntry & { role: "tool" };
  * What each call of an agent turn runs with (`runCall`): its turn, the skills of its send, the tools offered, and the
  * turn's step count (`steps`), which a script's calls join; for a send that offered `run_script`, the runtime its
  * scripts run with (`scriptEnv`) and the tools that exist in a script only to refuse, with their refusal (`blocked`:
- * Plan's write tools and `run_command`).
+ * Plan's write tools and `run_command`). `resultBudget`: the result budget at the model's ratio as it is then.
  */
 type CallSetup = {
   turn: Turn;
@@ -320,6 +344,7 @@ type CallSetup = {
   steps: StepCount;
   scriptEnv: ScriptEnv | undefined;
   blocked: Readonly<Record<string, string>>;
+  resultBudget: () => number;
 };
 
 /**
@@ -331,6 +356,12 @@ type CallSetup = {
  * call acted on (its path, its command) up to `NAME_ARGUMENT_CHARS` each, plus `INNER_STEP_CHARS`.
  */
 type ScriptRun = { conversation: Conversation; stop: AbortSignal; steps: ToolStep[] };
+
+/**
+ * The run of reads in flight, from its second read on, owned by its turn as a `ScriptRun` is: `steps`, the reads
+ * completed, projected into `ChatState.readRun` and each save after the reply in flight; `call`, the read running.
+ */
+type ReadRun = { conversation: Conversation; steps: ToolStep[]; call: ToolCall };
 
 type UserEntry = ChatEntry & { role: "user" };
 
@@ -378,7 +409,9 @@ export class ChatController {
    */
   private requestId = 0;
   /** The approval request open, mirrored in `ChatState.approval`, and how to settle it. */
-  private openApproval: { id: number; settle: (decision: Decision) => void; preview?: Preview } | undefined;
+  private openApproval:
+    | { id: number; request: ApprovalRequest; settle: (decision: Decision) => void; preview?: Preview }
+    | undefined;
   /** The question open, mirrored in `ChatState.question`, and how to settle it. Never beside `openApproval`. */
   private openQuestion: { id: number; settle: (answer: QuestionAnswer) => void } | undefined;
   /**
@@ -415,8 +448,10 @@ export class ChatController {
   private openDiffs: { turn: Turn; realPath: string }[] = [];
   /** Line counts of each recorded write, computed once per write: a `RecordedFile` is a new object at each write. */
   private readonly lineCounts = new WeakMap<RecordedFile, LineCounts>();
-  /** The script in flight, if any; at most one, since one turn runs at a time and one call per reply. */
+  /** The script in flight, if any; at most one, since one turn runs at a time and a script runs alone in its reply. */
   private script: ScriptRun | undefined;
+  /** The run of reads in flight, if any; never beside `script`. */
+  private readRun: ReadRun | undefined;
 
   private readonly apiKeys: KeyStore;
   private readonly workspaceState: ChoiceStore;
@@ -437,6 +472,11 @@ export class ChatController {
   private readonly providerSupport: ProviderSupport;
   private readonly turnEvents: ((event: TurnEvent) => void) | undefined;
   private readonly codeMode: CodeModePort | undefined;
+  private readonly taskList: () => boolean;
+  /** The task list setting as last read, at each send and by `taskListChanged`: the display follows it between turns. */
+  private taskListOn: boolean;
+  /** What the turn in flight read of the setting, which the display follows until it settles; else `undefined`. */
+  private turnTaskListOn: boolean | undefined;
   /**
    * What the last chat request of the conversation shown reported, kept while the next one is in flight. Replaced when
    * a request ends, cleared when the conversation shown or the model is set. Memory only, never saved.
@@ -450,10 +490,11 @@ export class ChatController {
    * What the last send composed its prompt from, which the usage display counts for every conversation shown, since
    * the instruction files and skills are the workspace's, not a conversation's; before the first send, the tools
    * without them. The display composes it for the selected provider's protocol (`requestShape`), not the last send's.
+   * Its tools always hold `update_tasks`, which `requestShape` drops while the task list is off.
    */
   private promptParts: PromptParts;
-  /** The last `requestShape`, kept while its parts and protocol hold: the display asks for it at each delta. */
-  private shape: (RequestShape & { parts: PromptParts; native: boolean }) | undefined;
+  /** The last `requestShape`, kept while what it was composed from holds: the display asks for it at each delta. */
+  private shape: (RequestShape & { parts: PromptParts; native: boolean; taskListOn: boolean }) | undefined;
   /** Instruction files the usage display's summary request counts: the last ones a send or `/compact` read. */
   private instructionFiles: readonly InstructionFile[] = [];
 
@@ -487,9 +528,16 @@ export class ChatController {
     this.providerSupport = ports.providerSupport;
     this.turnEvents = ports.turnEvents;
     this.codeMode = ports.codeMode;
+    this.taskList = ports.taskList ?? (() => false);
+    this.taskListOn = this.readTaskList();
     this.plan = this.workspaceState.get<unknown>(PLAN_KEY) === true;
     // [>]: Instruction files and skills are read only at a send, never just to refresh the display.
-    this.promptParts = { tools: offeredTools(this.tools.tools, []), instructions: [], skills: [], mode: undefined };
+    this.promptParts = {
+      tools: offeredTools([...this.tools.tools, UPDATE_TASKS_TOOL], []),
+      instructions: [],
+      skills: [],
+      mode: undefined,
+    };
     this.conversation = this.freshConversation();
     this.state = {
       providers: [],
@@ -763,7 +811,8 @@ export class ChatController {
   /**
    * Send user message with its mentions read now, and run the agent turn: stream the reply, run the body tool call
    * its answer holds, record the tool step, and request again, until a reply holds no call, a limit halts the turn,
-   * the reply fails, or Stop. Limits: the step limit, three malformed calls in a row, and the context budget, checked
+   * the reply fails, or Stop. A turn that wrote a file runs the check command on its final answer (`runCheck`), and a
+   * failure sends it on. Limits: the step limit, three malformed calls in a row, and the context budget, checked
    * before each request, the first included: the oldest tool results are left out of a request that would fill the
    * model's context (see `toHistory`), and one that fills it even so is never sent. The
    * turn reads the settings and Plan once, when it starts: in Plan it offers no tool that writes or runs a command, and a call to a tool
@@ -1004,6 +1053,10 @@ export class ChatController {
     this.limits = this.limitsSource.read();
     // [!]: Read once: `limitsChanged` during the turn reaches the usage display, never this turn.
     const { maxToolSteps, autoCompact } = this.limits;
+    // [!]: Read once too: it gates both the tool and the list the turn's requests end with.
+    const taskListOn = this.readTaskList();
+    this.taskListOn = taskListOn;
+    this.turnTaskListOn = taskListOn;
     // [!]: Plan is read once: the turn's tools and prompt hold until it ends. The auto-approve setting is not read
     // here: each write's request reads it (see `askApproval`).
     const mode: Mode | undefined = this.plan ? "plan" : undefined;
@@ -1016,6 +1069,7 @@ export class ChatController {
       conversation,
       changes: new RecordedChanges((file) => {
         turn.written = file.realPath;
+        turn.unchecked = true;
         this.holdTurn(turn);
         if (this.heldTurn === turn) turn.named = this.nameRows(turn);
       }),
@@ -1023,6 +1077,8 @@ export class ChatController {
       written: undefined,
       reply: undefined,
       ranCommand: false,
+      unchecked: false,
+      checks: 0,
       rows: [],
       naming: 0,
       named: Promise.resolve(),
@@ -1075,11 +1131,15 @@ export class ChatController {
       }
 
       // [!]: The one Code Mode decision of the send: without it, the tools and the prompt are those before Code Mode.
-      const tools = offeredTools(
-        scriptEnv ? [...this.tools.tools, RUN_SCRIPT_TOOL] : this.tools.tools,
+      const available = offeredTools(
+        [...this.tools.tools, UPDATE_TASKS_TOOL, ...(scriptEnv ? [RUN_SCRIPT_TOOL] : [])],
         discovery.skills,
         mode,
       );
+      // [!]: Read once per send, like the tools: a native provider's requests carry them as `tools` (ADR 0009).
+      const native = provider.nativeToolCalls === true;
+      this.promptParts = { tools: available, instructions, skills: discovery.skills, mode };
+      const { tools, system, definitions } = this.requestShape(native, taskListOn);
       const steps = new StepCount(maxToolSteps);
       const setup: CallSetup = {
         turn,
@@ -1088,22 +1148,44 @@ export class ChatController {
         steps,
         scriptEnv,
         blocked: this.scriptBlocked(mode),
+        // [>]: Read at each call: the reply that made the call may have taught a lower ratio.
+        resultBudget: () => resultBudget(contextSize, this.providerSupport.ratio(provider, model)),
       };
-      // [!]: Read once per send, like the tools: a native provider's requests carry them as `tools` (ADR 0009).
-      const native = provider.nativeToolCalls === true;
-      this.promptParts = { tools, instructions, skills: discovery.skills, mode };
-      const { system, definitions } = this.requestShape(native);
       this.instructionFiles = instructions;
       // [>]: The display counts the instruction files and skills now, not at the first reply delta.
       this.emit();
       let malformedInARow = 0;
-      const failureLoop = new FailureLoopTracker();
+      let failureLoop = new FailureLoopTracker();
+      /** The replies whose results hold the last repeated-error note and the last repeated-read one. */
+      let errorNoteIn: ChatEntry | undefined;
+      let readNoteIn: ChatEntry | undefined;
+      /**
+       * Judge the step just completed, adding the repeated-error or repeated-read note when due: why the turn halts on
+       * it, if it does. `skipped`: the failure-loop detector leaves the step out.
+       */
+      const haltAfter = (step: ToolStep, skipped = false): HaltReason | undefined => {
+        const loopAction = skipped ? "none" : failureLoop.record(step);
+        if ((loopAction === "nudge" || loopAction === "nudgeRead") && !steps.reached) {
+          const note = loopAction === "nudge" ? REPEATED_ERROR_NUDGE : REPEATED_READ_NUDGE;
+          step.text = step.text === "" ? note : `${step.text}\n\n${note}`;
+          if (loopAction === "nudge") errorNoteIn = run.reply;
+          else readNoteIn = run.reply;
+        }
+        if (malformedInARow >= MAX_MALFORMED_IN_A_ROW) return "malformedCalls";
+        // [>]: Never in the reply that got the note: its reads were all written before the model could see it.
+        if (loopAction === "halt" && errorNoteIn !== run.reply) return "repeatedErrors";
+        if (loopAction === "haltRead" && readNoteIn !== run.reply) return "repeatedReads";
+        // [>]: A script whose calls took the last steps halts here, after its own step, as a direct call would.
+        return steps.reached ? "stepLimit" : undefined;
+      };
       /** This request was already compacted: at most one automatic summary per request. */
       let compacted = false;
       for (;;) {
         // [!]: Read at each request, never once per turn: a reply that taught a lower ratio sizes the next request.
         const ratio = this.providerSupport.ratio(provider, model);
-        const { messages } = this.requestMessages(conversation, { system, contextSize, ratio, tools: definitions });
+        const taskList = taskListOn ? sentTaskList(conversation.entries) : undefined;
+        const budget = { system, contextSize, ratio, tools: definitions, taskList };
+        const { messages } = this.requestMessages(conversation, budget);
         // [>]: Never a provider error: no request goes. The reply that would have carried it ends halted.
         if (fillsContext(estimateTokens(messages, ratio, definitions), contextSize)) {
           if (!autoCompact || compacted) return settle("halted", "contextFull");
@@ -1129,6 +1211,7 @@ export class ChatController {
           this.emit();
           void this.save(conversation);
           compacted = true;
+          failureLoop.forgetReads();
           continue;
         }
         compacted = false;
@@ -1148,16 +1231,31 @@ export class ChatController {
         } else {
           parsed = readBodyReply(run.reply.content, tools, mode);
         }
-        if (parsed.kind === "none") return settle("done");
+        const check = parsed.kind === "none" ? this.checkDue(turn) : undefined;
+        if (parsed.kind === "none" && check === undefined) return settle("done");
         // [!]: Taken before the call runs, so a script's calls count after the script's own step, against what is
         // left. Never refused here: the turn halts below as soon as the count reaches its limit.
         steps.take();
+        const answer = run.reply.content;
         let step: ChatEntry & { role: "tool" };
-        if (parsed.kind === "call") {
+        /** The user rejected this call, or one its script made. */
+        let rejected = false;
+        if (parsed.kind === "none") {
+          const checked = await this.runCheck(check!, turn, setup.resultBudget(), signal);
+          if (!checked) return settle("stopped");
+          // [>]: A check that never ran (denied, no folder) is the user's to settle: the model could change nothing.
+          if (checked.status === "ok" || checked.approval === undefined) {
+            conversation.entries.push(checked);
+            return settle("done");
+          }
+          step = { ...checked, text: `${checked.text}\n\n${checkRequest(turn.checks)}` };
+          malformedInARow = 0;
+        } else if (parsed.kind === "call") {
           const { name, args, start, end } = parsed;
-          // [!]: One call per reply. What follows it never reaches the chat or the history: a model that goes on writes
-          // calls that never run and results it invented, which it would then read back as true.
-          run.reply.content = run.reply.content.slice(0, end);
+          // [!]: What follows the call never reaches the chat or the history: a model that goes on writes calls that
+          // never run and results it invented, which it would then read back as true. The other reads of a run come
+          // back one by one, each with its step (`runFollowingReads`).
+          run.reply.content = answer.slice(0, end);
           // [>]: The reply stays `streaming` while its call runs, so the turn reads as in flight and a crash meanwhile
           // brings it back stopped.
           run.reply.call = { name, args, start, end };
@@ -1183,6 +1281,7 @@ export class ChatController {
           }
           if (!ran) return settle("stopped");
           step = ran.step;
+          rejected = [step, ...(script?.steps ?? [])].some((made) => made.approval === "rejected");
           malformedInARow = 0;
         } else if (parsed.kind === "blocked") {
           const { name } = parsed;
@@ -1199,16 +1298,37 @@ export class ChatController {
           step = { role: "tool", name: parsed.name, args: {}, status: "malformed", text: parsed.message };
           malformedInARow += 1;
         }
-        const loopAction = failureLoop.record(step);
-        if (loopAction === "nudge" && !steps.reached) {
-          step.text = step.text === "" ? REPEATED_ERROR_NUDGE : `${step.text}\n\n${REPEATED_ERROR_NUDGE}`;
+        const completed = [step];
+        // [!]: A rejection is the user's decision, not a failure of the call: it is never recorded, and the count starts
+        // again. A command the denied list refuses has no approval, so it still counts.
+        if (rejected) failureLoop = new FailureLoopTracker();
+        let halt = haltAfter(step, rejected);
+        if (parsed.kind === "call" && parsed.following.length > 0 && halt === undefined) {
+          const fits = (reads: readonly ToolStep[]) => {
+            // [!]: The ratio as it is now, which this reply's usage may have lowered, as the next request will read it.
+            const ratio = this.providerSupport.ratio(provider, model);
+            const entries = [...conversation.entries, ...reads];
+            const { messages } = this.requestMessages({ ...conversation, entries }, { ...budget, ratio });
+            return !fillsContext(estimateTokens(messages, ratio, definitions), contextSize);
+          };
+          const ended = await this.runFollowingReads(parsed.following, {
+            answer,
+            reply: run.reply,
+            completed,
+            setup,
+            signal,
+            fits,
+            haltAfter,
+          });
+          if (ended === "stopped") {
+            conversation.entries.push(...completed);
+            return settle("stopped");
+          }
+          halt = ended;
         }
-        conversation.entries.push(step);
-        if (malformedInARow >= MAX_MALFORMED_IN_A_ROW) return settle("halted", "malformedCalls");
-        if (loopAction === "halt") return settle("halted", "repeatedErrors");
-        // [>]: A script whose calls took the last steps halts here, after its own step, as a direct call would.
-        if (steps.reached) return settle("halted", "stepLimit");
-        // [>]: The step and the next reply land in one update, so the turn never reads as ended between them.
+        conversation.entries.push(...completed);
+        if (halt !== undefined) return settle("halted", halt);
+        // [>]: The steps and the next reply land in one update, so the turn never reads as ended between them.
         run.reply.status = "done";
         run.reply = waitingReply();
         conversation.entries.push(run.reply);
@@ -1395,9 +1515,9 @@ export class ChatController {
   /**
    * Stream one reply of a turn into `reply`. `undefined` once `signal` aborts: Stop ends the reply at once, even if a
    * step inside `streamChat` never settles (a CA file read on a FIFO), and late deltas and the late outcome are
-   * dropped, so navigation never waits on work that cannot be aborted. A reply whose answer holds a complete call
-   * followed by a tool result the model wrote itself or by another call (`replyCut`) ends `done` there: its request is
-   * cancelled and later deltas are dropped, so a model forging results or repeating calls costs no more time.
+   * dropped, so navigation never waits on work that cannot be aborted. A reply whose answer holds a complete call, or
+   * run of reads, followed by a tool result the model wrote itself or by a call that will not run (`replyCut`) ends
+   * `done` there: its request is cancelled and later deltas are dropped, so a model forging results or repeating calls costs no more time.
    */
   private async stream(
     access: ProviderAccess,
@@ -1550,6 +1670,7 @@ export class ChatController {
       settle: (status, haltReason) => {
         run.reply.status = status;
         this.state.callRunning = false;
+        this.turnTaskListOn = undefined;
         if (haltReason !== undefined) run.reply.haltReason = haltReason;
         this.emit();
         void this.save(conversation);
@@ -1568,17 +1689,20 @@ export class ChatController {
       if (this.reply?.abort === abort) this.reply = undefined;
       markSettled();
     }
-    this.reportEnd(run.reply);
+    this.reportEnd(run.reply, conversation.entries);
     return { status, reply: run.reply };
   }
 
   /**
    * Tell the events port how the turn whose last reply is `reply` ended, once that reply is settled and published. A
-   * turn that ends `stopped` tells nothing, whatever stopped it.
+   * turn that ends `stopped` tells nothing, whatever stopped it. `entries`: the conversation's, whose last check says
+   * whether a turn that ended `done` left the check command failing; a `/compact` checks nothing.
    */
-  private reportEnd(reply: ChatEntry & { role: "assistant" }): void {
+  private reportEnd(reply: ChatEntry & { role: "assistant" }, entries: readonly ChatEntry[]): void {
     const end = turnEnd(reply);
     if (!end) return;
+    const check = reply.summary ? undefined : lastCheck(entries, entries.length - 1);
+    if (end.status === "done" && check?.status === "error") end.checkFailed = true;
     this.reportEvent({
       kind: "turnEnded",
       ...end,
@@ -1658,7 +1782,7 @@ export class ChatController {
       sentSkillRoots: loadedSkillRoots(sentEntries(entries), setup.skills),
       changes: turn.changes,
       ...scriptCalls,
-      ...(inner ? { fromScript: true as const } : {}),
+      ...(inner ? { fromScript: true as const } : { resultBudget: setup.resultBudget() }),
     };
     turn.written = undefined;
     const running = this.runTool(call, context);
@@ -1687,6 +1811,79 @@ export class ChatController {
     const step = inner ? innerStepTrace(built) : built;
     if (written !== undefined) turn.steps.set(written, [...(turn.steps.get(written) ?? []), step]);
     return { step, result };
+  }
+
+  /**
+   * Run the `reads` that follow the first call of a reply (`followingReads`), in order, each its own step added to
+   * `completed`, which holds the first call's: shown (`ChatState.readRun`) and saved as each completes, while `reply`
+   * stays the last entry. `reply` takes back its `answer` up to a read, and its call's range, only with that read's
+   * step: whatever ends the run (Stop, a halt, a crash), the history holds exactly the calls whose results follow.
+   * [!]: A result that would fill the context (`fits`) is not returned, since it would cost the reads before it, and
+   * nothing after it runs; when the error in its place would fill it too, the read leaves no step and no block, as if
+   * never written. Nothing runs either once the steps so far fill it, as after a single read. Returns why the turn
+   * ends here: Stop, or `haltAfter`'s reason; `undefined` when it goes on. The caller lands `completed`.
+   */
+  private async runFollowingReads(
+    reads: readonly BodyCall[],
+    {
+      answer,
+      reply,
+      completed,
+      setup,
+      signal,
+      fits,
+      haltAfter,
+    }: {
+      answer: string;
+      reply: ChatEntry & { role: "assistant" };
+      completed: ToolStep[];
+      setup: CallSetup;
+      signal: AbortSignal;
+      fits: (completed: readonly ToolStep[]) => boolean;
+      haltAfter: (step: ToolStep) => HaltReason | undefined;
+    },
+  ): Promise<HaltReason | "stopped" | undefined> {
+    const { conversation } = setup.turn;
+    // [>]: Sized with the note `haltAfter` may add to it: to any error, and to a read only when it repeats the last one.
+    const fitsWith = (step: ToolStep) => {
+      const note = step.status === "error" ? REPEATED_ERROR_NUDGE : REPEATED_READ_NUDGE;
+      const noted = step.status === "error" || completed.at(-1)?.text.startsWith(step.text);
+      const text = noted ? `${step.text}\n\n${note}` : step.text;
+      return fits([...completed, { ...step, text }]);
+    };
+    let ended: HaltReason | "stopped" | undefined;
+    for (const [index, { name, args, end }] of reads.entries()) {
+      if (ended !== undefined || !fits(completed)) break;
+      const call = { name, args };
+      this.readRun = { conversation, steps: completed, call };
+      this.state.callRunning = true;
+      this.emit();
+      void this.save(conversation);
+      const ran = await this.runCall(call, setup, signal, {});
+      if (!ran) {
+        ended = "stopped";
+        break;
+      }
+      const before = { content: reply.content, call: reply.call };
+      reply.content = answer.slice(0, end);
+      if (reply.call) reply.call = { ...reply.call, end };
+      const returned = fitsWith(ran.step);
+      const step: ToolStep = returned
+        ? ran.step
+        : { ...ran.step, status: "error", text: resultNotReturned(call, reads.slice(index + 1)) };
+      if (!returned && !fitsWith(step)) {
+        Object.assign(reply, before);
+        break;
+      }
+      // [>]: Taken only now: a read that leaves no step takes none of the limit.
+      setup.steps.take();
+      ended = haltAfter(step);
+      completed.push(step);
+      if (!returned) break;
+    }
+    this.state.callRunning = false;
+    this.readRun = undefined;
+    return ended;
   }
 
   /**
@@ -1724,6 +1921,61 @@ export class ChatController {
     return ran.result.forScript ?? { status: ran.result.status, text: ran.result.text };
   }
 
+  /**
+   * The check command `turn` runs before it ends on its final answer: only once it recorded a write since the last run,
+   * at most `MAX_CHECKS` times. `undefined`: the turn ends. A Plan turn writes nothing, so it never has one. Read now,
+   * so a command set or cleared during the turn counts.
+   */
+  private checkDue(turn: Turn): string | undefined {
+    return turn.unchecked && turn.checks < MAX_CHECKS ? checkCommand(this.workspaceState) : undefined;
+  }
+
+  /**
+   * Run the check `command` of `turn`, whose final answer is the reply in flight, and build its step: the run of
+   * `run_command`, in the first workspace folder with the usual timeout, its result cut to `budget`, accepted without a click in every mode since
+   * the user wrote the command, and so always in the sandbox. A denied command never runs. The step is `auto` once the
+   * command was let run, and holds no approval when nothing ran. `undefined` when `signal` (Stop) aborted first: the
+   * step is dropped, as a call's is.
+   */
+  private async runCheck(
+    command: string,
+    turn: Turn,
+    budget: number,
+    signal: AbortSignal,
+  ): Promise<ToolStep | undefined> {
+    turn.unchecked = false;
+    turn.checks += 1;
+    const step = { role: "tool" as const, name: CHECK_COMMAND, args: { command } };
+    const denied = deniedEntry(command, this.readDeniedCommands());
+    if (denied !== undefined) return { ...step, status: "error", text: deniedCheckText(denied) };
+    this.state.checkRunning = command;
+    this.emit();
+    // [>]: On its way to the disk before the command ends, so a crash meanwhile keeps the answer.
+    void this.save(turn.conversation);
+    let ran = false;
+    const context: ToolContext = {
+      signal,
+      requestApproval: async () => {
+        ran = true;
+        turn.ranCommand = true;
+        return { kind: "accept", sandbox: true };
+      },
+      requestAnswer: async () => ({ kind: "cancel" }),
+      skills: [],
+      skillRoots: [],
+      sentSkillRoots: [],
+      changes: turn.changes,
+      resultBudget: budget,
+    };
+    const result = await unlessAborted(
+      this.runTool({ name: RUN_COMMAND_TOOL.name, args: { command } }, context),
+      signal,
+    );
+    this.state.checkRunning = undefined;
+    if (!result) return undefined;
+    return { ...step, status: result.status, text: result.text, ...(ran ? { approval: "auto" as const } : {}) };
+  }
+
   /** The tools a script of a turn in `mode` may name only to be refused: in Plan, those Plan leaves out. */
   private scriptBlocked(mode: Mode | undefined): Readonly<Record<string, string>> {
     if (mode !== "plan") return {};
@@ -1741,6 +1993,30 @@ export class ChatController {
         console.error("broke-code: could not decide whether Code Mode is on; it is off for this send", error);
         return undefined;
       });
+  }
+
+  /** Whether the task list is on now; a port that throws despite its contract turns it off, logged. */
+  private readTaskList(): boolean {
+    try {
+      return this.taskList();
+    } catch (error) {
+      console.error("broke-code: could not read the task list setting; it is off", error);
+      return false;
+    }
+  }
+
+  /** Whether the display counts and shows the task list: as the turn in flight sends it, else as the setting is now. */
+  private taskListShown(): boolean {
+    return this.turnTaskListOn ?? this.taskListOn;
+  }
+
+  /**
+   * The task list setting changed: refresh the panel's list and usage. A turn in flight, and the panel with it, keeps
+   * what its send read until it ends.
+   */
+  taskListChanged(): void {
+    this.taskListOn = this.readTaskList();
+    this.emit();
   }
 
   /** Run `call`. A runner that rejects despite its contract gives an `error` result, logged. */
@@ -1776,7 +2052,9 @@ export class ChatController {
   /**
    * Answer `request` for the call running under `signal`, with what the step records of it. A write is accepted at
    * once in Auto-edit and Full access; a command, in Full access, is denied when it matches a denied command and
-   * otherwise accepted at once to run in the sandbox. Otherwise the preview opens and the request shows until the user
+   * otherwise accepted at once to run in the sandbox; in Ask and Auto-edit, an always-run command no denied command
+   * matches is accepted the same way. A command is decided only once the always-run changes still being saved have
+   * ended; Stop during that wait cancels it. Otherwise the preview opens and the request shows until the user
    * decides or `signal` aborts, which cancels it. The preview closes as the request ends, whatever ended it; one that finishes
    * opening after Stop is closed at once.
    */
@@ -1784,6 +2062,8 @@ export class ChatController {
     request: ApprovalRequest,
     signal: AbortSignal,
   ): Promise<{ decision: Decision; approval?: StepApproval }> {
+    // [!]: Before the mode and the denied commands are read, so the decision uses the ones in force after the wait.
+    if (request.kind === "command") await unlessAborted(alwaysRunSettled(this.workspaceState), signal);
     if (signal.aborted) return { decision: { kind: "cancel" } };
     // [!]: The one place the setting applies. A command accepted without a click runs only in the sandbox.
     const mode = this.readSettingMode();
@@ -1798,6 +2078,12 @@ export class ChatController {
       this.state.callRunning = true;
       this.emit();
       return { decision: { kind: "accept" }, approval: "auto" };
+    }
+    const alwaysRun = this.alwaysRunEntry(request);
+    if (alwaysRun && isAlwaysRun(this.workspaceState, alwaysRun)) {
+      this.state.callRunning = true;
+      this.emit();
+      return { decision: { kind: "accept", sandbox: true }, approval: "auto" };
     }
     this.refuseSecondRequest();
     const preview = request.preview ? await request.preview() : undefined;
@@ -1820,14 +2106,16 @@ export class ChatController {
       };
       const onAbort = () => settle({ kind: "cancel" });
       signal.addEventListener("abort", onAbort, { once: true });
-      this.openApproval = { id, settle, ...(preview ? { preview } : {}) };
+      this.openApproval = { id, request, settle, ...(preview ? { preview } : {}) };
       this.state.approval = {
         id,
         kind: request.kind,
         tool: request.tool,
         summary: request.summary,
+        ...(request.namedCwd ? { cwd: request.namedCwd } : {}),
         ...(request.lines ? { lines: { ...request.lines } } : {}),
         ...(preview ? { preview: true as const } : {}),
+        ...(alwaysRun ? { alwaysRun: true as const } : {}),
       };
       this.state.callRunning = false;
       this.emit();
@@ -1836,6 +2124,17 @@ export class ChatController {
     const approval: StepApproval | undefined =
       decision.kind === "accept" ? "accepted" : decision.kind === "reject" ? "rejected" : undefined;
     return { decision, ...(approval ? { approval } : {}) };
+  }
+
+  /**
+   * The pair "Always run" remembers for `request`; `undefined` when it may not be always run: a write, or a command a
+   * denied command matches. [!]: Asked at each run too, not only when storing, so a stored command the user denies
+   * later asks again.
+   */
+  private alwaysRunEntry({ kind, summary, cwd }: ApprovalRequest): AlwaysRunEntry | undefined {
+    if (kind !== "command" || cwd === undefined) return undefined;
+    if (deniedEntry(summary, this.readDeniedCommands()) !== undefined) return undefined;
+    return { command: summary, cwd };
   }
 
   /**
@@ -1865,7 +2164,7 @@ export class ChatController {
     });
   }
 
-  /** At most one request is open at a time, an approval or a question: one call runs per reply, and it asks once. */
+  /** At most one request is open at a time, an approval or a question: a call that asks runs alone, and asks once. */
   private refuseSecondRequest(): void {
     if (this.openApproval) throw new Error("another approval request is still open");
     if (this.openQuestion) throw new Error("a question is still open");
@@ -1908,6 +2207,34 @@ export class ChatController {
   /** The user accepts approval request `id`. Ignored unless it is the request open. */
   approve(id: number): void {
     if (this.openApproval?.id === id) this.openApproval.settle({ kind: "accept" });
+  }
+
+  /**
+   * "Always run" on approval request `id`: run its command now, in the sandbox, and remember it for this workspace.
+   * Ignored unless it is the request open and its command may be always run now, whatever the panel showed; the request
+   * then stays open. A failed save does not hold the command back. Never rejects.
+   */
+  async alwaysRun(id: number): Promise<AlwaysRunChange> {
+    const open = this.openApproval;
+    if (open?.id !== id) return { kind: "ignored" };
+    const entry = this.alwaysRunEntry(open.request);
+    if (!entry) {
+      // [>]: Denied since the request opened: the action goes, Run and Reject stay.
+      if (this.state.approval?.alwaysRun) {
+        const { alwaysRun: _denied, ...approval } = this.state.approval;
+        this.state.approval = approval;
+        this.emit();
+      }
+      return { kind: "ignored" };
+    }
+    open.settle({ kind: "accept", sandbox: true });
+    try {
+      await rememberAlwaysRun(this.workspaceState, entry);
+    } catch (error) {
+      console.error("broke-code: could not remember an always-run command", error);
+      return { kind: "failed", cause: String(error) };
+    }
+    return { kind: "remembered" };
   }
 
   /**
@@ -2099,8 +2426,9 @@ export class ChatController {
   }
 
   private toRecord(conversation: Conversation): ConversationRecord {
-    // [>]: A script in flight saves the steps its calls completed after the reply in flight, which a reload stops.
-    const staged = this.script?.conversation === conversation ? this.script.steps : [];
+    // [>]: A script or a run of reads in flight saves the steps completed after the reply in flight, which a reload stops.
+    const inFlight = this.script ?? this.readRun;
+    const staged = inFlight?.conversation === conversation ? inFlight.steps : [];
     const entries = [...conversation.entries, ...staged].map(
       (entry): StoredEntry =>
         entry.role === "user" ? { ...entry, modelText: this.modelText.get(entry) ?? entry.content } : { ...entry },
@@ -2212,16 +2540,18 @@ export class ChatController {
   }
 
   /**
-   * The system prompt and, for a native provider, the `tools` of a request built from `promptParts` (ADR 0009);
-   * composed again only when the parts or the protocol changed.
+   * The tools, the system prompt and, for a native provider, the `tools` field of a request built from `promptParts`
+   * (ADR 0009), as the task list is on or off; composed again only when one of these changed.
    */
-  private requestShape(native: boolean): RequestShape {
+  private requestShape(native: boolean, taskListOn: boolean): RequestShape {
     const kept = this.shape;
-    if (kept && kept.parts === this.promptParts && kept.native === native) return kept;
-    const { tools, instructions, skills, mode } = this.promptParts;
+    if (kept && kept.parts === this.promptParts && kept.native === native && kept.taskListOn === taskListOn)
+      return kept;
+    const { instructions, skills, mode } = this.promptParts;
+    const tools = withTaskList(this.promptParts.tools, taskListOn);
     const system = composeSystemPrompt(tools, instructions, skills, mode, native);
     const definitions = native ? toolDefinitions(tools) : undefined;
-    this.shape = { system, definitions, parts: this.promptParts, native };
+    this.shape = { tools, system, definitions, parts: this.promptParts, native, taskListOn };
     return this.shape;
   }
 
@@ -2261,18 +2591,23 @@ export class ChatController {
   }
 
   /**
-   * Estimate of the next request of the conversation shown, as it would be sent, against `model`'s context size, and
-   * the count of tool results it leaves out, when any. Full, the summary request is sized too, as a turn and `/compact`
+   * Estimate of the next request of the conversation shown, as it would be sent, the completed reads of a run in flight
+   * included, against `model`'s context size, and the count of tool results it leaves out, when any. Full, the summary request is sized too, as a turn and `/compact`
    * size it: when it does not fit either, no summary can free the context (`summaryHalts`).
    */
   private contextUsage(provider: Provider | undefined, model: string | undefined): ContextUsage {
     const context = contextOf(this.limits, model);
     const ratio = this.ratioOf(provider, model);
-    const { system, definitions } = this.requestShape(provider?.nativeToolCalls === true);
-    const budget = { system, contextSize: context.size, ratio, tools: definitions };
-    const { messages, leftOut } = this.requestMessages(this.conversation, budget);
+    const conversation = this.conversation;
+    const taskListOn = this.taskListShown();
+    const { system, definitions } = this.requestShape(provider?.nativeToolCalls === true, taskListOn);
+    const taskList = taskListOn ? sentTaskList(conversation.entries) : undefined;
+    const budget = { system, contextSize: context.size, ratio, tools: definitions, taskList };
+    const reads = this.readRun?.conversation === conversation ? this.readRun.steps : [];
+    const entries = [...conversation.entries, ...reads];
+    const { messages, leftOut } = this.requestMessages({ ...conversation, entries }, budget);
     const used = estimateTokens(messages, ratio, definitions);
-    const full = fillsContext(used, context.size) ? this.fullContextOutcome(context.size, ratio) : undefined;
+    const full = fillsContext(used, context.size) ? this.fullContextOutcome(entries, context.size, ratio) : undefined;
     return {
       used,
       ...context,
@@ -2283,8 +2618,12 @@ export class ChatController {
   }
 
   /** What the next turn does on a full context: summarize first, halt, or halt with no summary able to fit. */
-  private fullContextOutcome(contextSize: number, ratio: number): NonNullable<ContextUsage["full"]> {
-    const summary = this.summaryMessages(this.conversation.entries, this.instructionFiles);
+  private fullContextOutcome(
+    entries: readonly ChatEntry[],
+    contextSize: number,
+    ratio: number,
+  ): NonNullable<ContextUsage["full"]> {
+    const summary = this.summaryMessages(entries, this.instructionFiles);
     if (fillsContext(estimateTokens(summary, ratio), contextSize)) return "summaryHalts";
     return this.limits.autoCompact ? "compacts" : "halts";
   }
@@ -2292,6 +2631,10 @@ export class ChatController {
   private emit(): void {
     const script = this.script;
     this.state.scriptSteps = script?.conversation === this.conversation ? [...script.steps] : undefined;
+    const reads = this.readRun;
+    this.state.readRun =
+      reads?.conversation === this.conversation ? { steps: [...reads.steps], call: reads.call } : undefined;
+    this.state.taskList = this.taskListShown() ? currentTaskList(this.conversation.entries) : undefined;
     this.state.context = this.contextUsage(this.currentProvider(), this.state.model);
     this.state.undo = this.undoState();
     this.state.changedFiles = this.changedRows().map(({ realPath: _, ...row }) => row);
@@ -2340,6 +2683,21 @@ function turnEnd(reply: ChatEntry & { role: "assistant" }): TurnEnd | undefined 
   }
 }
 
+/**
+ * `tools`, which hold `update_tasks`, as a request offers them: without it while the task list is off; while it is on,
+ * `run_script` says that a script cannot call it.
+ */
+function withTaskList(tools: readonly ToolSpec[], on: boolean): readonly ToolSpec[] {
+  if (!on) return tools.filter((tool) => tool !== UPDATE_TASKS_TOOL);
+  return tools.map((tool) => (tool === RUN_SCRIPT_TOOL ? RUN_SCRIPT_TOOL_WITH_TASKS : tool));
+}
+
+/** The current task list of `entries` as a request ends with it; `undefined` without one. */
+function sentTaskList(entries: readonly ChatEntry[]): string | undefined {
+  const tasks = currentTaskList(entries);
+  return tasks && taskListText(tasks);
+}
+
 function waitingReply(): ChatEntry & { role: "assistant" } {
   return { role: "assistant", reasoning: "", content: "", status: "waiting" };
 }
@@ -2367,7 +2725,10 @@ function loadedSkillRoots(entries: readonly ChatEntry[], discovered: readonly Sk
  */
 type StreamedTools = { body: readonly ToolSpec[] } | { native: readonly ToolDefinition[] };
 
-/** What a turn composes its requests' prompt from: the tools it offers, the instruction files, the skills, the mode. */
+/**
+ * What a turn composes its requests' prompt from: its tools before `withTaskList`, the instruction files, the skills,
+ * the mode.
+ */
 type PromptParts = {
   tools: readonly ToolSpec[];
   instructions: readonly InstructionFile[];
@@ -2375,24 +2736,26 @@ type PromptParts = {
   mode: Mode | undefined;
 };
 
-/** A request's system prompt, and its `tools` when native. */
-type RequestShape = { system: string; definitions: readonly ToolDefinition[] | undefined };
+/** The tools a request offers, its system prompt, and its `tools` field when native. */
+type RequestShape = { tools: readonly ToolSpec[]; system: string; definitions: readonly ToolDefinition[] | undefined };
 
 /**
  * What a turn does with a reply: `none`, its final answer; `call`, the call to run, its block at `start`-`end` of the
- * answer (empty at the end for a native call); `blocked`, a call to a tool Plan leaves out, its block ending at `end`;
+ * answer (empty at the end for a native call), and the reads that run after it (`followingReads`, none for a native
+ * call); `blocked`, a call to a tool Plan leaves out, its block ending at `end`;
  * `malformed`, a message for the model, `name` the step's tool name. `forged`: as in `ParsedReply`.
  */
 type ReplyReading =
   | { kind: "none" }
-  | { kind: "call"; name: string; args: Record<string, string>; start: number; end: number }
+  | (BodyCall & { following: readonly BodyCall[] })
   | { kind: "blocked"; name: string; end: number }
   | { kind: "malformed"; name: string; message: string; start: number; end: number; forged?: true };
 
 /** A body reply's `answer` read against `tools` (ADR 0001). */
 function readBodyReply(answer: string, tools: readonly ToolSpec[], mode: Mode | undefined): ReplyReading {
   const parsed = parseToolCall(answer, tools);
-  if (parsed.kind !== "malformed") return parsed;
+  if (parsed.kind === "none") return parsed;
+  if (parsed.kind === "call") return { ...parsed, following: followingReads(answer, parsed, tools) };
   // [!]: A forged result is no call: never named after the `<tool_result>` tag it may open with.
   const name = parsed.forged ? "unknown" : malformedToolName(answer, parsed);
   if (mode === "plan" && PLAN_BLOCKED_TOOLS.includes(name)) return { kind: "blocked", name, end: parsed.end };
@@ -2422,7 +2785,7 @@ function readNativeReply(
   }
   if (mode === "plan" && PLAN_BLOCKED_TOOLS.includes(call.name)) return { kind: "blocked", name, end };
   const read = readNativeCall(call.name, call.arguments, tools);
-  if (read.kind === "call") return { ...read, start: end, end };
+  if (read.kind === "call") return { ...read, start: end, end, following: [] };
   return { kind: "malformed", name, message: read.message, start: end, end };
 }
 

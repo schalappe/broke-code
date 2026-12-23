@@ -1,7 +1,7 @@
 /**
  * @module toolCalls
- * Body tool calls: the one call a reply's answer holds, read from its text, and a precise message for the model when
- * it is malformed. No `node:` or `vscode` import. Model-facing text is English and never localized.
+ * Body tool calls: the call a reply's answer holds, or its run of reads, read from its text, and a precise message for
+ * the model when it is malformed. No `node:` or `vscode` import. Model-facing text is English and never localized.
  */
 import { MASK, maskCode } from "./markdownCode";
 
@@ -34,6 +34,15 @@ export type ParsedReply =
   | { kind: "call"; name: string; args: Record<string, string>; start: number; end: number }
   | { kind: "malformed"; message: string; start: number; end: number; forged?: true };
 
+/** A body call that was read. */
+export type BodyCall = ParsedReply & { kind: "call" };
+
+/** The tools whose calls may follow one another in one reply: they change nothing and ask nothing (ADR 0001). */
+export const READ_RUN_TOOLS: readonly string[] = ["read_file", "list_files", "search"];
+
+/** Most reads one reply runs. */
+export const MAX_READS_PER_REPLY = 5;
+
 const OPENING_TAG = /<([a-z][a-z0-9_]*)>/g;
 const CLOSING_TAG = /<\/([a-z][a-z0-9_]*)>/g;
 const ARG_OPENING_TAG = /<([a-z][a-z0-9_]*)>/y;
@@ -42,8 +51,23 @@ const EXCERPT_LENGTH = 40;
 /** The malformed-call message of an empty answer: no final answer, and no call either. */
 export const EMPTY_REPLY = "Your reply was empty. Call a tool, or write your answer to the user.";
 
-/** The shape of any call, with placeholder names: for the system prompt and when the tool is unknown. */
-export const GENERIC_CALL_SHAPE = "<tool_name>\n<argument_name>value</argument_name>\n</tool_name>";
+/** The path of the example call: plainly an example, and most likely missing, so a copied call only gets an error. */
+const EXAMPLE_PATH = "path/to/example.txt";
+
+/**
+ * An example call for the system prompt, and for the messages that have no tool of their own to describe: `read_file`,
+ * which changes nothing, or else the first of `tools`, with its required arguments. Empty without a tool. [>]: Always a
+ * call that parses, never placeholder tags: models copied those as a call (ADR 0001, 2026-12-23).
+ */
+export function exampleCall(tools: readonly ToolSpec[]): string {
+  const tool = tools.find((tool) => tool.name === "read_file") ?? tools[0];
+  if (!tool) return "";
+  const required = tool.args.filter((arg) => arg.required);
+  return bodyCallBlock(
+    tool.name,
+    Object.fromEntries(required.map((arg) => [arg.name, arg.name === "path" ? EXAMPLE_PATH : "example"])),
+  );
+}
 
 /**
  * Tags a model trained on native tool calling puts around a call (Gemma on vLLM, ADR 0001, 2026-11-12). A wrapper
@@ -54,7 +78,12 @@ export const CALL_WRAPPERS: readonly string[] = ["tool_call", "tool_code"];
 /** How a tool result opens in the history. Only the extension writes one: a model that does invents the result. */
 export const TOOL_RESULT_OPENING = "<tool_result";
 
-const FORGED_RESULT = `Your reply holds a tool result you wrote yourself (${TOOL_RESULT_OPENING} …>). Only the extension writes tool results, after it runs your call: write the call alone, then stop and wait for its result.\nA call looks like this:\n${GENERIC_CALL_SHAPE}`;
+const FORGED_RESULT = `Your reply holds a tool result you wrote yourself (${TOOL_RESULT_OPENING} …>). Only the extension writes tool results, after it runs your call: write the call alone, then stop and wait for its result.`;
+
+/** What the model reads after a problem that names no known tool: the shape of a call, on an example. */
+function callShape(tools: readonly ToolSpec[]): string {
+  return `This example only shows the shape of a call:\n${exampleCall(tools)}`;
+}
 
 /**
  * The first call-shaped block of `answer`, read against `tools`. A block is call-shaped when its opening tag
@@ -66,7 +95,7 @@ const FORGED_RESULT = `Your reply holds a tool result you wrote yourself (${TOOL
  * ending past the wrapper's closing tag when only whitespace comes before it. A tool result the model wrote (a
  * `<tool_result` starting a line outside code, never itself a block) before the first block, or with no block at all,
  * makes the answer `malformed` and `forged`: the model invented a result, and an answer built on it is no final
- * answer. Anything after the first block is ignored.
+ * answer. Anything after the first block is ignored here; `followingReads` reads the rest of a run of reads.
  */
 export function parseToolCall(answer: string, tools: readonly ToolSpec[]): ParsedReply {
   // [>]: Models sometimes reason, then stop with no text; ending the turn there would leave the task undone.
@@ -76,7 +105,7 @@ export function parseToolCall(answer: string, tools: readonly ToolSpec[]): Parse
   const forged = forgedResultAt(answer, masked);
   const forgedReply: ParsedReply = {
     kind: "malformed",
-    message: FORGED_RESULT,
+    message: `${FORGED_RESULT}\n${callShape(tools)}`,
     start: forged,
     end: answer.length,
     forged: true,
@@ -111,7 +140,7 @@ export function parseToolCall(answer: string, tools: readonly ToolSpec[]): Parse
       const known = tools.map((tool) => tool.name).join(", ");
       return {
         kind: "malformed",
-        message: `<${name}> is not a known tool. The known tools are: ${known}.\nA call looks like this:\n${GENERIC_CALL_SHAPE}`,
+        message: `<${name}> is not a known tool. The known tools are: ${known}.\n${callShape(tools)}`,
         start,
         end: close + `</${name}>`.length,
       };
@@ -119,6 +148,25 @@ export function parseToolCall(answer: string, tools: readonly ToolSpec[]): Parse
     return readCall(answer, tool, start, bodyStart);
   }
   return forged === -1 ? { kind: "none" } : forgedReply;
+}
+
+/**
+ * The reads that run after `first`, the call `parseToolCall` found in `answer`, up to `MAX_READS_PER_REPLY` in all:
+ * while the call before is a read (`READ_RUN_TOOLS`), the next one when it is a read too with nothing but whitespace
+ * between them, on the same line or not. Anything else ends the run: prose, another tool, a forged result, a malformed call.
+ */
+export function followingReads(answer: string, first: BodyCall, tools: readonly ToolSpec[]): BodyCall[] {
+  const reads: BodyCall[] = [];
+  let last = first;
+  while (READ_RUN_TOOLS.includes(last.name) && reads.length + 1 < MAX_READS_PER_REPLY) {
+    const at = skipWhitespace(answer, last.end);
+    // [>]: Parsed from its own start, so a fence or a backtick in the value of the call before hides nothing.
+    const next = parseToolCall(answer.slice(at), tools);
+    if (next.kind !== "call" || next.start !== 0 || !READ_RUN_TOOLS.includes(next.name)) break;
+    last = { ...next, start: at, end: at + next.end };
+    reads.push(last);
+  }
+  return reads;
 }
 
 /**
@@ -175,34 +223,65 @@ function forgedResultAt(answer: string, masked: string): number {
 }
 
 /**
- * Whether a reply streaming `answer` should stop, scanning from `from` on: `cut` is the end of the complete call that
- * precedes a tool result opening the model wrote itself (anywhere), or the opening tag of another call (a known tool
- * or a wrapper, starting a line); past it nothing is read, since one call runs per reply. `scanned` is where the next
- * scan starts, so a stream scans its text once. An opening with no complete call before it (inside a `write_file`
+ * Whether a reply streaming `answer` should stop, scanning from `from` on: `cut` is the end of the complete call, or
+ * run of reads (`followingReads`), that precedes a tool result opening the model wrote itself (anywhere), or the
+ * opening tag of another call (a known tool or a wrapper, starting a line or with only whitespace since that call or
+ * run, or a known tool right after its wrapper), unless that opening may belong to the run's next read (`mayExtendRun`); past the cut nothing runs. `scanned` is where
+ * the next scan starts, so a stream scans its text once. An opening with no complete call before it (inside a `write_file`
  * value still streaming, or before any call) does not stop the reply.
  */
 export function replyCut(answer: string, tools: readonly ToolSpec[], from: number): { cut?: number; scanned: number } {
   const callNames = new Set([...tools.map((tool) => tool.name), ...CALL_WRAPPERS]);
-  const openings: number[] = [];
+  // [>]: `inline`: opens mid-line, so it counts only right after the call or run before it.
+  const openings: { index: number; inline: boolean }[] = [];
   for (
     let index = answer.indexOf(TOOL_RESULT_OPENING, from);
     index !== -1;
     index = answer.indexOf(TOOL_RESULT_OPENING, index + 1)
   ) {
-    openings.push(index);
+    openings.push({ index, inline: false });
   }
   const tags = new RegExp(OPENING_TAG.source, "g");
   tags.lastIndex = from;
   for (let match = tags.exec(answer); match !== null; match = tags.exec(answer)) {
-    if (callNames.has(match[1]!) && startsLine(answer, match.index)) openings.push(match.index);
+    if (!callNames.has(match[1]!)) continue;
+    const wrapped = CALL_WRAPPERS.some((name) => answer.startsWith(`<${name}>`, match.index - name.length - 2));
+    openings.push({ index: match.index, inline: !wrapped && !startsLine(answer, match.index) });
   }
-  for (const index of openings.sort((a, b) => a - b)) {
-    const parsed = parseToolCall(answer.slice(0, index), tools);
-    if (parsed.kind === "call") return { cut: parsed.end, scanned: index };
+  for (const { index, inline } of openings.sort((a, b) => a.index - b.index)) {
+    const before = answer.slice(0, index);
+    const first = parseToolCall(before, tools);
+    if (first.kind !== "call") continue;
+    const reads = followingReads(before, first, tools);
+    const last = reads.at(-1) ?? first;
+    if (inline && index !== skipWhitespace(answer, last.end)) continue;
+    const full = !READ_RUN_TOOLS.includes(last.name) || reads.length + 1 >= MAX_READS_PER_REPLY;
+    if (full || !mayExtendRun(answer, last.end, index, tools)) return { cut: last.end, scanned: index };
   }
   // [>]: An opening split across deltas starts within the last few characters; scan them again.
   const longest = Math.max(TOOL_RESULT_OPENING.length, ...[...callNames].map((name) => name.length + 2));
   return { scanned: Math.max(from, answer.length - longest + 1) };
+}
+
+/**
+ * Whether the opening at `index` of a streaming `answer` may belong to the read that follows a run ending at `end`: it
+ * opens that read or its wrapper, or it sits inside an argument value of that read, not closed yet.
+ */
+function mayExtendRun(answer: string, end: number, index: number, tools: readonly ToolSpec[]): boolean {
+  const at = skipWhitespace(answer, end);
+  const wrapper = CALL_WRAPPERS.find((name) => answer.startsWith(`<${name}>`, at));
+  // [>]: What the wrapper holds has not streamed yet: the opening inside it decides.
+  if (wrapper !== undefined && index === at) return true;
+  const start = wrapper === undefined ? at : skipWhitespace(answer, at + `<${wrapper}>`.length);
+  const tool = tools.find((tool) => READ_RUN_TOOLS.includes(tool.name) && answer.startsWith(`<${tool.name}>`, start));
+  if (!tool) return false;
+  if (index === start) return true;
+  const block = answer.slice(start, index);
+  const close = `</${tool.name}>`;
+  // [>]: A read that already closed is malformed, or it would be in the run.
+  if (block.includes(close)) return false;
+  const read = readArgs(block + close, tool, `<${tool.name}>`.length);
+  return "problem" in read && read.openValue === true;
 }
 
 /**
@@ -216,8 +295,8 @@ export function describeTool(tool: ToolSpec): string {
 
 /**
  * The argument values of the call to `tool` whose body starts at `bodyStart` in `answer`, and where its block ends,
- * past the `</tool>` after the last value; or the first problem found and where. A value ends at the first closing
- * tag of its argument that closes no `<name>` opened inside the value and is followed only by whitespace, then the
+ * past the `</tool>` after the last value; or the first problem found and where (`openValue`: a value that never
+ * closes). A value ends at the first closing tag of its argument that closes no `<name>` opened inside the value and is followed only by whitespace, then the
  * call's closing tag or the opening tag of an argument of the tool, its own included. So a value may hold angle
  * brackets, code fences, other tools' tags, the call's own closing tag, the tags of another argument, its own tags in
  * pairs, and its own closing tag followed by anything else, while an argument written twice, closed or not, is
@@ -228,7 +307,7 @@ function readArgs(
   answer: string,
   tool: ToolSpec,
   bodyStart: number,
-): { args: Record<string, string>; end: number } | { problem: string; at: number } {
+): { args: Record<string, string>; end: number } | { problem: string; at: number; openValue?: true } {
   const callClose = `</${tool.name}>`;
   const args: Record<string, string> = {};
   let index = skipWhitespace(answer, bodyStart);
@@ -248,7 +327,8 @@ function readArgs(
     const valueStart = index + `<${name}>`.length;
     const valueEnd = valueEndOf(answer, tool, name, valueStart);
     if (valueEnd === -1) {
-      return { problem: `The <${name}> argument tag never closes: end its value with </${name}>.`, at: index };
+      const problem = `The <${name}> argument tag never closes: end its value with </${name}>.`;
+      return { problem, at: index, openValue: true };
     }
     const value = answer.slice(valueStart, valueEnd);
     const oneLine = tool.args.some((arg) => arg.name === name && arg.oneLine);
@@ -485,8 +565,8 @@ function describeArgs(tool: ToolSpec): string {
 }
 
 /**
- * The body call block of a native call, for a request that carries no `tools` (ADR 0009): one child tag per argument,
- * in the order given. The model reads it as its own call, never the parser.
+ * The body call block of a call, one child tag per argument, in the order given: a native call in a request that
+ * carries no `tools` (ADR 0009), which the model reads as its own call, never the parser; and `exampleCall`'s.
  */
 export function bodyCallBlock(name: string, args: Readonly<Record<string, string>>): string {
   return [`<${name}>`, ...Object.entries(args).map(([arg, value]) => `<${arg}>${value}</${arg}>`), `</${name}>`].join(

@@ -960,6 +960,51 @@ describe("approval", () => {
       expect(posted).toEqual([{ type: "approve", id: 8 }]);
     });
 
+    describe("Always run", () => {
+      const offered = { ...commandApproval, alwaysRun: true as const };
+      const entries: ChatEntry[] = [{ role: "user", content: "Hi", mentions: [] }, running];
+
+      test("shows only when the host offers it, its tooltip saying later runs go without asking, in the sandbox", () => {
+        expect(commandTurn([running], commandApproval)).not.toContain("Always run");
+        const html = commandTurn([running], offered);
+        expect(html).toContain(">Always run<");
+        expect(html).toContain("later without asking, in the sandbox that keeps writes inside the workspace");
+      });
+
+      test("a click posts the request id alone; ⌘Enter still runs once and ⌘Backspace rejects", async () => {
+        const { act } = await import("react");
+        await withPanel(stateWith(true, { entries, approval: offered }), async ({ textarea, click }) => {
+          const press = (key: string) =>
+            act(async () => {
+              window.dispatchEvent(
+                new KeyboardEvent("keydown", { key, metaKey: true, bubbles: true, cancelable: true }),
+              );
+            });
+          await click("Always run");
+          textarea.focus();
+          await press("Enter");
+          await press("Backspace");
+          expect(posted).toEqual([
+            { type: "alwaysRun", id: 8 },
+            { type: "approve", id: 8 },
+            { type: "reject", id: 8 },
+          ]);
+        });
+      });
+
+      test("from the message box, Shift+Tab reaches Reject, then Run, then Always run, then the reason", async () => {
+        await withPanel(stateWith(true, { entries, approval: offered }), async ({ host, textarea }) => {
+          const focusable = [
+            ...host.querySelectorAll<HTMLElement>("button, select, textarea, input, a[href], summary"),
+          ];
+          const box = focusable.indexOf(textarea);
+          const buttons = focusable.slice(box - 3, box).map((element) => element.textContent);
+          expect(buttons).toEqual(["Always run", "Run", "Reject"]);
+          expect(focusable[box - 4]?.className).toBe("approval-reason");
+        });
+      });
+    });
+
     test("a finished command shows the command, its exit code, and the result's size", () => {
       const step = (status: "ok" | "error", text: string): ChatEntry => ({
         role: "tool",
@@ -1893,7 +1938,7 @@ describe("mode selector", () => {
   });
 
   test("away from Ask, a line under the composer says what the mode does and describes the selector", async () => {
-    const AUTO_EDIT = "Changes are written without asking. Commands still wait for Run.";
+    const AUTO_EDIT = "Changes are written without asking. Commands still wait for Run, except those you always run.";
     await withPanel(stateWith(true), async ({ host, show }) => {
       expect(host.querySelector(".mode-hint")).toBeNull();
       expect(modeSelect(host).hasAttribute("aria-describedby")).toBe(false);
@@ -3747,6 +3792,48 @@ describe("queued messages", () => {
   });
 });
 
+describe("task list", () => {
+  const taskList = [
+    { text: "Read", state: "done" as const },
+    { text: "Fix", state: "current" as const },
+  ];
+
+  test("shows between the conversation and the message box, and opens on a click", async () => {
+    await withPanel(stateWith(true, { entries: hi, taskList }), async ({ host, textarea, show }) => {
+      const block = host.querySelector<HTMLDetailsElement>("details.task-list")!;
+      const follows = (a: Element, b: Element) => (a.compareDocumentPosition(b) & 4) !== 0;
+      expect(follows(host.querySelector(".message.assistant")!, block)).toBe(true);
+      expect(follows(block, textarea)).toBe(true);
+      expect(block.open).toBe(false);
+      await act(async () => block.querySelector("summary")!.click());
+      expect(block.open).toBe(true);
+      // [>]: A later state of the same conversation keeps it open.
+      await show(stateWith(true, { entries: hi, taskList: [taskList[0]!, { text: "Test", state: "current" }] }));
+      expect(host.querySelector<HTMLDetailsElement>("details.task-list")!.open).toBe(true);
+      await show(stateWith(true, { entries: hi }));
+      expect(host.querySelector(".task-list")).toBeNull();
+    });
+  });
+
+  test("with an approval open, nothing of it comes between Reject and the message box in the tab order", async () => {
+    const answer = "<write_file>\n<path>a.ts</path>\n<content>\nx\n</content>\n</write_file>";
+    const writing: ChatEntry = {
+      role: "assistant",
+      reasoning: "",
+      content: answer,
+      status: "streaming",
+      call: { name: "write_file", args: { path: "a.ts", content: "x" }, start: 0, end: answer.length },
+    };
+    const approval = { id: 1, kind: "write" as const, tool: "write_file", summary: "a.ts" };
+    await withPanel(stateWith(true, { entries: [hi[0]!, writing], approval, taskList }), async ({ host, textarea }) => {
+      const focusable = [
+        ...host.querySelectorAll<HTMLElement>("button, select, textarea, input, a[href], summary, ol[tabindex]"),
+      ].filter((element) => element.getAttribute("tabindex") !== "-1");
+      expect(focusable[focusable.indexOf(textarea) - 1]?.textContent).toBe("Reject");
+    });
+  });
+});
+
 describe("undo changes", () => {
   const writeAnswer = "Writing.\n<write_file>\n<path>a.ts</path>\n<content>\nx\n</content>\n</write_file>";
   /** A turn that wrote `a.ts` and answered "Done.", then a turn answered "Other.". */
@@ -4013,9 +4100,9 @@ describe("retry and continue", () => {
     }
   });
 
-  test("Continue shows only after Stop, a step-limit halt, or a malformed-calls halt", () => {
+  test("Continue shows only after Stop or a halt other than a full context", () => {
     expect(html([question, reply("stopped")])).toContain(CONTINUE);
-    for (const haltReason of ["stepLimit", "malformedCalls"] as const) {
+    for (const haltReason of ["stepLimit", "malformedCalls", "repeatedErrors", "repeatedReads"] as const) {
       const shown = html([question, reply("halted", { haltReason }), readStep]);
       expect(count(shown, CONTINUE)).toBe(1);
       expect(shown).toContain(RETRY);
@@ -4694,6 +4781,54 @@ describe("live region", () => {
   });
 });
 
+describe("a reply with three reads", () => {
+  const block = (path: string) => `<read_file>\n<path>${path}</path>\n</read_file>`;
+  const paths = ["a.ts", "b.ts", "c.ts"];
+  const reply = (status: Reply["status"], count: number): ChatEntry => {
+    const content = `Reading.\n${paths.slice(0, count).map(block).join("\n")}`;
+    const call = { name: "read_file", args: { path: "a.ts" }, start: 9, end: content.length };
+    return { role: "assistant", reasoning: "", content, status, call };
+  };
+  const steps = paths.map((path): ChatEntry & { role: "tool" } => ({
+    role: "tool",
+    name: "read_file",
+    args: { path },
+    status: "ok",
+    text: path,
+  }));
+  const user: ChatEntry = { role: "user", content: "Go", mentions: [] };
+  const render = (extra: Partial<ChatState>) =>
+    renderToStaticMarkup(<App state={stateWith(true, extra)} language="en" />);
+  const count = (html: string, part: string) => html.split(part).length - 1;
+
+  test("shows the narration without the call blocks, then one row per read inside the reply", () => {
+    const next: ChatEntry = { role: "assistant", reasoning: "", content: "", status: "waiting" };
+    const html = render({ entries: [user, reply("done", 3), ...steps, next] });
+    expect(html).toContain("Reading.");
+    expect(html).not.toContain("&lt;read_file&gt;");
+    for (const path of paths) expect(count(html, `class="step-arg">${path}<`)).toBe(1);
+    expect(count(html, 'class="message assistant"')).toBe(2);
+  });
+
+  test("live: the completed reads, then the one running", () => {
+    const call = { name: "read_file", args: { path: "c.ts" } };
+    const html = render({
+      entries: [user, reply("streaming", 2)],
+      readRun: { steps: steps.slice(0, 2), call },
+      callRunning: true,
+    });
+    const at = ["a.ts<", "b.ts<", "c.ts<", "running…"].map((part) => html.indexOf(part));
+    expect(at.every((index) => index !== -1)).toBe(true);
+    expect([...at].sort((x, y) => x - y)).toEqual(at);
+    expect(count(html, "running…")).toBe(1);
+  });
+
+  test("folded, each read counts as a step", () => {
+    const done: ChatEntry = { role: "assistant", reasoning: "", content: "Done.", status: "done" };
+    expect(render({ entries: [user, reply("done", 3), ...steps, done] })).toContain("Read 3 files");
+  });
+});
+
 describe("a script's tool group", () => {
   const code = "const a = await read_file({ path: 'a.ts' });\nawait edit_file({ path: 'a.ts', old: 'x', new: 'y' });";
   const content = `Renaming.\n<run_script>\n<code>\n${code}\n</code>\n</run_script>`;
@@ -4762,6 +4897,16 @@ describe("a script's tool group", () => {
     expect(count(html, 'class="decision"')).toBe(1);
   });
 
+  test("live: a command's approval shows the folder the script named, as a direct call's does", () => {
+    const decision = (named: { cwd?: string }) => {
+      const approval = { id: 7, kind: "command" as const, tool: "run_command", summary: "bun test", ...named };
+      const html = renderScript([reply("streaming")], { approval });
+      return html.slice(html.indexOf('class="decision"'));
+    };
+    expect(decision({ cwd: "lib/sub" })).toContain('<span class="step-arg">in lib/sub</span>');
+    expect(decision({})).not.toContain('class="step-arg"');
+  });
+
   test("saved: each step once, the calls after the script's row, then the script's own result", () => {
     const html = renderScript([reply("done"), read, edit, own, done]);
     const at = order(html, ['class="step-arg">2 lines<', ">read_file<", ">edit_file<", "ok, 1 line", "Done."]);
@@ -4796,5 +4941,96 @@ describe("a script's tool group", () => {
     const fold = html.slice(html.indexOf('class="turn-fold"'), html.indexOf("Done."));
     expect(fold).toContain('class="script-steps"');
     expect(count(fold, ">edit_file<")).toBe(1);
+  });
+});
+
+describe("the check command", () => {
+  const FAILING = "The check command still fails: it failed the last time it ran.";
+  const reply = (content: string, status: Reply["status"] = "done"): ChatEntry => ({
+    role: "assistant",
+    reasoning: "",
+    content,
+    status,
+  });
+  const wrote: ChatEntry = {
+    role: "tool",
+    name: "write_file",
+    args: { path: "a.ts" },
+    status: "ok",
+    text: "Wrote a.ts.",
+    approval: "auto",
+  };
+  const check = (code: number): ChatEntry => ({
+    role: "tool",
+    name: "check_command",
+    args: { command: "bun test" },
+    status: code === 0 ? "ok" : "error",
+    text: `exit code ${code}\nstdout: (empty)\nstderr: (empty)`,
+    approval: "auto",
+  });
+
+  function renderTurn(entries: ChatEntry[], extra: Partial<ChatState> = {}): string {
+    const state: ChatState = {
+      providers: ["P"],
+      skipped: [],
+      skillWarnings: [],
+      ...unsaved,
+      provider: "P",
+      models: { status: "loaded", models: ["m"] },
+      model: "m",
+      reasoningEffort: undefined,
+      entries: [{ role: "user", content: "Fix it", mentions: [] }, reply("Writing."), wrote, ...entries],
+      ...extra,
+    };
+    return renderToStaticMarkup(<App state={state} language="en" />);
+  }
+
+  test("a pass is an automatic row under the answer, which keeps the turn's actions, and marks nothing", () => {
+    const html = renderTurn([reply("Done."), check(0)]);
+    const row = html.slice(html.indexOf("Done."));
+    expect(row).toContain('class="step-tool">check_command<');
+    expect(row).toContain('<code class="step-command">bun test</code>');
+    expect(row).toContain('class="step-status">automatic, exit code 0, 3 lines<');
+    expect(row).toContain(">Retry<");
+    expect(html).not.toContain("check-failed");
+  });
+
+  test("a turn that ends on a failing check says so under its last answer, its earlier steps folded", () => {
+    const html = renderTurn([reply("Done."), check(1), reply("The test is wrong.")]);
+    const answer = html.indexOf("The test is wrong.");
+    expect(html.slice(0, answer)).toContain("1 failed (check_command)");
+    expect(html.slice(0, answer)).toContain('class="step-status failed">automatic, exit code 1, 3 lines<');
+    expect(html.slice(answer)).toContain(`<p class="mark check-failed">${FAILING}</p>`);
+    expect(html.split(FAILING)).toHaveLength(2);
+  });
+
+  test("the mark stays on that turn once another follows, and waits while the turn goes on", () => {
+    const next: ChatEntry = { role: "user", content: "Next", mentions: [] };
+    const later = renderTurn([reply("Done."), check(1), reply("Blocked."), next, reply("Hi.")]);
+    expect(later.split(FAILING)).toHaveLength(2);
+    expect(later.indexOf(FAILING)).toBeLessThan(later.indexOf("Next"));
+    expect(renderTurn([reply("Done."), check(1), reply("Fixing", "streaming")])).not.toContain(FAILING);
+    expect(renderTurn([reply("Done."), check(1), reply("Fixed."), check(0)])).not.toContain(FAILING);
+  });
+
+  test("a check that never ran says why", () => {
+    const denied: ChatEntry = {
+      role: "tool",
+      name: "check_command",
+      args: { command: "sudo make" },
+      status: "error",
+      text: 'The check command matches "sudo", a denied command. Nothing ran.',
+    };
+    expect(renderTurn([reply("Done."), denied])).toContain(
+      '<p class="mark check-failed">The check command did not run: The check command matches &quot;sudo&quot;, a denied command. Nothing ran.</p>',
+    );
+  });
+
+  test("while it runs, its row shows under the answer in flight", () => {
+    const html = renderTurn([reply("Done.", "streaming")], { checkRunning: "bun test" });
+    const row = html.slice(html.indexOf("Done."));
+    expect(row).toContain('class="step-tool">check_command<');
+    expect(row).toContain("running…");
+    expect(row).not.toContain("streaming-mark");
   });
 });
