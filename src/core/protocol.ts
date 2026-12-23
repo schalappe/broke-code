@@ -84,6 +84,12 @@ export type PendingApproval = {
 export type PendingQuestion = { id: number; question: string; options: string[] };
 
 /**
+ * A task of the agent's task list (ADR 0010). `current`: the one in progress, at most one per list. `text`: one line, as
+ * the model wrote it.
+ */
+export type Task = { text: string; state: "open" | "current" | "done" };
+
+/**
  * The skill a user message loads with `/<name>`: `loaded` when its text reached the model, `failed` when its `SKILL.md`
  * could not be read at send, and the model got a notice instead.
  */
@@ -314,6 +320,11 @@ export type ChatState = {
   approval?: PendingApproval;
   /** The question the reply in flight waits on; never beside `approval`, for the same reason. */
   question?: PendingQuestion;
+  /**
+   * The current task list of the conversation shown (`currentTaskList`), derived from its entries; absent without one,
+   * and while the task list is off.
+   */
+  taskList?: Task[];
   /**
    * The call of the reply in flight is running: set as the call shows when its tool never asks (`ToolSpec.asks`), and
    * once its approval is accepted, by the user or auto-approve. False before a tool that asks opens its request, while

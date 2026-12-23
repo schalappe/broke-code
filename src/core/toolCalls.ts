@@ -51,8 +51,23 @@ const EXCERPT_LENGTH = 40;
 /** The malformed-call message of an empty answer: no final answer, and no call either. */
 export const EMPTY_REPLY = "Your reply was empty. Call a tool, or write your answer to the user.";
 
-/** The shape of any call, with placeholder names: for the system prompt and when the tool is unknown. */
-export const GENERIC_CALL_SHAPE = "<tool_name>\n<argument_name>value</argument_name>\n</tool_name>";
+/** The path of the example call: plainly an example, and most likely missing, so a copied call only gets an error. */
+const EXAMPLE_PATH = "path/to/example.txt";
+
+/**
+ * An example call for the system prompt, and for the messages that have no tool of their own to describe: `read_file`,
+ * which changes nothing, or else the first of `tools`, with its required arguments. Empty without a tool. [>]: Always a
+ * call that parses, never placeholder tags: models copied those as a call (ADR 0001, 2026-12-23).
+ */
+export function exampleCall(tools: readonly ToolSpec[]): string {
+  const tool = tools.find((tool) => tool.name === "read_file") ?? tools[0];
+  if (!tool) return "";
+  const required = tool.args.filter((arg) => arg.required);
+  return bodyCallBlock(
+    tool.name,
+    Object.fromEntries(required.map((arg) => [arg.name, arg.name === "path" ? EXAMPLE_PATH : "example"])),
+  );
+}
 
 /**
  * Tags a model trained on native tool calling puts around a call (Gemma on vLLM, ADR 0001, 2026-11-12). A wrapper
@@ -63,7 +78,12 @@ export const CALL_WRAPPERS: readonly string[] = ["tool_call", "tool_code"];
 /** How a tool result opens in the history. Only the extension writes one: a model that does invents the result. */
 export const TOOL_RESULT_OPENING = "<tool_result";
 
-const FORGED_RESULT = `Your reply holds a tool result you wrote yourself (${TOOL_RESULT_OPENING} …>). Only the extension writes tool results, after it runs your call: write the call alone, then stop and wait for its result.\nA call looks like this:\n${GENERIC_CALL_SHAPE}`;
+const FORGED_RESULT = `Your reply holds a tool result you wrote yourself (${TOOL_RESULT_OPENING} …>). Only the extension writes tool results, after it runs your call: write the call alone, then stop and wait for its result.`;
+
+/** What the model reads after a problem that names no known tool: the shape of a call, on an example. */
+function callShape(tools: readonly ToolSpec[]): string {
+  return `This example only shows the shape of a call:\n${exampleCall(tools)}`;
+}
 
 /**
  * The first call-shaped block of `answer`, read against `tools`. A block is call-shaped when its opening tag
@@ -85,7 +105,7 @@ export function parseToolCall(answer: string, tools: readonly ToolSpec[]): Parse
   const forged = forgedResultAt(answer, masked);
   const forgedReply: ParsedReply = {
     kind: "malformed",
-    message: FORGED_RESULT,
+    message: `${FORGED_RESULT}\n${callShape(tools)}`,
     start: forged,
     end: answer.length,
     forged: true,
@@ -120,7 +140,7 @@ export function parseToolCall(answer: string, tools: readonly ToolSpec[]): Parse
       const known = tools.map((tool) => tool.name).join(", ");
       return {
         kind: "malformed",
-        message: `<${name}> is not a known tool. The known tools are: ${known}.\nA call looks like this:\n${GENERIC_CALL_SHAPE}`,
+        message: `<${name}> is not a known tool. The known tools are: ${known}.\n${callShape(tools)}`,
         start,
         end: close + `</${name}>`.length,
       };
@@ -545,8 +565,8 @@ function describeArgs(tool: ToolSpec): string {
 }
 
 /**
- * The body call block of a native call, for a request that carries no `tools` (ADR 0009): one child tag per argument,
- * in the order given. The model reads it as its own call, never the parser.
+ * The body call block of a call, one child tag per argument, in the order given: a native call in a request that
+ * carries no `tools` (ADR 0009), which the model reads as its own call, never the parser; and `exampleCall`'s.
  */
 export function bodyCallBlock(name: string, args: Readonly<Record<string, string>>): string {
   return [`<${name}>`, ...Object.entries(args).map(([arg, value]) => `<${arg}>${value}</${arg}>`), `</${name}>`].join(

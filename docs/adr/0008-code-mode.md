@@ -142,3 +142,9 @@ On local Ollama, 10 runs per cell (`docs/eval.md`, "Code Mode"):
   rows of their own and sends their results, file text included. Accepted for an experimental setting.
 - Undo stays memory-only, as for direct calls; a reload restores the rows and their saved `undone` marks.
 - Windows and Linux stay out of scope (v1 is macOS only); so do background scripts and a script API beyond the tools.
+
+## Addendum (2026-12-23): a script cannot call `update_tasks`
+
+Requested by the maintainer (schalappe). The experimental task list's tool (ADR 0010) joins `run_script`, `load_skill`,
+and `ask_user` among the tools a script never calls: the list is read from the steps of the model's own replies.
+The description of `run_script` says so only in a send that offers `update_tasks`; in any other, it is unchanged.

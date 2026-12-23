@@ -1,10 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { RUN_COMMAND_TOOL } from "./commands";
+import { MODES } from "./protocol";
 import { RUN_SCRIPT_TOOL } from "./script";
 import { LOAD_SKILL_TOOL } from "./skills";
 import type { Skill } from "./systemPrompt";
 import { composeSummaryPrompt, composeSystemPrompt, offeredTools } from "./systemPrompt";
-import { describeTool, type ToolSpec } from "./toolCalls";
+import { describeTool, exampleCall, parseToolCall, type ToolSpec } from "./toolCalls";
 import { READ_TOOLS } from "./tools";
 import { WRITE_TOOLS } from "./writeTools";
 
@@ -49,9 +50,9 @@ describe("composeSystemPrompt", () => {
   test("states the role, the call format, and the rules before the tools", () => {
     const prompt = composeSystemPrompt(TOOLS, [], []);
     const role = prompt.indexOf("coding agent");
-    const format = prompt.indexOf("<tool_name>\n<argument_name>");
+    const format = prompt.indexOf(`\n${exampleCall(TOOLS)}\n`);
     const rules = prompt.indexOf("one call per reply");
-    const tools = prompt.indexOf("<read_file>");
+    const tools = prompt.indexOf("# Tools");
     expect(prompt.startsWith("You are a coding agent")).toBe(true);
     expect(role).toBeLessThan(format);
     expect(format).toBeLessThan(rules);
@@ -113,6 +114,25 @@ describe("composeSystemPrompt", () => {
     expect(withScript.split("# Tools")[0]).not.toContain("run_script");
     const section = `\n\n## run_script\n\n${RUN_SCRIPT_TOOL.description}\n\n${describeTool(RUN_SCRIPT_TOOL)}`;
     expect(withScript).toBe(without + section);
+  });
+
+  test("shows a valid read_file call as the example in every mode and with run_script, never placeholder tags", () => {
+    const all = [...READ_TOOLS, ...WRITE_TOOLS, RUN_COMMAND_TOOL, LOAD_SKILL_TOOL];
+    for (const tools of [all, [...all, RUN_SCRIPT_TOOL]]) {
+      for (const mode of [undefined, ...MODES]) {
+        const offered = offeredTools(tools, [], mode);
+        const prompt = composeSystemPrompt(offered, [], [], mode);
+        const format = prompt.slice(prompt.indexOf("# Tool calls"), prompt.indexOf("# Rules"));
+        expect(format).toContain("This example only shows the shape");
+        expect(parseToolCall(format, offered)).toMatchObject({
+          kind: "call",
+          name: "read_file",
+          args: { path: "path/to/example.txt" },
+        });
+        expect(prompt).not.toContain("<tool_name>");
+        expect(prompt).not.toContain("<argument_name>");
+      }
+    }
   });
 
   test("never shows the format inside a code fence", () => {
@@ -242,6 +262,7 @@ describe("composeSystemPrompt for a native request (ADR 0009)", () => {
     expect(prompt).not.toContain("# Tool calls");
     expect(prompt).not.toContain("# Tools");
     expect(prompt).not.toContain("<read_file>");
+    expect(prompt).not.toContain("path/to/example.txt");
     expect(prompt).not.toContain("code fence");
   });
 

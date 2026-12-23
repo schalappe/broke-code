@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import {
   bodyCallBlock,
+  exampleCall,
   followingReads,
-  GENERIC_CALL_SHAPE,
   type ParsedReply,
   parseToolCall,
   readNativeCall,
@@ -217,7 +217,7 @@ describe("parseToolCall on a malformed call", () => {
     const message = malformedMessage(answer);
     expect(message).toContain("<delete_file>");
     expect(message).toContain("read_file, write_file");
-    expect(message).toContain(GENERIC_CALL_SHAPE);
+    expect(message).toEndWith(`\n${exampleCall(TOOLS)}`);
   });
 
   test("reports a closed HTML-looking block at a line start as an unknown tool", () => {
@@ -692,6 +692,36 @@ describe("parseToolCall: wrappers and forged results (ADR 0001, 2026-11-12)", ()
     expect(parseToolCall(`${call}\n${result}`, TOOLS)).toMatchObject({ kind: "call", end: call.length });
     expect(parseToolCall("A <tool_results> table.", TOOLS)).toEqual({ kind: "none" });
     expect(parseToolCall("<tool_results>\nnone\n", TOOLS)).toEqual({ kind: "none" });
+  });
+});
+
+describe("exampleCall", () => {
+  test("is a read_file call with its required argument only, wherever read_file stands among the tools", () => {
+    for (const tools of [TOOLS, [...TOOLS].reverse()]) {
+      const example = exampleCall(tools);
+      expect(parseToolCall(example, tools)).toEqual({
+        kind: "call",
+        name: "read_file",
+        args: { path: "path/to/example.txt" },
+        start: 0,
+        end: example.length,
+      });
+    }
+  });
+
+  test("without read_file, is a valid call of the first tool with every required argument", () => {
+    const listAll: ToolSpec = { name: "list_all", description: "List.", args: [] };
+    const tools = [TOOLS[1]!, listAll];
+    expect(parseToolCall(exampleCall(tools), tools)).toMatchObject({
+      kind: "call",
+      name: "write_file",
+      args: { path: "path/to/example.txt", content: "example" },
+    });
+    expect(parseToolCall(exampleCall([listAll]), tools)).toMatchObject({ kind: "call", name: "list_all", args: {} });
+  });
+
+  test("ends the forged-result message", () => {
+    expect(malformedMessage("<tool_result>\ninvented\n</tool_result>")).toEndWith(`\n${exampleCall(TOOLS)}`);
   });
 });
 

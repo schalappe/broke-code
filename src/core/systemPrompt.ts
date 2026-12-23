@@ -7,7 +7,7 @@
  * never localized.
  */
 import type { Mode } from "./protocol";
-import { describeTool, GENERIC_CALL_SHAPE, MAX_READS_PER_REPLY, type ToolSpec } from "./toolCalls";
+import { describeTool, exampleCall, MAX_READS_PER_REPLY, type ToolSpec } from "./toolCalls";
 
 /** An instruction file, such as an `AGENTS.md`: `label` names it in the prompt, `text` goes in verbatim. */
 export type InstructionFile = { label: string; text: string };
@@ -37,9 +37,7 @@ export const PLAN_BLOCKED_TOOLS: readonly string[] = ["write_file", "edit_file",
 const FORMAT = [
   "# Tool calls",
   "",
-  "To use a tool, write a tool call in your reply: a tag named after the tool, holding one tag per argument. Write each value as raw text, with no escaping. Start the call at the beginning of a line. For example:",
-  "",
-  GENERIC_CALL_SHAPE,
+  "To use a tool, write a tool call in your reply: a tag named after the tool, holding one tag per argument. Write each value as raw text, with no escaping. Start the call at the beginning of a line. This example only shows the shape; write the tool and the values your task needs:",
 ].join("\n");
 
 const RULES = [
@@ -77,6 +75,8 @@ const TOOL_RULES: Record<string, string> = {
     "- When the request names one thing and several distinct ones match it, such as two functions defined with the same name in two files (two different functions, not one), call ask_user to ask which before any write instead of changing them all or picking one yourself; otherwise do not ask.",
   load_skill:
     "- Read a loaded skill's files with read_file, list_files, or search by the absolute path the load_skill result gives. A skill folder outside the workspace is read-only.",
+  update_tasks:
+    "- For a task of three or more steps, call update_tasks with the whole list before the first step, then again as each step ends. Skip it for a simple request.",
 };
 
 const SKILLS_INTRO =
@@ -97,7 +97,7 @@ export function offeredTools(tools: readonly ToolSpec[], skills: readonly Skill[
 
 /**
  * The system prompt for `tools`, the `skills` listed to the model, and the `instructions` files, in order. The rules of
- * `write_file`, `edit_file`, `run_command`, `ask_user`, and `load_skill` follow the general rules when those tools are
+ * `write_file`, `edit_file`, `run_command`, `ask_user`, `load_skill`, and `update_tasks` follow the general rules when those tools are
  * listed; `run_script` has none, its description carries its guidance alone. Without a listed skill or a file, it ends
  * after the tools. In Plan mode (`mode` `plan`) the role says the agent reads files, and the Plan paragraph follows it; without a mode, or in Ask or Auto-edit, the prompt is the same,
  * byte for byte. `tools` are listed as given: `offeredTools` leaves out those of the mode. With `native` (ADR 0009),
@@ -121,7 +121,7 @@ export function composeSystemPrompt(
     ...tools.flatMap((tool) => (Object.hasOwn(TOOL_RULES, tool.name) ? [TOOL_RULES[tool.name]] : [])),
   ];
   const role = mode === "plan" ? [PLAN_ROLE, PLAN] : [ROLE];
-  const format = native ? [] : [FORMAT];
+  const format = native ? [] : [FORMAT, exampleCall(tools)];
   const listed = native ? [] : toolList;
   return [...role, ...format, rules.join("\n"), ...listed, ...skillSection(skills), ...files].join("\n\n");
 }

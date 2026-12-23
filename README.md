@@ -413,8 +413,9 @@ Auto-edit or Full access in one window applies to every window and project. A wo
 it. The selector is disabled while the agent works.
 
 The fourth mode, **Plan**, asks the agent for a plan instead of changes. The agent gets only the tools that change
-nothing (**read_file**, **list_files**, **search**, **ask_user**, **load_skill** when a skill is listed, and
-**run_script** when [Code Mode](#code-mode-experimental) is on). It answers with a plan of the
+nothing (**read_file**, **list_files**, **search**, **ask_user**, **load_skill** when a skill is listed,
+**run_script** when [Code Mode](#code-mode-experimental) is on, and **update_tasks** when the
+[task list](#task-list-experimental) is on). It answers with a plan of the
 changes, file by file, in order. broke-code writes nothing and runs no command. If the model still tries to write or
 run a command, the chat shows a failed step that says the tool is not available in Plan mode, and the model goes on.
 
@@ -628,6 +629,27 @@ request that names one of two same-named functions was settled correctly in 7 to
 without it; whether Code Mode lowers that is not settled. The models of an internal service are not measured. A
 conversation from Code Mode, opened by an older broke-code version, shows the script's calls as ordinary steps.
 The setting may change or be removed in a later version.
+
+### Task list (experimental)
+
+A small model can lose track during a long task. With the task list on, the agent can write down the steps of the task
+and check them off as it goes. It is off by default. To turn it on, set `brokeCode.taskList` to `true` in your **user**
+settings. A workspace `settings.json` cannot turn it on.
+
+```json
+"brokeCode.taskList": true
+```
+
+- The agent then has one more tool, **update_tasks**, in every mode, Plan included. It changes no file and asks you
+  nothing. The agent is told to skip it for a simple request.
+- The current list shows above the message box, on one line: the task in progress and how many are done. Click it to see
+  every task. It goes away once every task is done and the turn has ended.
+- Each request of an agent turn ends with the list while it is shown, so the model keeps it in view after `/compact`
+  too, and in a conversation you open again. The request `/compact` itself sends does not hold it.
+- Each update takes one reply and one tool step, so a turn can be longer and use more tokens.
+
+Known limits. The task list has not been measured on any model with broke-code (`docs/eval.md`). The setting may change
+or be removed in a later version.
 
 ### Retry or continue a turn
 

@@ -371,6 +371,17 @@ describe("the check command at the end of a turn", () => {
     expect(events.at(-1)).toEqual({ kind: "turnEnded", status: "done", summary: false, empty: false });
   });
 
+  test("a long failure is cut to the result budget and keeps its end", async () => {
+    const long = "yes 0123456789012345678901234567890123456789 | head -n 1900; echo LAST; exit 1";
+    const { controller, state } = await checked(long, [write("a.txt", "bad"), "Done.", "It still fails."]);
+    await controller.send("go");
+    const step = state().entries.find((entry) => entry.role === "tool" && entry.name === "check_command");
+    const text = step?.role === "tool" ? step.text : "";
+    expect(text).toContain("LAST");
+    // [>]: A fifth of the default 32,768-token context at 4 characters per token, then the check's own sentence.
+    expect(text.length).toBeLessThan(27_000);
+  });
+
   test("an explanation without a further write ends the turn, still marked as failing", async () => {
     const { controller, state, events } = await checked(GOOD, [write("a.txt", "bad"), "Done.", "The test is wrong."]);
     await controller.send("go");
