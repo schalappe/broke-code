@@ -338,3 +338,35 @@ was cut does not cut it again, so results sized at a high ratio may still fill t
 
 **Not measured.** The eval was not run with the new descriptions, notices, and cuts: no local Ollama was available.
 The bench runs the same controller and tools, so its next run covers them.
+
+## Addendum (2026-12-23): the example call is a real call
+
+Requested by the maintainer (schalappe). Until now the system prompt, the unknown-tool message, and the forged-result
+message showed the shape of a call with placeholder tags, `<tool_name>` holding `<argument_name>`. Issue #48 kept them
+while no recent run had copied them.
+
+**Evidence, already recorded.** Models copy the placeholder as a call:
+
+- `qwen3.8:27b` wrote `<tool_name>` in two `read` runs on b1049a2, and recovered in both (above).
+- `qwen3.8:27b` failed two `rename` runs under `--code-mode`, in two measurements of 2026-11-21, by writing it three
+  times in a row (`docs/eval.md`).
+- `gemma-4-31b-it` on vLLM wrote it 12 times, and recovered each time (2026-11-12, above).
+
+The unknown-tool message showed the same placeholder again, so it could teach the mistake it reported.
+
+**Decision.** The example is a real call of an offered tool, the same in the prompt and in both messages
+(`exampleCall`): `read_file` with the path `path/to/example.txt`, or the first offered tool with its required arguments
+when `read_file` is not offered. The text before it says that it only shows the shape. The parser is unchanged, and a
+native request (ADR 0009) still shows no example.
+
+**Cost, accepted.** A copied example now runs. It reads a file that most likely does not exist, changes nothing, and
+costs one step whose error the model can recover from. Naming one tool in the example may also draw models toward
+`read_file`.
+
+**Not measured yet.** The eval has not been run with this change, so its effect on the models is a hypothesis. To run,
+on local Ollama:
+
+```bash
+bun run eval --model qwen3.8:27b --model gemma4:26b-a4b-it-qat
+bun run eval --model qwen3.8:27b --model gemma4:26b-a4b-it-qat --code-mode --scenario rename
+```

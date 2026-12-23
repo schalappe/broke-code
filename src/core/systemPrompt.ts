@@ -7,7 +7,7 @@
  * never localized.
  */
 import type { Mode } from "./protocol";
-import { describeTool, GENERIC_CALL_SHAPE, type ToolSpec } from "./toolCalls";
+import { describeTool, exampleCall, type ToolSpec } from "./toolCalls";
 
 /** An instruction file, such as an `AGENTS.md`: `label` names it in the prompt, `text` goes in verbatim. */
 export type InstructionFile = { label: string; text: string };
@@ -37,9 +37,7 @@ export const PLAN_BLOCKED_TOOLS: readonly string[] = ["write_file", "edit_file",
 const FORMAT = [
   "# Tool calls",
   "",
-  "To use a tool, write a tool call in your reply: a tag named after the tool, holding one tag per argument. Write each value as raw text, with no escaping. Start the call at the beginning of a line. For example:",
-  "",
-  GENERIC_CALL_SHAPE,
+  "To use a tool, write a tool call in your reply: a tag named after the tool, holding one tag per argument. Write each value as raw text, with no escaping. Start the call at the beginning of a line. This example only shows the shape; write the tool and the values your task needs:",
 ].join("\n");
 
 const RULES = [
@@ -120,7 +118,7 @@ export function composeSystemPrompt(
     ...tools.flatMap((tool) => (Object.hasOwn(TOOL_RULES, tool.name) ? [TOOL_RULES[tool.name]] : [])),
   ];
   const role = mode === "plan" ? [PLAN_ROLE, PLAN] : [ROLE];
-  const format = native ? [] : [FORMAT];
+  const format = native ? [] : [FORMAT, exampleCall(tools)];
   const listed = native ? [] : toolList;
   return [...role, ...format, rules.join("\n"), ...listed, ...skillSection(skills), ...files].join("\n\n");
 }

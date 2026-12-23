@@ -184,7 +184,9 @@ This file describes `bun run eval`: what it runs, its sandbox, its scenarios, it
   scenarios took 75 min 02 s, 10/10 for every scenario on both models (180 of 180 runs); `range` took the longest,
   8 min 52 s on `qwen3.8:27b` and 12 min 32 s on `gemma4`, and no run of the eight other scenarios called `ask_user`,
   so none needed a second run. `glm-latest` is not measured: renting a GPU for GLM is out of budget
-  (maintainer decision, 2026-11-12), so no parser rule exists for its replies ending mid-call.
+  (maintainer decision, 2026-11-12), so no parser rule exists for its replies ending mid-call. Every result in this
+  file was measured with an example call made of placeholder tags (`<tool_name>`). Since 2026-12-23 the example is a real
+  `read_file` call, not measured yet: ADR 0001's addendum of that date lists the commands to run.
 
 ## Code Mode (`--code-mode`)
 
