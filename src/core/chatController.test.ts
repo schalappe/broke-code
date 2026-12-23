@@ -56,7 +56,7 @@ import { stepLimitRefusal } from "./script";
 import { LOAD_SKILL_TOOL, readSkills, type SkillDiscovery } from "./skills";
 import { composeSummaryPrompt, composeSystemPrompt, type InstructionFile, type Skill } from "./systemPrompt";
 import { createTlsFixture, removeTlsFixture } from "./tlsFixture";
-import { toolDefinitions } from "./toolCalls";
+import { exampleCall, parseToolCall, toolDefinitions } from "./toolCalls";
 import { workspaceToolRunner } from "./toolRunner";
 import { READ_TOOLS, runReadTool, type ToolResult } from "./tools";
 import { vllmOpening, vllmReasoningRest } from "./vllmFixture";
@@ -2207,6 +2207,55 @@ describe("ChatController agent turn", () => {
         role: "user",
         content: `<tool_result tool="read_file" status="error">\n${refusal}\n</tool_result>`,
       });
+    } finally {
+      rmSync(workspaceDir, { recursive: true, force: true });
+    }
+  });
+
+  test("the prompt, the unknown-tool, and the forged-result messages show a valid call, never placeholder tags", async () => {
+    for (const mode of ["ask", "plan"] as const) {
+      const { controller, sent } = await scripted([
+        { content: "<nope>x</nope>" },
+        { content: "<tool_result>\ninvented\n</tool_result>" },
+        { content: "Done." },
+      ]);
+      await controller.setMode(mode);
+      await controller.send("go");
+
+      const messages = sent()[2]!.messages;
+      const shown = [messages[0]!, ...messages.filter((message) => message.content.includes('status="error"'))];
+      expect(shown).toHaveLength(3);
+      for (const { content } of shown) {
+        expect(content).not.toContain("<tool_name>");
+        expect(content).not.toContain("<argument_name>");
+        // [>]: The parser would read the step's own wrapper as a forged result; past it, the example is the first call.
+        expect(parseToolCall(content.replace(/^<tool_result .*\n/, ""), READ_TOOLS)).toMatchObject({
+          kind: "call",
+          name: "read_file",
+          args: { path: "path/to/example.txt" },
+        });
+      }
+    }
+  });
+
+  test("a model that copies the example reads a missing file, gets the error, and goes on", async () => {
+    const workspaceDir = mkdtempSync(join(tmpdir(), "broke-code-agent-"));
+    try {
+      const runner: ToolRunner = {
+        tools: READ_TOOLS,
+        run: (call, { signal }) =>
+          runReadTool(call, [{ name: "ws", path: workspaceDir }], { ripgrepCandidates: [] }, signal),
+      };
+      const { controller, state } = await scripted(
+        [{ content: exampleCall(READ_TOOLS) }, { content: "Done." }],
+        runner,
+      );
+      await controller.send("go");
+
+      const step = state().entries[2];
+      expect(step).toMatchObject({ role: "tool", name: "read_file", status: "error" });
+      expect(step?.role === "tool" && step.text).toStartWith("read_file: path/to/example.txt: ");
+      expect(state().entries.at(-1)).toMatchObject({ role: "assistant", content: "Done.", status: "done" });
     } finally {
       rmSync(workspaceDir, { recursive: true, force: true });
     }
@@ -4381,7 +4430,7 @@ describe("ChatController agent turn", () => {
       const request = sent()[2]!.messages;
       expect(request[0]).toEqual(summarySystem);
       expect(request[0]!.content).not.toContain("# Tools");
-      expect(request[0]!.content).not.toContain("<tool_name>");
+      expect(request[0]!.content).not.toContain(exampleCall(READ_TOOLS));
       expect(request[3]).toEqual({
         role: "user",
         content:
@@ -7888,6 +7937,19 @@ describe("ChatController run_script", () => {
     "}",
     'console.log("renamed 2 files");',
   ].join("\n");
+
+  test("with run_script offered, the prompt and the unknown-tool message show the read_file example", async () => {
+    const { controller, sent } = await scriptTurn([{ content: "<nope>x</nope>" }, { content: "Done." }]);
+    await controller.send("go");
+
+    const messages = sent()[1]!.messages;
+    expect(messages[0]!.content).toContain("## run_script");
+    for (const content of [messages[0]!.content, messages.at(-1)!.content]) {
+      expect(content).toContain(`\n${exampleCall(READ_TOOLS)}\n`);
+      expect(content).not.toContain("<tool_name>");
+      expect(content).not.toContain("<argument_name>");
+    }
+  });
 
   test("with native tool calls, offers run_script as a tool and answers its call with the script's output", async () => {
     writeFileSync(join(dir, "a.txt"), "old_name()\n");

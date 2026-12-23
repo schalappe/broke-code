@@ -903,6 +903,12 @@ what the script prints or returns goes back to the model. It is an experimental 
 
 ## System prompt
 
+- The call format shows one example call (`exampleCall`), said to show only the shape: a real call of an offered tool,
+  `read_file` with the path `path/to/example.txt`, or the first offered tool with its required arguments when
+  `read_file` is not offered. It parses, so a model that copies it usually reads a missing file and gets an error it can
+  recover from. The messages for an unknown tool and for a forged result show the same example. None of them teaches
+  placeholder tags (ADR 0001, 2026-12-23): an unknown tool's message only names the tag the model wrote, and a saved
+  conversation keeps the messages it recorded. A native request's prompt and messages have no example.
 - After the tools, the system prompt has a "Skills" section, one `- <name>: <description>` line per skill listed to
   the model, telling it to call `load_skill` first; without such a skill the section is absent, and so are the
   `load_skill` tool and its rule (reading a loaded skill's files by the absolute path the result gives, read-only

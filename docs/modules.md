@@ -117,7 +117,7 @@ This file says which file holds which responsibility. Update it when a module ga
   included; `summaryHistory` and `SUMMARY_REQUEST`, the summary request's
   history; `resultLineCount`, the step row's line count, and `stepResultLines`, which reads the whole count from a cut
   inner step; and `innerStepTrace`, the trace an inner step keeps: its `NAME_ARGUMENTS` whole up to `NAME_ARGUMENT_CHARS` each, the rest within `INNER_STEP_CHARS`), the body tool call parser (`toolCalls.ts`: `ToolSpec`, the first call-shaped block, `CALL_WRAPPERS`, a forged
-  result before the call, `replyCut`, the stream's cut, malformed-call messages; for native calls, `toolDefinitions`, `readNativeCall`, `toolTagName`, and `bodyCallBlock`), the system prompt composer (`systemPrompt.ts`: role, the Plan paragraph, call format, rules, tools (a native request: neither format nor tool list, and its own rules),
+  result before the call, `replyCut`, the stream's cut, malformed-call messages, `exampleCall`, the example call the prompt and those messages show; for native calls, `toolDefinitions`, `readNativeCall`, `toolTagName`, and `bodyCallBlock`), the system prompt composer (`systemPrompt.ts`: role, the Plan paragraph, call format, rules, tools (a native request: neither format nor tool list, and its own rules),
   skills, instruction files; `composeSummaryPrompt`, the summary request's own prompt; `offeredTools`, the tools a send
   offers, and `PLAN_BLOCKED_TOOLS`), the turn limits (`limits.ts`: `brokeCode.maxToolSteps`, `brokeCode.contextSizes`, and `brokeCode.autoCompact` parsing,
   `userLimits`, their user values only, `StepCount`, the one step count of a turn, which direct calls and a script's
