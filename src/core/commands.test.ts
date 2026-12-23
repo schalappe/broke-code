@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ApprovalRequest, Decision } from "./approval";
+import { TemporaryOutputFiles } from "./commandOutput";
 import {
   type CommandEnv,
   commandShell,
@@ -62,8 +63,6 @@ function processExists(pid: number): boolean {
     return (error as { code?: unknown }).code !== "ESRCH";
   }
 }
-
-const MIB = 1024 * 1024;
 
 /**
  * The signals `body` sends through `process.kill`, none of them delivered: each succeeds, or throws an error with
@@ -229,41 +228,30 @@ describe("runCommand", () => {
     expect(result).toEqual({ status: "ok", text: "exit code 0\nstdout:\nstarted\nstderr: (empty)" });
   });
 
-  test("keeps the first 2,000 lines of an output, with the notice", async () => {
-    const result = await run("seq 1 3000");
+  test("a long failing command keeps the error line it ends with", async () => {
+    const result = await run("seq 1 2500; echo 'error: boom'; exit 1");
+    expect(result.status).toBe("error");
     const lines = result.text.split("\n");
-    expect(lines.slice(0, 4)).toEqual(["exit code 0", "stdout:", "1", "2"]);
-    expect(lines[2001]).toBe("2000");
-    expect(lines[2002]).toBe("[truncated: 1000 more lines not shown]");
-    expect(lines[2003]).toBe("stderr: (empty)");
+    expect(lines.slice(0, 3)).toEqual(["exit code 1", "stdout:", "1"]);
+    expect(lines.slice(501, 504)).toEqual(["500", "[truncated: 501 lines left out here]", "1002"]);
+    expect(lines.slice(-3)).toEqual(["2500", "error: boom", "stderr: (empty)"]);
   });
 
-  test("keeps the first MiB of an output, cut between characters, with the notice", async () => {
-    // [>]: One byte, then 600,000 two-byte characters on one line, then a second line: the cut lands inside a
-    // character of the first.
-    const result = await run(`printf x; printf 'é%.0s' $(seq 1 600000); printf '\\nend\\n'`);
-    const stdout = result.text.split("\n")[2]!;
-    expect(stdout).toBe(`x${"é".repeat(524_287)}`);
-    expect(result.text).toContain("\n[truncated: 2 more lines not shown]\nstderr: (empty)");
+  test("cuts stdout and stderr apart, each with its own file", async () => {
+    const outputFiles = new TemporaryOutputFiles(base);
+    try {
+      const { text } = await run("seq 1 2001; seq 5001 8000 >&2", { outputFiles });
+      const [stdout, stderr] = text.split("\nstderr:\n") as [string, string];
+      const pathIn = (section: string) => /the whole \w+ saved in (.+)\]/.exec(section)?.[1] ?? "";
+      expect(stdout).toContain("\n500\n[truncated: 1 line left out here;");
+      expect(stderr).toContain("\n5500\n[truncated: 1000 lines left out here;");
+      expect((await readFile(pathIn(stdout), "utf8")).split("\n")).toHaveLength(2002);
+      expect(await readFile(pathIn(stderr), "utf8")).toStartWith("5001\n");
+      expect((await run("seq 1 2001; echo short >&2", { outputFiles })).text).toEndWith("\nstderr:\nshort");
+    } finally {
+      outputFiles.dispose();
+    }
   });
-
-  test.each([
-    ["three-byte", "\\xe2\\x82\\xac", "€", [0, 2]],
-    ["four-byte", "\\xf0\\x9f\\x98\\x80", "😀", [1, 2, 3]],
-  ])(
-    "keeps the first MiB cut inside a %s character, at each byte of it, as whole characters",
-    async (_case, bytes, character, prefixes) => {
-      const width = Buffer.byteLength(character);
-      for (const prefix of prefixes) {
-        // [>]: `prefix` ASCII bytes shift where the 1 MiB cut lands inside a character: 1 MiB - prefix is not a multiple of
-        // the character's width for any prefix listed.
-        expect((MIB - prefix) % width).not.toBe(0);
-        const result = await run(`perl -e 'print "x" x ${prefix}, "${bytes}" x 400000, "\\n"'`);
-        const stdout = result.text.split("\n")[2]!;
-        expect(stdout).toBe(`${"x".repeat(prefix)}${character.repeat(Math.floor((MIB - prefix) / width))}`);
-      }
-    },
-  );
 
   test("output a background job writes within the drain is kept, and the job ends on its own", async () => {
     const result = await run("(sleep 0.4; echo late) & echo early", { drainMs: 1500 });
@@ -607,7 +595,7 @@ describe("runCommandTool", () => {
     const { context, requests } = deciding({ kind: "accept" });
     const command = "pwd\necho ran >> ran.txt";
     const result = await runCommandTool(call(command), roots(), context, env);
-    expect(requests).toEqual([{ kind: "command", tool: "run_command", summary: command }]);
+    expect(requests).toEqual([{ kind: "command", tool: "run_command", summary: command, cwd: join(base, "app") }]);
     expect(result).toEqual({ status: "ok", text: `exit code 0\nstdout:\n${join(base, "app")}\nstderr: (empty)` });
     expect(await readFile(join(base, "app", "ran.txt"), "utf8")).toBe("ran\n");
   });

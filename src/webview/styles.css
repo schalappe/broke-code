@@ -1320,6 +1320,11 @@ p.loading::before {
   background: var(--bc-fg-dim);
 }
 
+/* The answer above may claim success: a check that did not pass takes the error color, as a failed step does. */
+.mark.check-failed {
+  color: var(--bc-error);
+}
+
 /*
  * The turn's actions under a reply: Retry, Continue, and "Undo changes", secondary buttons on one line that wraps, the
  * hint that commands are neither listed nor undone after them.
@@ -1878,6 +1883,12 @@ div.step-row:has(.step-status.loading)::before {
   margin: var(--bc-space-3) 0 0;
   padding: 0;
   border: none;
+}
+
+/* Three buttons when a command offers Always run: they wrap rather than push past a narrow panel. */
+.approval .actions {
+  flex: 0 1 auto;
+  flex-wrap: wrap;
 }
 
 /* The reason is optional and secondary: no fill, an outline in the block's tint like Reject's, so Accept or Run stays

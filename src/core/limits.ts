@@ -164,6 +164,15 @@ export function largestFittingCharacters(contextSize: number, ratio: number): nu
   return Math.floor((roomOf(contextSize) * tenthsOf(ratio)) / 10);
 }
 
+/**
+ * The result budget: the most characters one tool result may hold for a model of `contextSize` tokens at `ratio`
+ * characters per token, a fifth of the context, rounded down, exact in tenths. The three results a request never leaves
+ * out (`KEPT_RECENT_STEPS`) then take three fifths of it, and the prompt still fits beside them.
+ */
+export function resultBudget(contextSize: number, ratio: number): number {
+  return Math.floor((contextSize * tenthsOf(ratio)) / 50);
+}
+
 /** Tokens a request may use in a context of `size` tokens: seven eighths of it, one eighth left for the reply. */
 function roomOf(size: number): number {
   return Math.floor((size * 7) / 8);

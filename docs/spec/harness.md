@@ -49,17 +49,23 @@ This file specifies the agent loop: the body tool calls, the tools, the approval
   `load_skill`, and `ask_user`.
 - `read_file(path, start_line?, end_line?)` reads a file under the mention caps (binary or over 1 MiB refused whole; a
   PDF up to 32 MiB reads as its extracted text, cut at 1 MiB)
-  and shows lines `start_line` to `end_line`, 1-based and inclusive, at most 2,000 of them (#100). Left out,
+  and shows lines `start_line` to `end_line`, 1-based and inclusive, at most 2,000 of them (#100), fewer when the
+  result would pass the result budget ("Context budget and summaries" below). Left out,
   `start_line` is 1 and `end_line` the last line; either may come alone, and an `end_line` past the end reads to it.
   Lines are counted as the 2,000-line cut counts them (`\n`, `\r\n`, and `\r` each end one; a final break ends the last
   line, not a new one), each kept with its break as written.
   - A read that shows the whole file is today's mention block, byte for byte: `@<path> (file, N lines)` and the fenced
-    text. A read that shows part of it, by its range or by the 2,000-line cut, has the header
+    text. A read that shows part of it, by its range or by either cut, has the header
     `@<path> (file, lines A-B of T)` (`line A of T` for one line), `A` and `B` the lines shown and `T` the file's
     count. When the cut stopped before the line asked for (`end_line`, or the last line), the result ends with
     `[truncated: N more lines not shown; read on with start_line B+1]`, `N` the lines from `B+1` to that line; a range
-    that ended where asked has no notice. Mentions, `list_files`, `search`, `load_skill`, and the reserved mentions
-    keep `[truncated: N more lines not shown]`.
+    that ended where asked has no notice. When the first line asked for alone passes the budget, the result shows its
+    start and says so, and names the line after it, so the model never reads the same line again for more:
+    `[truncated: line A is cut after C of its L characters, and read_file cannot show the rest of it; N more lines not
+    shown; read on with start_line A+1]`, without the last two parts when it is the last line asked for. Mentions,
+    `load_skill`, and the reserved mentions keep `[truncated: N more lines not shown]`. `search` ends a cut result with
+    `[truncated: N more lines not shown; narrow the search with a more precise pattern or a path]`, and `list_files`
+    with `[truncated: N more lines not shown; to narrow the search, list a subfolder or use search]`.
   - Errors, as `error` results. Before any read: a value that, trimmed, is not digits only, at least 1, and a safe
     integer (`read_file: start_line "2,001" is not a whole number of 1 or more.`, the value cut like other excerpts);
     `end_line` before `start_line`. After the read: `start_line` past the last line, giving the line count
@@ -69,7 +75,7 @@ This file specifies the agent loop: the body tool calls, the tools, the approval
   - A `.pdf` file reads as its PDF text, as a mention attaches it (`docs/spec/mentions.md`): its lines are the PDF
     text's, so a range reads pages by their `[page N of T]` lines, and a script's `read_file` gets the same text. The
     cut note of a PDF text that is not whole is never one of its lines, and names only the pages the PDF read did not
-    keep whole, never the lines the 2,000-line cut leaves out, which its `start_line` notice counts on its own. The
+    keep whole, never the lines the 2,000-line cut or the budget leaves out, which its `start_line` notice counts on its own. The
     model reads it once per result, below
     the block (after the `start_line` notice when there is one), for a range too; a whole read's header also ends with
     `, truncated`. A script's text ends with the note as its own last line only when the lines read reach the text's
@@ -206,14 +212,75 @@ choice is read once per send, with the tools; everything after a call is read (t
   the boundary's refusals are as for the write. Each refusal leaves the file as it is. Residual race, accepted as for
   the write: a write landing between the last read and the unlink is lost with the file.
 
+### The error report of a written change
+
+- The extension wraps the write tools' applier in `reportingApplier` (`src/core/errorReport.ts`): the `ok` result of a
+  change that was written is followed by the errors VS Code reports for that file, severity error only. Example:
+
+  ```text
+  edit_file: replaced the passage in src/a.ts.
+  New errors VS Code reports in this file since the change: 1
+  src/a.ts:12:5 error Cannot find name 'total'. (ts)
+  Errors already there before the change: 2
+  ```
+
+  Each line is written as `@problems` writes it, sorted by position, at most 20, then `[N more errors not shown]`. The
+  last line shows only when there are such errors.
+- New means not accounted for by the errors from before the write, one for one, never by line number, since a change
+  moves the lines below it: matched first by message, source, and the text of the error's own line, then the rest by
+  message and source. A created file has no errors from before, so all of its errors are new.
+- When the errors from before the write are not known, none is called new: the lead line reads "Errors VS Code reports
+  in this file (some may have been there before the change): N", and every error is listed under it.
+- The host opens an existing file in the background before the approval request, never showing it, so the time the user
+  takes to decide is time its language service has. Its language id decides how its errors are read, both before the
+  write and after it, when the file is opened (again). Each of the two reads takes at most 2 seconds, and Stop ends it.
+- TypeScript and JavaScript (`typescript`, `typescriptreact`, `javascript`, `javascriptreact`): asked for, since VS
+  Code's TypeScript extension reports by itself only for files open in a tab. Its command `typescript.tsserverRequest`
+  answers `syntacticDiagnosticsSync` and `semanticDiagnosticsSync` about the text the editor holds, with or without a
+  tab. The write waits for the first answer; the second is asked for once the editor holds the new text. No answer
+  before the write leaves those errors unknown; none after it gives no report. The extension disabled, a command that
+  fails, or validation turned off in the settings (`js/ts.validate.enabled`, `typescript.validate.enable`,
+  `javascript.validate.enable`) gives no report either. Only the TypeScript extension's own errors are listed, not
+  another extension's, such as a linter's: waiting for one would cost each clean change the whole 2 seconds. Its style
+  checks, such as an unused variable, are left out as the warnings the editor shows, unless
+  `reportStyleChecksAsWarnings` is off.
+- `plaintext`: no language service, so no wait and no report. Nor for a write that changes only line breaks, in any
+  language: it adds no error.
+- Every other language: the report depends on the language's extension, and some report only for files open in a tab, as
+  VS Code's JSON extension does. The errors from before are known when VS Code already held a diagnostic for the file
+  loaded with its planned text, or has reported on that text since, and nothing changed for 300 ms. The write waits for
+  the file to open, never for these errors, so an auto-approved write of a file that was not open usually leaves them
+  unknown, and so does the first error in a clean file its language service had no reason to report on. After the write,
+  the report waits for a diagnostics change that comes while the editor holds the new text, then for 300 ms without
+  another. A change from before the write never counts.
+- The errors from before are read between Accept and the second check for unsaved changes, so text typed during that wait
+  refuses the write, and Stop during it cancels the write.
+- The report never says that a file is clean. With no new error, or when nothing came in time, the result is the tool's
+  own text alone: nothing tells the two apart. Accepted costs, for the languages that are not asked: a write to a file
+  whose language service reports nothing, such as a clean file that stays clean, takes the whole 2 seconds; and a
+  service that answers after a faster one has gone quiet is missed.
+- Accepted limits. In a language that is not asked, a document already open whose diagnostics have not caught up with a
+  save made just before the change may make an old error read as new: requiring a fresh diagnostics change before each
+  write would leave the errors from before unknown for nearly every write. A file written through a symlinked folder,
+  whose document VS Code knows under its other path, gets no report.
+- Stop during the wait after the write ends the turn as at any other moment of a call, its step dropped; the change is recorded before
+  the wait, so "Undo changes" holds it. A host that fails is logged and adds nothing: a written change never becomes an
+  error. A rejected, cancelled, refused, failed, or `alreadyWritten` change adds nothing.
+- A write a script makes gets no report: its result is a value the script reads, whose shape must not change.
+- The step row shows a write's own line counts, never the lines of its result, so the report does not change it. The
+  tools' descriptions and the system prompt do not mention the report. The eval bench has no language service and no
+  report; no eval was run for it.
+
 ## Workspace boundary
 
 - The file tools (`read_file`, `list_files`, `search`, `write_file`, `edit_file`, and `load_skill`) act inside the open
   workspace only. `run_command` is not confined: its `cwd` must be a workspace folder, but an approved command runs
   with the user's rights and can read, change, or delete anything the user can, outside the workspace too; the
-  approval is the only guard. In Full access, a command runs without a click inside the sandbox, which refuses its
-  writes outside the workspace (see "Full access" below). The one exception to the file tools' boundary is read-only access to the directories of
-  skills loaded in the current conversation that lie outside the workspace (ADR 0003):
+  approval is the only guard. In Full access, and for an always-run command, a command runs without a click inside the
+  sandbox, which refuses its writes outside the workspace (see "Full access" and "Always run" below). The file tools' boundary has two exceptions, both read-only: the folder cut command
+  outputs are saved in (see "Commands"), which the runner adds to the read-only roots of `read_file`, `list_files`, and
+  `search` (`ReadToolOptions.commandOutputRoot`) and which counts as no skill, and the directories of skills loaded in
+  the current conversation that lie outside the workspace (ADR 0003):
   - A skill is loaded when the conversation holds an `ok` `load_skill` step for its name, or a user entry whose
     `skill` is `loaded` (a `/<name>` message); an `error` step, a step dropped by Stop, a malformed call, and a
     `failed` user skill load nothing. Before each call the controller maps those names to folders through the current
@@ -241,13 +308,13 @@ choice is read once per send, with the tools; everything after a call is read (t
   - Reads run without asking.
   - A tool asks through its run context: `ToolContext.requestApproval(request)` settles with Accept, Reject (with the
     reason typed, trimmed, left out when blank), or Cancel. While the request is open, the reply stays `streaming` and
-    `ChatState.approval` holds `{ id, kind, tool, summary, lines?, preview? }`; the chat renders the step row "waiting
+    `ChatState.approval` holds `{ id, kind, tool, summary, cwd?, lines?, preview?, alwaysRun? }`; the chat renders the step row "waiting
     for your decision", for a write its line counts (`+N −M`, `lines`, as "Changed files" counts them) and Show change
     (when `preview`: its diff opened), Accept (Run for a command), Reject, and a reason field from that state alone, in
     one block, and never moves the focus when the request opens: from the message box, Shift+Tab reaches Reject, then
-    Accept or Run, then the reason field, then Show change. Only the buttons (and the keys below, outside the field)
+    Accept or Run, then "Always run" when offered, then the reason field, then Show change. Only the buttons (and the keys below, outside the field)
     decide: no key in the reason field does, Enter included, since a note typed there must never reject by habit. The
-    webview's `approve { id }`, `reject { id, reason? }`,
+    webview's `approve { id }`, `reject { id, reason? }`, `alwaysRun { id }`,
     and `showChange { id }` are validated like the other messages, and a message for a request no longer open is
     ignored. One request at a time, since a call that asks runs alone in its reply.
   - A write that goes through keeps its line counts on its tool step (`lines`, an optional field of the entry; the
@@ -321,14 +388,18 @@ choice is read once per send, with the tools; everything after a call is read (t
     this command." for a command), then the reason on its own line when given. It is a tool step like any other and counts toward the step limit. The step records how it
     was approved (`approval`: `accepted`, `rejected`, or `auto`), and the row says "rejected by you" in the full
     foreground (the user's own decision, not a failure, but not dim, since the reply after it may claim the change),
-    or "auto-approved". An answered `ask_user` row says "you answered". The reason typed, or the answer given
+    or, for `auto`, "auto-approved" before the status ("auto-approved, ok, +4 −1", "auto-approved, exit code 0, 4
+    lines"): a write in Auto-edit or Full access, a command in Full access or always run. An answered `ask_user` row says "you answered". The reason typed, or the answer given
     (`stepNote`), shows on a line of its own under the row, wrapped, open or closed.
   - Stop, New chat, opening another conversation, deleting the one shown, and deactivation cancel the open request:
     the diff tab closes, nothing is written, the reply ends `stopped`. An open request is never saved; a record saved
     while one waits reloads `stopped` by the in-flight rule of `docs/spec/conversations.md`.
-  - `run_command` waits for a click outside Full access: it asks with a request of kind `command`, its summary the whole command,
-    which the step row shows whole, line breaks kept, with the `cwd` when given ("in <cwd>"), Run, and Reject. Nothing runs before Run, and one Run runs
-    the command once.
+  - `run_command` waits for a click outside Full access, unless it is always run (below): it asks with a request of kind
+    `command`, its summary the whole command and its `cwd` the real path of the folder it runs in,
+    which the step row shows whole, line breaks kept, with the `cwd` when given ("in <cwd>"), "Always run" when offered,
+    Run, and Reject. Nothing runs before the user clicks Run or "Always run", and Run approves this one run: the command
+    runs once. The request also holds the `cwd` as the model named it (`namedCwd`, shown as `ChatState.approval.cwd`),
+    so the row of a script's command shows its folder too.
   - `brokeCode.mode` (string, `ask`, `autoEdit`, or `fullAccess`, default `ask`, `application` scope, read from
     `globalValue` like the providers; any other value is `ask`) is read at each approval request, in the controller
     only (`askApproval`): Auto-edit and Full access accept writes at once, without a diff; Full access also answers
@@ -352,11 +423,34 @@ choice is read once per send, with the tools; everything after a call is read (t
     outside the real path of each workspace folder, `/private/tmp`, `/private/var/folders`, `/dev`,
     `~/Library/Caches`, `~/.cache`, and the package caches `~/.bun/install/cache`, `~/.npm`, `~/.cargo/registry`, `~/.cargo/git`, `~/go/pkg/mod`, `~/.gradle/caches`, and `~/.m2/repository` (`HOME_WRITABLE`, caches only, never a folder of installed programs), the folders passed as `-D` parameters, never spliced into the profile. Reads
     and the network stay open. An `error` result of a sandboxed command ends with a line saying it ran in the sandbox
-    and that a write elsewhere fails with "Operation not permitted". A command accepted by a click never runs in the
+    and that a write elsewhere fails with "Operation not permitted". A command accepted by Run never runs in the
     sandbox. The denied commands only catch a known command early: a command can be spelled to slip past a word
     match, so the sandbox is the guard. Known gaps, accepted: a process the command asks another one to start (Apple
     Events, LaunchServices, `cfprefsd`) runs outside the sandbox, which is why `open`, `osascript`, `launchctl`, and
     `defaults` are denied, and writes inside the workspace, `.git` included, are not confined.
+  - Always run (ADR 0002, addendum of 2026-12-23; `src/core/alwaysRun.ts`). In Ask and Auto-edit, a command request no
+    denied command matches carries `ChatState.approval.alwaysRun`, and the chat then shows "Always run" beside Run and
+    Reject. The click posts `alwaysRun { id }`. `ChatController.alwaysRun` decides again when the message arrives: for a
+    request no longer open, a write, or a command denied by then, nothing runs, nothing is remembered, and an open
+    request stays open, without the action. Otherwise the command runs at once, accepted with `sandbox` (step approval
+    `accepted`), and the pair of its exact text and its folder's real path is remembered for the workspace.
+    - A later request with the same pair is accepted at once with `sandbox` (step approval `auto`), with no request and
+      no notification, a script's command included. Both values compare with strict equality: another space, argument, or
+      folder asks. The denied commands are read at each request, so a remembered command the user denies later asks
+      again. Full access and Plan never read the entries.
+    - The runs use the sandbox of Full access, and an `error` result ends with the same line. ⌘Enter and "Run the
+      proposed command" stay Run, once, outside the sandbox; "Always run" has no key.
+    - The entries, `{ command, cwd }`, are in the workspace memento under `brokeCode.alwaysRun`, never in a settings
+      file. A value or an entry of another shape is no entry. At most 50 are kept (`MAX_ALWAYS_RUN`): one more drops the
+      oldest. A failed save is logged and shown as an error notification that says the command runs this once and was not
+      remembered; the list is put back in the memento's memory as it was before, a dropped oldest entry included, so the
+      next request asks. A failed removal puts it back too.
+    - Saves and removals run one after the other. The clicked run waits for none of them; a later command request is
+      decided only once those pending have ended (`alwaysRunSettled`), since the memento shows an entry whose write may
+      still fail. Stop during that wait cancels the request.
+    - "broke-code: Manage always-run commands" (`broke-code.manageAlwaysRun`, `manageAlwaysRun`) lists the entries in a
+      Quick Pick, the command then its folder, and removes the picked ones. With no entry, a notification says so; a
+      failure shows as an error notification.
   - The mode selector shows and writes that setting (#79), and offers Plan (#80, ADR 0005, below). `ChatState.mode` is
     the mode the setting holds, read from the user value by `ChatController.modeChanged`, which the host calls at activation
     (the state says `ask` before) and on each change of the setting (the configuration listener), and after each pick. A pick posts `setMode
@@ -481,10 +575,30 @@ choice is read once per send, with the tools; everything after a call is read (t
   it leads a process group of its own, with stdin closed (`ignore`, so a read gets end of file at once) and the host's
   environment.
   - The result's first line is `exit code N`, `killed by <signal>`, or `stopped after N seconds`, then a `stdout:` and
-    a `stderr:` section (`stdout: (empty)` when nothing came), each cut to its first 2,000 lines and 1 MiB (cut
-    between UTF-8 characters) with the mention truncation notice. It is `ok` only on exit code 0; a non-zero code, a
-    signal, a timeout, a spawn failure, and a rejection are `error`. The step row shows the command, then the exit code
-    (or signal, or timeout) and the result's line count.
+    a `stderr:` section (`stdout: (empty)` when nothing came), each cut on its own when over its caps (below). It is
+    `ok` only on exit code 0; a non-zero code, a signal, a timeout, a spawn failure, and a rejection are `error`. The
+    step row shows the command, then the exit code (or signal, or timeout) and the result's line count, "auto-approved" before
+    them when it ran without a click.
+  - A stream within 2,000 lines and 1 MiB shows whole. Over either, its first 500 and last 1,500 lines show, with one
+    line between them (`CapturedOutput`, `commandOutput.ts`): `[truncated: N lines left out here]`, or, over 1 MiB,
+    `[truncated: N lines left out or cut here]`, since a long line at the cut may show in part. Over 1 MiB, only the
+    first 256 KiB and a rolling last 768 KiB are kept, less a few bytes at the cut, both cut between UTF-8 characters,
+    so fewer lines may show. Memory stays at 1 MiB per stream whatever the command writes.
+  - The whole result also stays within the result budget ("Context budget and summaries" below). The shorter of the two
+    sections takes at most half of the room (`outputSections`), the other what is left. A section over its room shows
+    its start in a quarter of it and its end in the rest, at whole lines, with the same line between them; a line longer
+    than its part is cut, the line between then saying `left out or cut here`.
+  - The kept text of a cut stream is also saved, and the line between the two parts names the file by its absolute
+    path, last, and says that the read tools cut very long lines: `; read_file and search (they cut very long lines)
+    can open the whole stdout saved in <path>`, or, over 1 MiB, `... can open the start and end of stdout, at most
+    1 MiB, saved in <path>`. The file holds the whole stream, or, over 1 MiB, its start and its end with a line `[N bytes left out here]`
+    between them, 1 MiB at most, so `read_file` takes it. `CommandEnv.outputFiles` is the port; the extension passes
+    `TemporaryOutputFiles`: one folder per window in the system's temporary folder (0700, files 0600), made at the
+    first save, the 20 newest files kept, removed on deactivation (a host that crashes leaves it to the system). A file
+    is named by its stream and content, so a command that fails the same way twice still gives the same text to the
+    repeated error check. A folder removed or swapped for a symlink since is never written through: a new one is made.
+    When the save fails, the cause is logged and the result names no path. An output holding a NUL byte is not saved,
+    since `read_file` refuses it as binary. The eval bench passes no port, so its results name no path. After a reload, the path in a saved conversation is refused.
   - `brokeCode.commandTimeoutSeconds` (integer, default 120, at least 1, `application` scope, read from `globalValue`
     at each command; capped at the longest timer delay, about 24 days). At the timeout, or on Stop, New chat, the other
     navigation, and deactivation during the run, the group gets SIGTERM (`process.kill(-pid)`), then SIGKILL two
@@ -513,6 +627,43 @@ choice is read once per send, with the tools; everything after a call is read (t
     EPERM is logged and reaches that run's result as a failed-signal line, so the run never says it stopped; a run not
     yet stopping ends as stopped, a timeout or a leftover cleanup keeps its reason. Accepted limit: a host that crashes never calls it, so a process that ignores SIGTERM can then
     outlive it.
+
+## Check command
+
+- "broke-code: Set the check command" (`broke-code.setCheckCommand`, Command Palette) opens an input box holding the
+  current value. A text sets the workspace's check command, trimmed; an empty one clears it; Escape changes nothing. A
+  failed save shows an error. It is kept in the workspace memento (`brokeCode.checkCommand`), never in a setting, so a
+  repository cannot ship one (ADR 0002, addendum of 2026-12-23). A stored value that is no text reads as none.
+- When a turn reaches its final answer and has recorded a write since the check command last ran (an applied write, a
+  script's included), the controller runs it (`runCheck`) before the turn ends. So never in Plan, which writes nothing,
+  nor after Stop, a failed reply, or a halt. The memento is read then, so a change made during the turn counts.
+- It is `run_command`'s own run (`runCommandTool`), accepted without a click in every mode: the first workspace folder,
+  the same shell, timeout, output caps, and the Full access sandbox. The reply holding the answer stays `streaming`
+  meanwhile, and `ChatState.checkRunning` holds the command. Stop ends it as it ends a command: the reply ends
+  `stopped`, with no step.
+- Each run is a tool step after the answer it ran on: `name` `check_command`, `args` `{ command }`, the status and text of
+  the run, `approval` `auto`. It takes one step of the turn's count. A turn at its step limit has already halted before
+  any answer, with the `stepLimit` sentence, so the check does not run then; a check that fails on the last step halts
+  the turn on `stepLimit`.
+- Exit code 0 ends the turn `done`. The answer stays the turn's last reply, so Retry, Edit, "Undo changes" (which says
+  commands are not undone), the queue, and `hasFinalAnswer` act on it as without a check. The result goes to the model
+  with the next message, joined to it.
+- Any other result (another exit code, a signal, the timeout, a shell that cannot start) goes to the model as a
+  `<tool_result tool="check_command" status="error">` user message, for a native provider too since no native call asked
+  for it, and the turn goes on. The result ends with one sentence (`checkRequest`): "This check runs when you finish a
+  turn that changed files. Fix the cause, or explain what blocks it."
+- It runs again only after a further write, and at most twice per turn (`MAX_CHECKS`). The second failure's sentence says
+  it will not run again and asks what still fails; the model then ends the turn with its answer.
+- A command that matches a denied command (`deniedEntry`, in every mode) does not run: its step is an `error` with no
+  `approval` and says which entry matched. It ends the turn, as does a check with no workspace folder to run in, since
+  the model could change nothing about either.
+- A turn whose last check did not pass never looks successful: its last reply carries a line in the error color
+  (`docs/spec/chat-panel.md`), and its notification is a warning.
+- Accepted limits. When a failed check takes the turn's last step, the turn halts on `stepLimit` without a further
+  answer about the failure. When an automatic summary runs right after a failed check, the summary does not carry the
+  check's output, so the model may answer without fixing it; the chat still shows the failure.
+- The model cannot call it: `check_command` is never offered, a call by that name is an unknown tool's malformed step,
+  which `isCheckStep` tells apart by its status, and the system prompt does not mention it.
 
 ## Replies, history, and the agent turn
 
@@ -549,7 +700,10 @@ choice is read once per send, with the tools; everything after a call is read (t
   reads that may go on, neither does an opening that may belong to its next read: that read's own tag, its wrapper, or
   text inside its argument value still streaming. Anything else, a sixth read included, cuts at the end of the run.
   Prose alone never cuts: the next opening after it does, or the reply ends on its own.
-- When a reply ends, its answer goes through the parser. Text and no call: the turn ends. A call: the answer is cut
+- When a reply ends, its answer goes through the parser. Text and no call: the turn ends, unless the check
+  command has to run first (above). It then ends when that check passes or never ran (a denied command, no workspace
+  folder); a check that failed goes back to the model and the turn goes on, and after two runs the turn ends on the
+  model's next answer, even with the check still failing. A call: the answer is cut
   at the end of the call block, so the chat and the history never hold the text after it, then the tool runs with the
   turn's context (`ToolRunner.run(call, { signal, requestApproval, requestAnswer })`, the abort signal, the approval
   request, and the question request), a tool step entry records its name, arguments, status, text, and approval, and the loop requests again.
@@ -584,11 +738,22 @@ choice is read once per send, with the tools; everything after a call is read (t
   `malformedCalls`, and a call that parses, or a call Plan refuses, resets that count. Consecutive `error` steps for
   the same tool repeating either the same trimmed error text or the same arguments (`FailureLoopTracker` in
   `failureLoop.ts`) append a short redirect note (`REPEATED_ERROR_NUDGE`) on the second failure (when the turn is not
-  already halting on `stepLimit`) and halt the turn with reason `repeatedErrors` on the third (`MAX_REPEATED_ERRORS`);
-  any `ok` or `malformed` step resets the streak. Stop ends the turn at once, during a reply or a tool
+  already halting on `stepLimit`) and halt the turn with reason `repeatedErrors` on the third (`MAX_REPEATED_ERRORS`).
+  An `ok` step of a read tool (`READ_TOOLS`) between two failures changes nothing, so it keeps the streak when the next
+  failure has the same tool and the same arguments; with other arguments that failure is a new attempt and starts a new
+  streak, even with the same error text. Any other `ok` step, or a `malformed` one, resets the streak. A call the user
+  rejected, or a `run_script` call whose script made a call the user rejected, is a decision and not a failure: it
+  resets the streak, gets no note, and never halts the turn this way. A command the denied list refuses in Full access
+  still counts as a failure. The same `ok`
+  read (tool, arguments, and exact result) repeated with no other step between gets a note (`REPEATED_READ_NUDGE`) on
+  the third (when the turn is not already halting on `stepLimit`) and halts the turn with reason `repeatedReads` on the
+  fifth (`MAX_REPEATED_READS`). The reads of one reply that repeat each other get the note but never halt the turn, for
+  errors too, since the model wrote them all before it could see the note; the next reply that repeats one halts it. A later re-read never counts, since the older result may have been left out of the
+  request (`KEPT_RECENT_STEPS`, below), an automatic summary starts the count again, since it replaces the results, and
+  neither does a repeated `ok` `run_command`, since polling is legitimate. Stop ends the turn at once, during a reply or a tool
   run: the step in flight is dropped, nothing later runs, and the record is saved as it stands. A failed reply ends
   the turn `failed`; so does an unexpected exception inside the turn (a bug), with an `internal` error giving its
-  message, logged with its stack, so the composer never stays locked. Truncate tool results longer than about 2,000 lines and say so in the result.
+  message, logged with its stack, so the composer never stays locked. A tool result is cut at 2,000 lines or at the result budget, whichever is smaller, and says so.
 
 ## Code Mode
 
@@ -621,7 +786,8 @@ what the script prints or returns goes back to the model. It is an experimental 
   argument, every required one given; a refused call throws in the script. A call resolves with the result text when
   the result is `ok` and throws an `Error` holding it otherwise, a rejection by the user included. `read_file` resolves
   with the lines asked for exactly as stored (no header, no fence, no notice) and throws when the 2,000-line cap would
-  cut them, naming the range to read in parts; its step keeps the mention block. Calls run one at a time, in arrival
+  cut them, naming the range to read in parts; its step keeps the mention block. The result budget never applies to a
+  call a script makes: its result does not go to the model. Calls run one at a time, in arrival
   order, so `Promise.all` works but runs them in turn. The script ends when it returns or throws, or when its output
   passes the limit: then the call it did not wait for that is running is aborted, the calls queued behind it never
   run, a call it makes afterwards throws `run_script: the script has ended; this call was not made.`, and the step
@@ -631,7 +797,9 @@ what the script prints or returns goes back to the model. It is an experimental 
   cancelled approval or a stopped command): "Undo changes" marks a write that landed, the history names it, and
   Retry's and Edit's warning counts a command that started (`docs/spec/chat-panel.md`). Only Stop drops a step.
 - The step's text: each printed line in order, then the returned value (a string as is, anything else as JSON), cut
-  at 2,000 lines with the usual notice. Nothing printed or returned gives an `ok` text telling the model to print what
+  at 2,000 lines, or at the lines the result budget holds, with the usual notice; a first line that alone passes the
+  budget shows its start, then `[truncated: line 1 is cut after C of its L characters; N more lines not shown]` (the
+  last part only when lines follow). Nothing printed or returned gives an `ok` text telling the model to print what
   it needs. An uncaught error makes the step `error`, ending `run_script: the script stopped on an error: <message>`,
   the message cut to 2,000 characters and `…`. The host applies these cuts and the output limit below to the end
   frame it receives, since the child is untrusted and a script that leaves the vm can write that frame itself.
@@ -675,7 +843,7 @@ what the script prints or returns goes back to the model. It is an experimental 
   parameter, never spliced into the profile. Fail closed: without `sandbox-exec`, when it cannot apply the profile, or
   when the processor time limit cannot be set (exit 125), nothing runs and the step is an `error` naming the cause.
 - Inner calls and approvals. Each call a script makes runs through the turn exactly as a direct call (`runCall`): its
-  approval in the mode the setting holds then (Ask's diff, Accept, and Reject with a reason; Run for a command;
+  approval in the mode the setting holds then (Ask's diff, Accept, and Reject with a reason; Run or "Always run" for a command;
   Auto-edit's writes at once; Full access's denied commands and command sandbox), its `approval`, its line counts, and
   its tie to the file for "Undo changes". An approval it opens raises the usual `approvalRequested` event. A rejection
   throws in the script. `callRunning` is true while the script runs and no request is open, false while an inner call
@@ -745,8 +913,8 @@ what the script prints or returns goes back to the model. It is an experimental 
   (`notifyTurnEvent`, over the view's visibility, the window's focus, and the setting). A port that throws is logged
   and changes nothing in the turn.
   - `approvalRequested`: one per approval request that opens, a write in Ask or a command, with the request's kind and
-    summary, reported once `ChatState.approval` holds it. A write accepted at once (Auto-edit, Full access), and a
-    command Full access runs or denies, open no request and report nothing.
+    summary, reported once `ChatState.approval` holds it. A write accepted at once (Auto-edit, Full access), a
+    command Full access runs or denies, and an always-run command open no request and report nothing.
   - `turnEnded`: one per turn that ends `done`, `failed`, or `halted`, reported once the published state holds the
     final status, with the status, the halt reason or the failure, whether the reply that ended it is a summary entry
     (a `/compact`, or an automatic summary that failed and so ended its turn), and whether that reply's text is empty
@@ -761,6 +929,7 @@ what the script prints or returns goes back to the model. It is an experimental 
   | Write approval | information | `broke-code is waiting for your decision: {0}`, the request's summary (the path), never cut |
   | Command approval | information | the same text with the command cut (below) |
   | Turn `done` | information | `broke-code finished its turn.` |
+  | Turn `done`, its last check command not passed (`checkFailed`) | warning | `broke-code finished its turn, but the check command did not pass.` |
   | `/compact` `done` with a summary text | information | `broke-code summarized the conversation.` |
   | `/compact` `done` with no text | warning | the chat's sentence, `The model's reply held no summary.` |
   | `failed`, a summary or not | warning | `broke-code failed: {0}`, the chat's message for that failure (`describeProviderError`), without its technical detail |
@@ -784,6 +953,18 @@ what the script prints or returns goes back to the model. It is an experimental 
 
 ## Context budget and summaries
 
+- The result budget (`resultBudget` in `limits.ts`): one tool result holds at most a fifth of the model's context, in
+  characters at the model's ratio (below): `floor(size * t / 50)`, `t` the ratio times 10. That is 26,214 characters
+  for 32,768 tokens at the starting ratio of 4, so the last 3 results, which are never left out, and the prompt fit
+  together. The controller computes it once per call, after the reply that made the call, so a ratio that reply taught
+  counts, and passes it as `ToolContext.resultBudget`; the 2,000-line and byte caps still apply, the smaller wins. It
+  counts the whole text of the result, header, fence, and notice included (`fitResult`).
+  `read_file` shows part of its first line only when that line, whole and alone, passes the budget. In a `search` that
+  found matches or timed out, ripgrep's messages about the paths it could not search take at most a quarter of the
+  budget, then end with `…`, so the matches keep their room. The budget bounds `read_file`, `list_files`, `search`, `run_command`, and what a `run_script` script prints. `load_skill`, `ask_user`, the tools'
+  own error messages, and mentions are not cut by it, and a call a script makes gets none. A context too small for any
+  content gives the notice alone. The note a repeated error adds (`REPEATED_ERROR_NUDGE`) comes on top. A ratio that
+  falls after a result was cut does not cut it again.
 - Before each request of an agent turn, the first included, the controller estimates its size as the characters of the
   system prompt and of each history message's content (as `toHistory` builds it, joins included, reasoning excluded) divided by
   the model's characters per token (its ratio, next item), rounded up. Above `floor(size * 7 / 8)` of the model's context size (`fillsContext`, never a copy of its arithmetic),

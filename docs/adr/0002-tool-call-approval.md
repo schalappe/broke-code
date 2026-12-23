@@ -39,7 +39,8 @@ One user setting, `brokeCode.autoApproveWrites` (default off), accepts writes at
 `application` scope and is read from the user value only, like the providers, so a workspace `settings.json` cannot
 weaken approval. The controller reads it at each write's request, so turning it off reaches the next write of a turn
 in flight. The controller is the one place it applies, and only to requests of kind `write`: nothing auto-approves a
-command, which always waits for a click (until Full access, addendum of 2026-11-16).
+command, which always waits for a click (until Full access, addendum of 2026-11-16, and "Always run", addendum of
+2026-12-23).
 
 2026-11-11 (#79): the panel writes the setting too. The mode selector of the message box shows **Ask** (off) or
 **Auto-edit** (on), writes the user value on a pick, and follows the setting, not the click; the reading rules above
@@ -205,3 +206,68 @@ settings are user settings, so a repository can neither turn Full access on nor 
 - A command that itself needs `sandbox-exec` (nested sandboxes) fails in Full access with exit code 71; Run it in Ask.
 - The system prompt and the `run_command` description are unchanged: the model learns of the sandbox from a failed
   command's result, which ends with a line saying where writes are refused.
+
+## Addendum (2026-12-23): the check command runs without a click, in every mode
+
+Requested by the maintainer (schalappe). A turn could end with "done" while the project's tests failed. The user may now
+set a check command for the workspace, and a turn that wrote a file runs it when it reaches its final answer. This is
+the second case of a command run without a click, and the first one outside Full access.
+
+- The click is replaced by the user's own typing: the user wrote the whole command in an input box, and the model can
+  neither write, change, nor call it. `check_command` is no offered tool, and a call by that name stays an unknown one.
+- The command is kept in the workspace memento, as Plan is, never in a setting: a repository's `settings.json` cannot
+  ship one, and it is off until set.
+- What it runs is still the model's work: `bun test` executes the files the model just wrote. So it always runs in the
+  Full access sandbox, in Ask and Auto-edit too, and the denied commands apply to it at each run.
+- It takes the path of `run_command` (`runCommandTool`), its approval answered by the controller, so the timeout, the
+  Stop, the output caps, and the sandbox are the same code.
+- Its step follows the answer it ran on, with no new field: the record stays at version 2 (ADR 0003), and the history
+  sends its result as a `user` message for a native provider too, since no native call asked for it (ADR 0009).
+- It runs at most twice per turn, the second time only after another write, so a check the model cannot fix costs a
+  bounded number of steps. A turn that ends with its last check not passed ends `done`, since the model gave its answer,
+  but the chat and the notification say that the check did not pass. A failed check that takes the turn's last step
+  halts it on the step limit instead.
+- A check that never ran (a denied command, no workspace folder) ends the turn and is not sent back for a fix: the
+  model could change nothing about it.
+
+Considered: **a user setting** (`brokeCode.checkCommand`), rejected since a check command belongs to one project and a
+user setting applies to all; **asking for Run each time**, rejected since the turn would wait at its very end, when the
+user has often left; **a system prompt rule asking the model to run the tests**, rejected since the model may skip it.
+
+Accepted cost: as any Full access command, the check can read the user's files and use the network, now also in Ask,
+where every other command waits for Run. No eval was run for this change: the system prompt is unchanged, and the
+sentence sent after a failed check is not measured.
+
+## Addendum (2026-12-23): "Always run" remembers one exact command
+
+Requested by the maintainer (schalappe). In Ask and Auto-edit the user clicked Run again and again for the same
+command, such as `bun test`. A command request now has a third action, "Always run": it runs the command and remembers
+it, so later runs go without asking. This reverses "a command always waits for a click" for the remembered commands
+only.
+
+- **The exact command only.** An entry is the command's text as the model wrote it and the real path of the folder it
+  runs in, both compared with strict equality. Anything else asks.
+- **In the sandbox.** The clicked run and each later one use the Full access sandbox, so the first run already shows
+  whether the command works there. The clicked step records `accepted`, a later one `auto`.
+- **Never a denied command.** A command the denied commands match, built in or the user's, is not offered the action,
+  is not remembered, and asks as before even when an entry equals it: the list is checked at each run. It asks rather
+  than being refused, since Ask and Auto-edit have a user to ask. The host decides; the panel only shows the action.
+- **In the workspace memento** (`brokeCode.alwaysRun`), never in a settings file, so a repository cannot ship an entry.
+  At most 50 entries: one more drops the oldest, which then asks again. "broke-code: Manage always-run commands" lists
+  and removes them.
+- ⌘Enter keeps meaning Run, once. "Always run" has no key.
+
+### Considered options
+
+- **A prefix or a pattern, such as `bun *`.** Rejected: a prefix covers commands the
+  user never read, such as `bun test; <anything>`.
+- **Run a remembered command with the user's rights, as Run does.** Rejected: nobody reads the later runs, so they need
+  the guard Full access has.
+
+### Consequences
+
+- Accepted risk: the text is fixed, what it does is not. The files the command runs, such as the scripts of
+  `package.json` or the tests, may have been edited by the model since the click. The sandbox confines writes to the
+  workspace (and to the temporary and cache folders), but reads, the network, and `.git` inside the workspace stay open.
+- A command that must write elsewhere, or that itself needs `sandbox-exec`, fails when always run. Run still runs it
+  outside the sandbox, once its entry is removed.

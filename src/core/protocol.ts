@@ -24,12 +24,13 @@ export type ModelsState =
 export type ReplyStatus = "waiting" | "streaming" | "done" | "stopped" | "failed" | "halted";
 
 /**
- * `malformedCalls`: three malformed calls in a row. `repeatedErrors`: three consecutive matching failing tool calls.
+ * `malformedCalls`: three malformed calls in a row. `repeatedErrors`: three matching failing tool calls, with at most
+ * reads between them. `repeatedReads`: five identical reads in a row, with the same result.
  * `stepLimit`: the turn reached its tool step limit. `contextFull`: the next request's estimate left less than one
  * eighth of the model's context for the reply, even with every older tool result that may go left out, so it was not
  * sent.
  */
-export type HaltReason = "malformedCalls" | "repeatedErrors" | "stepLimit" | "contextFull";
+export type HaltReason = "malformedCalls" | "repeatedErrors" | "repeatedReads" | "stepLimit" | "contextFull";
 
 /** The body tool call a reply's answer holds: tool name, raw argument values, and where its block sits in `content`. */
 export type ReplyCall = { name: string; args: Record<string, string>; start: number; end: number };
@@ -52,7 +53,7 @@ export type ToolStepStatus = "ok" | "error" | "malformed";
 
 /**
  * How a tool step that changes the workspace was approved: `accepted` or `rejected` by the user, or `auto` by the
- * auto-approve setting. Absent for a tool that asks nothing, such as a read.
+ * auto-approve setting or as an always-run command. Absent for a tool that asks nothing, such as a read.
  */
 export type StepApproval = "accepted" | "rejected" | "auto";
 
@@ -60,16 +61,19 @@ export type StepApproval = "accepted" | "rejected" | "auto";
  * The approval request open in the chat: the user's Accept or Reject of the call the reply runs. `id`: the request's,
  * carried by the decision, so a decision for a request no longer open is ignored. `kind`: `write` (Accept and Reject)
  * or `command` (Run and Reject). `summary`: what it acts on, such as the file a write changes or the whole command.
- * `lines`: a write's added and removed lines. `preview`: a diff of the change opened beside the chat, which Show change
- * brings back.
+ * `cwd`: the folder a command runs in, as the model named it, when it named one. `lines`: a write's added and removed
+ * lines. `preview`: a diff of the change opened beside the chat, which Show change brings back. `alwaysRun`: the host
+ * offers "Always run" for this command; it decides again when the message arrives.
  */
 export type PendingApproval = {
   id: number;
   kind: "write" | "command";
   tool: string;
   summary: string;
+  cwd?: string;
   lines?: { added: number; removed: number };
   preview?: true;
+  alwaysRun?: true;
 };
 
 /**
@@ -120,6 +124,8 @@ export type ChatEntry =
    * its approval showed them. `undone`: a write step whose file "Undo changes" later restored or removed; the history
    * tells the model so, and never leaves its result out. `fromScript`: a call a `run_script` script made, recorded
    * before that script's own step; the history never sends it, since the model reads the script's output only.
+   * Named `check_command` and not `malformed`, it is a run of the check command: no call asked for it, and it follows
+   * the final answer it ran on (`isCheckStep`).
    */
   | {
       role: "tool";
@@ -315,6 +321,8 @@ export type ChatState = {
    * `run_script` call runs while its script runs: false only while a call the script made waits on its approval.
    */
   callRunning: boolean;
+  /** The check command running now, on the final answer the reply in flight holds; absent otherwise. */
+  checkRunning?: string;
   /** The rate limit wait holding the request of the reply in flight; absent otherwise, and from the reply's first text on. */
   rateLimit?: RateLimitWait;
   /**
@@ -451,6 +459,8 @@ export type WebviewMessage =
   | { type: "addProvider" }
   /** The user's decision on approval request `id` (`ChatState.approval`); `reason`: optional, as typed. */
   | { type: "approve"; id: number }
+  /** "Always run" on command request `id`: run it now and remember it, only when the host allows it. */
+  | { type: "alwaysRun"; id: number }
   | { type: "reject"; id: number; reason?: string }
   /** Show change: bring back the diff of approval request `id`, opened again if the user closed it. */
   | { type: "showChange"; id: number }
@@ -609,6 +619,8 @@ export function parseWebviewMessage(raw: unknown): WebviewMessage | undefined {
     }
     case "approve":
       return isRequestId(message.id) ? { type: "approve", id: message.id } : undefined;
+    case "alwaysRun":
+      return isRequestId(message.id) ? { type: "alwaysRun", id: message.id } : undefined;
     case "showChange":
       return isRequestId(message.id) ? { type: "showChange", id: message.id } : undefined;
     case "reject": {
