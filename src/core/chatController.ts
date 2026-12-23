@@ -25,7 +25,7 @@ import {
   summarize,
 } from "./conversation";
 import type { ConversationStore } from "./conversationStore";
-import { FailureLoopTracker, REPEATED_ERROR_NUDGE } from "./failureLoop";
+import { FailureLoopTracker, REPEATED_ERROR_NUDGE, REPEATED_READ_NUDGE } from "./failureLoop";
 import { DEFAULT_DENIED_COMMANDS, deniedEntry } from "./fullAccess";
 import { type HistoryBudget, historyStart, innerStepTrace, sentEntries, summaryHistory, toHistory } from "./history";
 import { CONTINUE_TEXT, hasFinalAnswer, IMPLEMENT_PLAN_TEXT, type LastTurnActions, lastTurnActions } from "./lastTurn";
@@ -1097,7 +1097,7 @@ export class ChatController {
       // [>]: The display counts the instruction files and skills now, not at the first reply delta.
       this.emit();
       let malformedInARow = 0;
-      const failureLoop = new FailureLoopTracker();
+      let failureLoop = new FailureLoopTracker();
       /** This request was already compacted: at most one automatic summary per request. */
       let compacted = false;
       for (;;) {
@@ -1129,6 +1129,7 @@ export class ChatController {
           this.emit();
           void this.save(conversation);
           compacted = true;
+          failureLoop.forgetReads();
           continue;
         }
         compacted = false;
@@ -1153,6 +1154,8 @@ export class ChatController {
         // left. Never refused here: the turn halts below as soon as the count reaches its limit.
         steps.take();
         let step: ChatEntry & { role: "tool" };
+        /** The user rejected this call, or one its script made. */
+        let rejected = false;
         if (parsed.kind === "call") {
           const { name, args, start, end } = parsed;
           // [!]: One call per reply. What follows it never reaches the chat or the history: a model that goes on writes
@@ -1183,6 +1186,7 @@ export class ChatController {
           }
           if (!ran) return settle("stopped");
           step = ran.step;
+          rejected = [step, ...(script?.steps ?? [])].some((made) => made.approval === "rejected");
           malformedInARow = 0;
         } else if (parsed.kind === "blocked") {
           const { name } = parsed;
@@ -1199,13 +1203,18 @@ export class ChatController {
           step = { role: "tool", name: parsed.name, args: {}, status: "malformed", text: parsed.message };
           malformedInARow += 1;
         }
-        const loopAction = failureLoop.record(step);
-        if (loopAction === "nudge" && !steps.reached) {
-          step.text = step.text === "" ? REPEATED_ERROR_NUDGE : `${step.text}\n\n${REPEATED_ERROR_NUDGE}`;
+        // [!]: A rejection is the user's decision, not a failure of the call: it is never recorded, and the count starts
+        // again. A command the denied list refuses has no approval, so it still counts.
+        if (rejected) failureLoop = new FailureLoopTracker();
+        const loopAction = rejected ? "none" : failureLoop.record(step);
+        if ((loopAction === "nudge" || loopAction === "nudgeRead") && !steps.reached) {
+          const note = loopAction === "nudge" ? REPEATED_ERROR_NUDGE : REPEATED_READ_NUDGE;
+          step.text = step.text === "" ? note : `${step.text}\n\n${note}`;
         }
         conversation.entries.push(step);
         if (malformedInARow >= MAX_MALFORMED_IN_A_ROW) return settle("halted", "malformedCalls");
         if (loopAction === "halt") return settle("halted", "repeatedErrors");
+        if (loopAction === "haltRead") return settle("halted", "repeatedReads");
         // [>]: A script whose calls took the last steps halts here, after its own step, as a direct call would.
         if (steps.reached) return settle("halted", "stepLimit");
         // [>]: The step and the next reply land in one update, so the turn never reads as ended between them.

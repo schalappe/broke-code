@@ -331,8 +331,8 @@ conversation is saved. The command is in the Command Palette and in the editor's
 Each message starts an agent turn. The model may answer at once, or write a tool call in its reply. broke-code then
 runs the tool, sends the result back, and asks again, until the model answers with text and no call.
 
-The agent has three read tools. They run without asking you, inside the workspace folders and the folders of the
-skills loaded in the conversation (see [Skills](#skills)).
+The agent has three read tools. They run without asking you, inside the workspace folders, the folders of the
+skills loaded in the conversation (see [Skills](#skills)), and the temporary folder that holds long command output.
 
 - **read_file** reads a file, with the same limits as a mention. It refuses binary files and files other than PDFs
   over 1 MiB, and shows at most 2,000 lines. It can read a range of lines, so the agent reads on past the first 2,000: a cut read
@@ -349,8 +349,7 @@ folder outside them.
 - **edit_file** replaces one exact passage of a file. If the passage appears zero times or more than once, the tool
   refuses the edit and never guesses.
 
-broke-code refuses a file tool's path outside the workspace and outside the folders of the loaded skills, and tells
-the model why.
+broke-code refuses a file tool's path outside those folders, and tells the model why.
 
 When the model asks to change a file, the editor opens a diff beside the chat, titled with the path. The left side
 shows the file as the model planned to change it, and the right side shows the proposed text. The chat shows
@@ -434,8 +433,12 @@ one. You get **Run**, **Reject**, and an optional reason.
   runs without a terminal, in the first workspace folder unless the model names another folder of the workspace. It
   cannot read input, because it gets end of file at once.
 
-The model receives the exit code, then stdout and stderr, each cut to its first 2,000 lines and 1 MiB. broke-code
-reports a command as an error if it exits with a code other than 0 or gets killed.
+The model receives the exit code, then stdout and stderr. When one of them is over 2,000 lines or 1 MiB, the model gets
+its first 500 and last 1,500 lines, so the error at the end is not lost, and a line between them says how many lines
+were left out. broke-code then saves that output, at most 1 MiB of its start and end, in a private temporary folder,
+and the model can read the rest there with **read_file** and **search**. The folder belongs to the window, holds the 20
+newest files, and is removed when the window closes. broke-code reports a command as an error if it exits with a code
+other than 0 or gets killed.
 
 You can decide from the keyboard too. The Command Palette has **broke-code: Accept the proposed change**, **Run the
 proposed command**, **Reject the proposed change or command**, **Show the proposed change**, **Stop the reply**, and
@@ -500,6 +503,9 @@ The agent turn ends when the model answers with text and no tool call. It also e
 
 - you click **Stop**, at any step;
 - the model writes three malformed tool calls in a row, and a message says so;
+- the same tool call fails three times with nothing but successful reads between the failures, or the same tool fails
+  three times in a row with the same error, and a message says so;
+- the model repeats the same read five times in a row and gets the same result each time, and a message says so;
 - the turn reaches 50 tool steps (or the limit you set), and a message says the turn reached the step limit;
 - the next request would fill the model's context even with its older tool results left out (below), and a message
   asks you to start a new chat.
@@ -588,7 +594,8 @@ The setting may change or be removed in a later version.
 ### Retry or continue a turn
 
 Once no reply is in flight, the chat shows **Retry** under the last reply of the conversation. It also shows
-**Continue** when you stopped the turn with **Stop**, or when the turn reached the step limit or three malformed calls.
+**Continue** when you stopped the turn with **Stop**, or when the turn reached the step limit, three malformed calls,
+or a repeated failing call or read.
 Both buttons are disabled while **Send** would not act, for example with no model, or while a mode change or an undo
 runs.
 

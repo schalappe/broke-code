@@ -15,6 +15,7 @@ import { CHAT_COMMANDS, type ChatCommand, runChatCommand } from "../core/chatCom
 import { ChatController, type InstructionReader, type SkillReader } from "../core/chatController";
 import type { ChatModel } from "../core/client";
 import { CodeModeSwitch, codeModeSetting, hostScriptEnv } from "../core/codeMode";
+import { TemporaryOutputFiles } from "../core/commandOutput";
 import { type CommandEnv, commandShell, killRunningCommands } from "../core/commands";
 import { directoryFiles } from "../core/conversationFiles";
 import { answerConversationSearch, ConversationStore } from "../core/conversationStore";
@@ -67,10 +68,13 @@ export function activate(context: vscode.ExtensionContext): void {
   const toolEnv = { ripgrepCandidates: ripgrepCandidates(vscode.env.appRoot, process.env.PATH) };
   const previews = new DiffPreviews();
   const writeHost: WriteApprovalHost = { preview: (change) => previews.preview(change), hasUnsavedChanges };
+  // [>]: One folder for the window, removed with the subscriptions below, after `deactivate` killed the commands.
+  const outputFiles = new TemporaryOutputFiles();
   // [>]: Read at each command, so a changed terminal profile or timeout reaches the next one.
   const commandEnv = (): CommandEnv => ({
     shell: commandShell(vscode.env.shell, process.env.SHELL),
     timeoutMs: readCommandTimeoutSeconds() * 1000,
+    outputFiles,
   });
   // [!]: Every write goes through `approvalApplier`: no build writes without a click unless the user setting says so.
   // Every command asks before it spawns: it waits for Run, except in Full access, which runs it in the sandbox. Each write that
@@ -213,6 +217,7 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
     apiKeys.onDidChange((provider) => controller.keyChanged(provider)),
     fileIndex,
+    outputFiles,
     registerCommitMessageCommand(chatModel, providerSupport),
     registerEditSelectionCommand(chatModel, providerSupport, workspaceRoots),
     registerMarkdownConversionCommand(chatModel, providerSupport),
