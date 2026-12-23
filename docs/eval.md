@@ -186,6 +186,11 @@ This file describes `bun run eval`: what it runs, its sandbox, its scenarios, it
   so none needed a second run. `glm-latest` is not measured: renting a GPU for GLM is out of budget
   (maintainer decision, 2026-11-12), so no parser rule exists for its replies ending mid-call.
 
+  Not measured yet: a run of reads in one reply (ADR 0001, 2026-12-23). Every result in this file predates it and its
+  system prompt rule. To measure it, run `bun run eval` (every scenario on both models), then
+  `bun run eval --scenario gather`, where fewer replies per run are expected. A reply may then hold several steps, so
+  replies per run still counts requests, not tool calls.
+
 ## Code Mode (`--code-mode`)
 
 Code Mode lets the model write one JavaScript script that chains several tools; the harness runs it, and only what the

@@ -63,7 +63,9 @@ This file specifies what the chat panel does around a turn: the rate limit wait,
 A reply whose call is `run_script` (Code Mode, `docs/spec/harness.md`) owns one tool group (`toolGroup`): the steps
 its script's calls made (`fromScript`), then its own step, the first tool step after them that a script did not make;
 live, the steps staged in `ChatState.scriptSteps`. Each entry renders once, inside the reply that owns it
-(`groupOwner`); a tool step no reply owns renders on its own, as before. In order, under the reply's narration:
+(`groupOwner`); a tool step no reply owns renders on its own, as before. A reply that ran several reads
+(`docs/spec/harness.md`) owns each of their steps too (`laterReads`), one ordinary row per read, in order; live, the
+completed ones then the one running ("running…"), from `ChatState.readRun`. For a script, in order, under the reply's narration:
 
 - the script's row: `run_script`, then the script's size alone ("12 lines", "1 line": the tool name says it is a
   script, and a narrow panel cuts the label from its end); it opens, as a tool
@@ -354,7 +356,8 @@ before, in the same conversation, and says at most one thing:
   {command}" for `run_command`, else "Running {tool} on {argument}" (`mainArgument`), or "Running {tool}" without
   one. A call that asks is named only once its approval is accepted, never as it shows nor after Reject, Stop, or an
   answer to a question. A `run_script` call is named by its size, never its code: "Running a script of {N} lines"
-  ("of 1 line"), once, as its call shows, and not again when it runs on after one of its calls' approvals;
+  ("of 1 line"), once, as its call shows, and not again when it runs on after one of its calls' approvals. Each read
+  of a run (`ChatState.readRun`) is named as it starts, even one identical to the read before it;
 - the reply in flight ending: "Reply finished." when it ends `done` without a call, "Stopped", or the halt's reason.
 
 It says nothing for a failed reply (its error block is an alert), a reply that ends on a call (its step follows),

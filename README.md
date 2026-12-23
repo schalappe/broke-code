@@ -91,7 +91,8 @@ again.
 
 ## Native tool calls
 
-By default the model writes each tool call in the text of its reply. If a provider supports the `tools` field of the
+By default the model writes each tool call in the text of its reply. One reply may hold up to five reads in a row
+(`read_file`, `list_files`, `search`); any other call runs alone. If a provider supports the `tools` field of the
 OpenAI chat API, you can switch it to native tool calls. Add `"toolCalls": "native"` to its entry:
 
 ```json
@@ -99,8 +100,8 @@ OpenAI chat API, you can switch it to native tool calls. Add `"toolCalls": "nati
 ```
 
 The agent's requests to that provider then list the tools in `tools`, and the model calls them through
-`tool_calls`. Everything else works the same: approvals, modes, the step limit, skills, and Code Mode. One call runs
-per reply, and any other calls in that reply are dropped. While the model writes a call, the chat does not show it.
+`tool_calls`. Everything else works the same: approvals, modes, the step limit, skills, and Code Mode. One native call
+runs per reply, reads included, and any other calls in that reply are dropped. While the model writes a call, the chat does not show it.
 `/compact`, commit messages, and **Edit selection** never send `tools`.
 
 The server has to be set up for it: vLLM, for example, needs a tool parser and a chat template that match the model.

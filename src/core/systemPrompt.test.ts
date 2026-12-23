@@ -50,7 +50,7 @@ describe("composeSystemPrompt", () => {
     const prompt = composeSystemPrompt(TOOLS, [], []);
     const role = prompt.indexOf("coding agent");
     const format = prompt.indexOf("<tool_name>\n<argument_name>");
-    const rules = prompt.indexOf("one tool call");
+    const rules = prompt.indexOf("one call per reply");
     const tools = prompt.indexOf("<read_file>");
     expect(prompt.startsWith("You are a coding agent")).toBe(true);
     expect(role).toBeLessThan(format);
@@ -60,6 +60,14 @@ describe("composeSystemPrompt", () => {
     expect(prompt).toContain("without a tool call");
     expect(prompt).toContain("relative to the workspace folder");
     expect(prompt).toContain("code fence");
+  });
+
+  test("lets one reply hold several reads, in Plan mode too, and never tells a native request so", () => {
+    const rule =
+      "- To read several places, write up to 5 read_file, list_files, or search calls one after the other in one reply, with no text between them.\n- Write any other tool call alone: one call per reply.";
+    expect(composeSystemPrompt(TOOLS, [], [])).toContain(rule);
+    expect(composeSystemPrompt(TOOLS, [], [], "plan")).toContain(rule);
+    expect(composeSystemPrompt(TOOLS, [], [], undefined, true)).not.toContain("up to 5");
   });
 
   test("states that edit_file needs an exact passage that appears once and that write_file replaces the whole file", () => {

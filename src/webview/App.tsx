@@ -22,7 +22,7 @@ import {
   filterConversations,
   shownAnswer,
 } from "../core/conversation";
-import { groupOwner, historyStart, isAutomaticSummary, sentEntries, toolGroup } from "../core/history";
+import { groupOwner, historyStart, isAutomaticSummary, laterReads, sentEntries, toolGroup } from "../core/history";
 import { hasFinalAnswer, type LastTurnActions, lastTurnActions, unrevertedEffects } from "../core/lastTurn";
 import { codeBlockText, FENCE_CLOSED, hasTextAfter, remarkFenceClosed } from "../core/markdownCode";
 import { emptyModelsLabel } from "../core/modelList";
@@ -208,6 +208,7 @@ export function App({
               conversationId={state.conversationId}
               entries={state.entries}
               scriptSteps={state.scriptSteps}
+              readRun={state.readRun}
               approval={state.approval}
               question={state.question}
               rateLimit={state.rateLimit}
@@ -860,7 +861,8 @@ export function ConversationList({
 
 /**
  * `approval` and `question`: the request open, an approval or a question, shown on the last reply, the one in flight;
- * so are `rateLimit`, the rate limit wait holding its request, its time written for `language`, and `scriptSteps`, the steps the script in flight completed. `undo`: "Undo changes", shown under the
+ * so are `rateLimit`, the rate limit wait holding its request, its time written for `language`, and `scriptSteps`, the steps the script in flight completed, and
+ * `readRun`, the run of reads in flight. `undo`: "Undo changes", shown under the
  * reply it names, with "Changed files" (`changedFiles`), and the last undo's outcome under the reply it undid. Retry and Continue show under the last turn's
  * reply (`lastTurnActions`), enabled when `canAct` (Send would act). `implementIn`: Plan is on, and this is the mode
  * it leaves for, so the final answer (`hasFinalAnswer`) also offers "Implement in ... mode". `hidden`: History shows
@@ -873,6 +875,7 @@ function Conversation({
   conversationId,
   entries,
   scriptSteps,
+  readRun,
   approval,
   question,
   rateLimit,
@@ -890,6 +893,7 @@ function Conversation({
   conversationId: string;
   entries: ChatEntry[];
   scriptSteps?: ToolStepEntry[];
+  readRun?: ChatState["readRun"];
   approval?: PendingApproval;
   question?: PendingQuestion;
   rateLimit?: RateLimitWait;
@@ -961,6 +965,8 @@ function Conversation({
   const entry = (index: number) => {
     const shown = entries[index]!;
     const group = shown.role === "assistant" ? toolGroup(entries, index) : undefined;
+    // [>]: Live, a run's completed reads are staged in the state; once it ends they are entries after its reply.
+    const reading = index === entries.length - 1 && replying ? readRun : undefined;
     const rendered = (
       <Entry
         key={index}
@@ -970,7 +976,9 @@ function Conversation({
         next={entries[index + 1]}
         // [>]: Live, the script's completed calls are staged in the state; once it ends they are entries of its group.
         inner={index === entries.length - 1 && replying ? (scriptSteps ?? []) : (group?.inner ?? [])}
-        step={group?.result}
+        step={reading ? reading.steps[0] : group?.result}
+        later={reading ? reading.steps.slice(1) : laterReads(entries, index)}
+        reading={reading?.call}
         approval={index === entries.length - 1 ? approval : undefined}
         question={index === entries.length - 1 ? question : undefined}
         rateLimit={index === entries.length - 1 ? rateLimit : undefined}
@@ -1116,7 +1124,8 @@ function Fold({ counts, children }: { counts: FoldCounts; children: ReactNode })
 
 /**
  * One entry of the conversation, with its neighbours: a tool step shows inside the reply that owns it (`owned`: its
- * tool group, `toolGroup`), given to that reply as `inner`, the steps its script made, and `step`, its own result.
+ * tool group, `toolGroup`, or its run of reads), given to that reply as `inner`, the steps its script made, `step`, its
+ * own result, and `later`, the other reads of its run; `reading`: the read of the run in flight.
  * `approval`, `question`, and `rateLimit`: the request open and the rate limit wait, given to the last entry only;
  * `language`, for its time. `undo`, `changedFiles`, and `undone`: "Undo changes", "Changed files",
  * and the last undo's files, given to the reply they belong to. `turnActions`: Retry and Continue, given to the last turn's reply. `earlier`: a user
@@ -1129,6 +1138,8 @@ function Entry({
   next,
   inner,
   step,
+  later,
+  reading,
   approval,
   question,
   rateLimit,
@@ -1144,6 +1155,8 @@ function Entry({
   next?: ChatEntry;
   inner: readonly ToolStepEntry[];
   step?: ToolStepEntry;
+  later: readonly ToolStepEntry[];
+  reading?: PendingCall["call"];
   approval?: PendingApproval;
   question?: PendingQuestion;
   rateLimit?: RateLimitWait;
@@ -1168,6 +1181,7 @@ function Entry({
           <Reply
             entry={entry}
             inner={[]}
+            later={[]}
             approval={approval}
             question={question}
             rateLimit={rateLimit}
@@ -1183,6 +1197,8 @@ function Entry({
           entry={entry}
           inner={inner}
           step={step}
+          later={later}
+          reading={reading}
           approval={approval}
           question={question}
           rateLimit={rateLimit}
@@ -1205,7 +1221,8 @@ function Entry({
 
 /**
  * One reply of an agent turn: its reasoning, its answer as Markdown less its call block, the row of its tool step
- * (`step`: its group's own step), for a `run_script` call first the script's row and the rows of the calls its script
+ * (`step`: its group's own step) then of the other reads of its run (`later`) and the one running (`reading`), for a
+ * `run_script` call first the script's row and the rows of the calls its script
  * made (`inner`), one level in, the decision or the answer its call waits on (`approval` or `question`, the request
  * open, given while this is the last reply), in one `decision` block with the call's row, how the turn ended when it ended here, the files the held
  * turn changed (`changedFiles`), what the last undo did (`undone`), then one row of the turn's actions: Retry and Continue (`turnActions`) when this is the last turn's
@@ -1215,6 +1232,8 @@ function Reply({
   entry,
   inner,
   step,
+  later,
+  reading,
   approval,
   question,
   rateLimit,
@@ -1227,6 +1246,8 @@ function Reply({
   entry: ChatEntry & { role: "assistant" };
   inner: readonly ToolStepEntry[];
   step?: ToolStepEntry;
+  later: readonly ToolStepEntry[];
+  reading?: PendingCall["call"];
   approval?: PendingApproval;
   question?: PendingQuestion;
   rateLimit?: RateLimitWait;
@@ -1282,6 +1303,11 @@ function Reply({
       ) : (
         call && <ToolStep call={call} outcome={unfinished} />
       )}
+      {later.map((read, index) => (
+        // biome-ignore lint/suspicious/noArrayIndexKey: a run's steps only ever grow at the end.
+        <ToolStep key={index} result={read} />
+      ))}
+      {reading && <ToolStep call={reading} outcome="running" />}
       {/* [>]: Text still arriving: a breathing mark after it, so a stalled stream and a live one look different. Not a
       live region: the reply's end is announced. */}
       {entry.status === "streaming" && answer !== "" && !call && <span className="streaming-mark" aria-hidden="true" />}

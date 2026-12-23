@@ -6,6 +6,7 @@ import {
   INNER_STEP_CHARS,
   innerStepTrace,
   isAutomaticSummary,
+  laterReads,
   NAME_ARGUMENT_CHARS,
   resultLineCount,
   SUMMARY_REQUEST,
@@ -723,6 +724,50 @@ describe("toolGroup and groupOwner", () => {
 
   test("names the reply that owns a step, and none for a step no reply owns", () => {
     expect([2, 3, 4, 6, 7, 9].map((index) => groupOwner(entries, index))).toEqual([1, 1, 1, 5, undefined, 8]);
+  });
+
+  test("a reply that ran several reads owns each of them", () => {
+    const run = readRun(3);
+    const grouped = [user("go"), ...run, answer("Done.")];
+    expect(laterReads(grouped, 1)).toEqual(run.slice(2) as never);
+    expect([2, 3, 4].map((index) => groupOwner(grouped, index))).toEqual([1, 1, 1]);
+    expect(laterReads(entries, 5)).toEqual([]);
+  });
+});
+
+/** A reply that ran `count` reads, then their steps, each result `text`. */
+function readRun(count: number, text = lines(100)): ChatEntry[] {
+  const block = "<read_file>\n<path>a.ts</path>\n</read_file>";
+  const content = Array.from({ length: count }, () => block).join("\n");
+  const call = { name: "read_file", args: { path: "a.ts" }, start: 0, end: content.length };
+  const reply = { role: "assistant" as const, reasoning: "", content, status: "done" as const, call };
+  return [reply, ...Array.from({ length: count }, () => step(text))];
+}
+
+describe("the history of a run of reads", () => {
+  test("keeps every result of the latest reply whole, past the kept recent steps, and leaves older ones out", () => {
+    const entries = [...fiveBigSteps, ...readRun(5)];
+    const contextSize = 18_000;
+    const history = toHistory(entries, typed, { system: SYSTEM, contextSize, ratio: 4 });
+    expect(history.leftOut).toBeGreaterThan(0);
+    expect(fits(history.messages, contextSize)).toBe(true);
+    expect(history.messages.at(-1)!.content).toBe(Array.from({ length: 5 }, () => wrapped(lines(100))).join("\n\n"));
+  });
+
+  test("goes whole, with nothing left out, when the latest reply's reads alone fill the context", () => {
+    const history = toHistory([user("go"), ...readRun(5)], typed, { system: SYSTEM, contextSize: 8000, ratio: 4 });
+    expect(history.leftOut).toBe(0);
+  });
+
+  test("alternates the roles, for a native provider and the summary request too", () => {
+    const entries = [user("go"), ...readRun(3), answer("Done."), user("next"), ...readRun(2)];
+    const roles = (messages: { role: string }[]) => messages.map((message) => message.role);
+    const alternate = ["user", "assistant", "user", "assistant", "user", "assistant", "user"];
+    expect(roles(toHistory(entries, typed, roomy).messages)).toEqual(alternate);
+    expect(roles(toHistory(entries, typed, { ...roomy, tools: toolDefinitions(READ_TOOLS) }).messages)).toEqual(
+      alternate,
+    );
+    expect(roles(summaryHistory(entries, typed).messages)).toEqual(alternate);
   });
 });
 

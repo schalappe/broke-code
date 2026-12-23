@@ -599,6 +599,24 @@ describe("describeAnnouncement", () => {
       expect(heard([flight, reading, { ...reading }])).toEqual(["Running read_file on src/a.ts", undefined]);
     });
 
+    test("each read of a run is named once as it starts, one identical to the read before it included", () => {
+      const read = (path: string) => ({ name: "read_file", args: { path } });
+      const done = (path: string) => ({ role: "tool" as const, ...read(path), status: "ok" as const, text: "" });
+      const entries = [ask, reply("streaming", { call: { ...read("a.ts"), start: 0, end: 4 } })];
+      const first = state(entries, { callRunning: true });
+      const second = state(entries, { callRunning: true, readRun: { steps: [done("a.ts")], call: read("b.ts") } });
+      const third = state(entries, {
+        callRunning: true,
+        readRun: { steps: [done("a.ts"), done("b.ts")], call: read("b.ts") },
+      });
+      expect(heard([flight, first, second, { ...second }, third])).toEqual([
+        "Running read_file on a.ts",
+        "Running read_file on b.ts",
+        undefined,
+        "Running read_file on b.ts",
+      ]);
+    });
+
     test("a command is named once Run is accepted, never before its request opens", () => {
       const running = state([ask, reply("streaming", { call: run })], { callRunning: true });
       expect(heard([flight, shown, deciding, running, stepped])).toEqual([

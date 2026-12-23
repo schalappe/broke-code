@@ -388,8 +388,8 @@ function describeQuestion({ question, options }: NonNullable<ChatState["question
 
 /**
  * What the panel's live region says when the host posts `next` after `previous`, or `undefined` when nothing worth a
- * word changed: a call that waits for the user's decision, a question the agent asks, a call that starts running, or
- * the end of the reply in flight.
+ * word changed: a call that waits for the user's decision, a question the agent asks, a call that starts running (each
+ * read of a run, even one identical to the read before it), or the end of the reply in flight.
  * The focus never moves to tell them (DESIGN.md), so a screen reader would hear none of it otherwise. A failed reply
  * says nothing here, since its error block is an alert of its own; neither does a reply that ends on a call, since its
  * step follows; nor another conversation shown, since nothing happened in it.
@@ -400,7 +400,9 @@ export function describeAnnouncement(previous: ChatState, next: ChatState): stri
   const waiting = approval ? approval.id !== previous.approval?.id : question && question.id !== previous.question?.id;
   if (waiting) return approval ? describeWaiting(next) : question && describeQuestion(question);
   const call = runningCall(next);
-  if (call && !runningCall(previous)) {
+  // [>]: Told by the count of reads completed, never by the call: a model may repeat the same read.
+  const nextRead = next.readRun?.steps.length !== previous.readRun?.steps.length;
+  if (call && (nextRead || !runningCall(previous))) {
     // [>]: A script is announced once, as its call shows, by its size: never its code, nor again after each approval.
     if (call.name === "run_script") return shownCall(previous) === undefined ? describeRunningScript(call) : undefined;
     if (call.name === "run_command" && call.args.command !== undefined) return l10n.t("Running {0}", call.args.command);
@@ -426,7 +428,7 @@ export function describeAnnouncement(previous: ChatState, next: ChatState): stri
   }
 }
 
-function describeRunningScript(call: ReplyCall): string {
+function describeRunningScript(call: Pick<ReplyCall, "args">): string {
   const lines = resultLineCount(call.args.code ?? "");
   return lines === 1 ? l10n.t("Running a script of 1 line") : l10n.t("Running a script of {0} lines", lines);
 }
@@ -440,10 +442,12 @@ function shownCall(state: ChatState): ReplyCall | undefined {
 
 /**
  * The call the reply in flight runs now, as the host marks it (`ChatState.callRunning`): a call that waits on a
- * decision or an answer, or whose request was rejected, cancelled, or answered, is not running.
+ * decision or an answer, or whose request was rejected, cancelled, or answered, is not running. From the second read of
+ * a run on, it is `ChatState.readRun`'s, since the reply's own call stays the first read.
  */
-function runningCall(state: ChatState): ReplyCall | undefined {
-  return state.callRunning ? shownCall(state) : undefined;
+function runningCall(state: ChatState): Pick<ReplyCall, "name" | "args"> | undefined {
+  const call = state.callRunning ? shownCall(state) : undefined;
+  return call && (state.readRun?.call ?? call);
 }
 
 /** The empty summary's wording with the panel's translator; see `describeEmptySummary` in the core. */

@@ -315,3 +315,32 @@ form carries such code.
 as calls, and `gemma4` `rename` went back to 9/10 (5/10 before). `gemma4` `ask` stays at 7/10 under `--code-mode`
 (9/10 without it): open, and unrelated to this rule, since its failures renamed both functions without calling
 `ask_user` (`docs/eval.md`).
+
+## Amendment (2026-12-23): a run of reads in one reply
+
+Requested by the maintainer (schalappe). With one call per reply, reading nine files costs nine requests, each
+resending the history.
+
+**Decision.** A reply whose first call is `read_file`, `list_files`, or `search` runs up to five such calls, in order,
+when only whitespace stands between their blocks (a wrapper per call allowed). Only the first must start a line. The
+run ends at the first other thing: prose, any other tool, a forged result, a malformed call, or a sixth read; what follows is dropped before anything
+runs, as before. Every other call still runs alone in its reply. The stream's cut follows: the opening of a read that
+may continue the run no longer ends the reply, anything else after a complete call still does. Native requests keep
+one call per reply (ADR 0009).
+
+- Reads only, since they change nothing and ask nothing: a write or a command chosen before the model has read the
+  results would act on a guess, and at most one approval may be open.
+- Five, so that a model repeating one call (2026-11-12) still stops soon.
+- Each read is its own step, with its own `<tool_result>`; the results join in one `user` message, so the roles
+  alternate. The reply's `content` and its call's range grow with each step, so the history never holds a call of a
+  run without its result once one has completed.
+- From the second read on, a result that would fill the context is replaced by an error naming the calls that did not
+  run, or, when that error does not fit either, dropped with its call as if never written. Without it, one large file would cost the results already read. A first read behaves as a single one. The
+  results of the latest reply are never left out of a request, even past the three recent steps always kept.
+
+**Cost, accepted.** A model that repeats one read has it run up to five times before the cut.
+
+**Not measured.** This rule changes the parser and the system prompt, which the rules above allow only on eval
+evidence, and the eval has not been run for it: no Ollama was available. Run `bun run eval` (every scenario on both
+models), then `bun run eval --scenario gather` for a second sample of the scenario expected to gain (fewer replies per
+run), and record both in `docs/eval.md` before relying on it.
