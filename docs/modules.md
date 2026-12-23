@@ -76,7 +76,7 @@ This file says which file holds which responsibility. Update it when a module ga
   panel showed), the model list (`modelList.ts`: `emptyModelsLabel`, why the list is empty, for the
   header's select and the Quick Pick; `modelChoices`, the rows `/model` opens; `chooseModel`, the `/model` pick over a
   pick port the host fills with `showQuickPick`), workspace file access (`workspaceFiles.ts`: the inside-workspace check and its read-only
-  roots (the loaded skills' folders outside the workspace, for reads only), capped reads, a PDF (`isPdfPath`) read as its PDF text on request (`pdf`) and as binary otherwise, one-level listings, line truncation and `cutLineRange`, the line range `read_file` shows, the write boundary (which refuses a PDF) and atomic writes, `removeWorkspaceFile`, the remove with the write's checks, with `node:fs`), mentions (`mentions.ts`: token detection, picked and typed
+  roots (the loaded skills' folders outside the workspace and the command output folder, for reads only), capped reads, a PDF (`isPdfPath`) read as its PDF text on request (`pdf`) and as binary otherwise, one-level listings, line truncation and `cutLineRange`, the line range `read_file` shows, the write boundary (which refuses a PDF) and atomic writes, `removeWorkspaceFile`, the remove with the write's checks, with `node:fs`), mentions (`mentions.ts`: token detection, picked and typed
   mentions merged, reading, the text the model receives, and `cutToMentionCaps`, the cut of a reserved mention's text),
   the PDF text (`pdfText.ts`: `readPdfText`, the slots that bound simultaneous PDF reads and their wait, Stop,
   PDFKit run as `osascript` under `sandbox-exec` with `PDF_SANDBOX_PROFILE`, the checked bytes over stdin, its time
@@ -131,7 +131,9 @@ This file says which file holds which responsibility. Update it when a module ga
   approval, `runCommand` runs an approved command in its own process group with an injected shell and timeout, and,
   when given (the eval bench only), `environment`, the child's whole environment in place of the host's, and
   `launcher`, a program and its arguments placed before `<shell> -c <command>`, and
-  `commandShell` picks the shell), and the read tools (`tools.ts`: `list_files` over the mention reader, `read_file` over the same read and its own line range, header, and notice, `search`
+  `commandShell` picks the shell), its output (`commandOutput.ts`: `CapturedOutput` keeps the start and end of a stream
+  in 1 MiB and cuts it for the result, `CommandOutputFiles` is the port a cut output is saved through, and
+  `TemporaryOutputFiles` saves it in the window's temporary folder), and the read tools (`tools.ts`: `list_files` over the mention reader, `read_file` over the same read and its own line range, header, and notice, `search`
   over ripgrep with its candidate paths, PDF files left out (`SKIP_PDF_ARGS`, `isPdfPath`), bounded `ok` or `error` results, each also reaching the loaded skills' folders
   by absolute path), the write tools (`writeTools.ts`:
   `write_file` and `edit_file` plan a change `{ path, target, before, after }` and never write; an applier port writes
@@ -152,7 +154,7 @@ This file says which file holds which responsibility. Update it when a module ga
   (`askUser.ts`: `ASK_USER_TOOL`, `askUser` checks the question and the options and asks the run context's
   `requestAnswer`, the request beside the approval request; the answer, or a cancellation on Stop), the
   tool runner (`toolRunner.ts`: the read and write tools over the
-  workspace folders, the read tools also over the run's `skillRoots`, each write handed to the applier the host builds
+  workspace folders, the read tools also over the run's `skillRoots` and the command output folder, each write handed to the applier the host builds
   for the run, `run_command` with the command environment the host passes, read at each call, `load_skill` over
   the run's `skills`, `ask_user` only when its caller turns it on, which the extension does, and the eval bench but
   for its baseline run, and `run_script` never listed, run only with the script environment and inner calls the turn
