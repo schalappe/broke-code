@@ -118,15 +118,21 @@ export const READ_TOOLS: ToolSpec[] = [
 /**
  * What a read tool may reach besides the workspace. `skillRoots`: the real paths of the folders of the skills loaded in
  * the conversation, read by absolute path; one outside the workspace is read-only (see `readWorkspaceEntry`).
+ * `commandOutputRoot`: the real path of the folder cut command outputs are saved in, read the same way and no skill.
  * `forScript`: the call comes from a `run_script` script, so a `read_file` that reads also sets the result's
  * `forScript`: the lines asked for exactly as stored (no header, no fence, no notice), so a script can change them and
  * write them back, or an `error` when the 2,000-line cap would cut them, never a silently partial text. `seam`: for
  * tests, see `readWorkspaceEntry`.
  */
-export type ReadToolOptions = { skillRoots?: readonly string[]; forScript?: boolean; seam?: RaceSeam };
+export type ReadToolOptions = {
+  skillRoots?: readonly string[];
+  commandOutputRoot?: string;
+  forScript?: boolean;
+  seam?: RaceSeam;
+};
 
 /**
- * Run read tool `call` inside `roots` and the loaded skills' folders. Never rejects: an unknown tool, a refused path,
+ * Run read tool `call` inside `roots` and the read-only folders of `options`. Never rejects: an unknown tool, a refused path,
  * and a failed or stopped run all come back as an `error` result for the model. `signal` (Stop) gives the stopped
  * error at once, even while a disk step that cannot be aborted still runs, and its late outcome is dropped; a running
  * ripgrep is killed first, and the result waits for its exit, which SIGKILL bounds.
@@ -142,8 +148,10 @@ export async function runReadTool(
     return { status: "error", text: `${excerpt(call.name)} is not a read tool.` };
   }
   if (signal.aborted) return stopped(call.name);
-  const access: ReadAccess = { roots, skillRoots: options.skillRoots ?? [], seam: options.seam ?? {} };
-  if (roots.length === 0 && access.skillRoots.length === 0) {
+  const { skillRoots = [], commandOutputRoot, seam = {} } = options;
+  const readOnlyRoots = commandOutputRoot === undefined ? skillRoots : [...skillRoots, commandOutputRoot];
+  const access: ReadAccess = { roots, readOnlyRoots, seam };
+  if (roots.length === 0 && readOnlyRoots.length === 0) {
     return { status: "error", text: `${call.name}: no workspace folder is open.` };
   }
 
@@ -165,8 +173,8 @@ export async function runReadTool(
   }
 }
 
-/** What one read tool run may read: the workspace folders and the loaded skills' folders. */
-type ReadAccess = { roots: WorkspaceRoot[]; skillRoots: readonly string[]; seam: RaceSeam };
+/** What one read tool run may read: the workspace folders, the loaded skills' folders, and the command output folder. */
+type ReadAccess = { roots: WorkspaceRoot[]; readOnlyRoots: readonly string[]; seam: RaceSeam };
 
 /** Never rejects. `ripgrepRuns`: gets each ripgrep run `search` starts, settled once its process has exited. */
 async function runTool(
@@ -196,7 +204,7 @@ async function runTool(
  * line, so parts read one after the other carry it once, where the text stops.
  */
 async function readFileTool(
-  { roots, skillRoots, seam }: ReadAccess,
+  { roots, readOnlyRoots, seam }: ReadAccess,
   args: Record<string, string>,
   forScript: boolean,
   signal: AbortSignal,
@@ -205,7 +213,7 @@ async function readFileTool(
   const range = lineRangeOf(args);
   if (typeof range === "string") return { status: "error", text: `read_file: ${range}` };
 
-  const entry = await readWorkspaceEntry(roots, path, seam, skillRoots, { signal });
+  const entry = await readWorkspaceEntry(roots, path, seam, readOnlyRoots, { signal });
   if (entry.status !== "ok") {
     return refused("read_file", path, entry.status, entry.status === "unreadable" ? entry.cause : undefined);
   }
@@ -278,11 +286,14 @@ function lineNumber(name: string, value: string | undefined, fallback: number): 
   return `${name} "${excerpt(value)}" is not a whole number of 1 or more.`;
 }
 
-async function listFilesTool({ roots, skillRoots, seam }: ReadAccess, path: string | undefined): Promise<ToolResult> {
+async function listFilesTool(
+  { roots, readOnlyRoots, seam }: ReadAccess,
+  path: string | undefined,
+): Promise<ToolResult> {
   const wholeWorkspace = path === undefined || path === "" || path === ".";
   if (wholeWorkspace && roots.length > 1) return { status: "ok", text: formatMention(rootListing(roots)) };
   const shown = wholeWorkspace ? "." : path;
-  const mention = await readMention(roots, shown, seam, skillRoots);
+  const mention = await readMention(roots, shown, seam, readOnlyRoots);
   const failure = failureOf(mention);
   // [>]: A binary or oversized file is still known to be a file: the reason to give is the tool to use.
   if (mention.kind === "file" && (!failure || failure === "binary" || failure === "tooLarge")) {
@@ -451,7 +462,7 @@ async function searchTool(
  * files itself.
  */
 async function searchScope(
-  { roots, skillRoots }: ReadAccess,
+  { roots, readOnlyRoots }: ReadAccess,
   path: string | undefined,
 ): Promise<SearchScope | ToolResult> {
   const { resolved: usable, unresolved } = await resolveWorkspaceRoots(roots);
@@ -475,7 +486,7 @@ async function searchScope(
   }
 
   try {
-    const located = await locateWorkspacePath(roots, path, skillRoots);
+    const located = await locateWorkspacePath(roots, path, readOnlyRoots);
     if (located.status !== "ok") return refused("search", path, located.status);
     // [!]: A FIFO or device given to ripgrep could block until the timeout or read without end.
     const info = await stat(located.realPath);

@@ -10,8 +10,9 @@ import { stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { type Decision, denialText, rejectionText } from "./approval";
 import type { ToolContext } from "./chatController";
+import { CapturedOutput, type CommandOutputFiles } from "./commandOutput";
 import { SANDBOX_NOTE, sandboxedEnv } from "./fullAccess";
-import { accessFailureReason, MAX_MENTION_LINES, truncationNotice } from "./mentions";
+import { accessFailureReason } from "./mentions";
 import type { ToolSpec } from "./toolCalls";
 import { excerpt, stopped, type ToolCall, type ToolResult } from "./tools";
 import { locateWorkspacePath, type WorkspaceRoot } from "./workspaceFiles";
@@ -22,7 +23,7 @@ const TOOL = "run_command";
 export const RUN_COMMAND_TOOL: ToolSpec = {
   name: TOOL,
   description:
-    "Run a shell command once the user approves it, and get its exit code, stdout, and stderr. The command runs with the user's shell, without a terminal: it cannot read input, so pass every answer on the command line. Each of stdout and stderr is cut to its first 2,000 lines and 1 MiB. The command is stopped when it runs too long, and the result says so with the output so far. Processes it leaves running in the background are stopped once it ends.",
+    "Run a shell command once the user approves it, and get its exit code, stdout, and stderr. The command runs with the user's shell, without a terminal: it cannot read input, so pass every answer on the command line. When stdout or stderr is over 2,000 lines or 1 MiB, its first 500 and last 1,500 lines are shown, with a line between them saying how many are left out and, when the output was saved, the absolute path of a file to read it in with read_file or search. The command is stopped when it runs too long, and the result says so with the output so far. Processes it leaves running in the background are stopped once it ends.",
   args: [
     {
       name: "command",
@@ -47,7 +48,8 @@ export const RUN_COMMAND_TOOL: ToolSpec = {
  * must replace itself with the shell (`exec`), so the spawned pid stays the shell's and leads the process group;
  * absent, the shell is spawned itself. The extension passes neither, and `runCommandTool` sets the Full access
  * sandbox's launcher on a command accepted with `sandbox`; the eval bench passes both to run a command in a sandbox
- * with a minimal environment. The rest is for tests: `killGraceMs`, how long the group has
+ * with a minimal environment. `outputFiles`: where an output over the caps is saved for the read tools; absent, as in
+ * the eval bench, nothing is saved and the result names no file. The rest is for tests: `killGraceMs`, how long the group has
  * between SIGTERM and SIGKILL (two seconds); `drainMs`, how long the output may keep coming once the shell exited
  * (200 ms); `kill`, what sends the signals (`process.kill`).
  */
@@ -56,6 +58,7 @@ export type CommandEnv = {
   timeoutMs: number;
   environment?: Record<string, string>;
   launcher?: readonly [string, ...string[]];
+  outputFiles?: CommandOutputFiles;
   killGraceMs?: number;
   drainMs?: number;
   kill?: KillFunction;
@@ -75,8 +78,6 @@ export function commandShell(terminalShell: string | undefined, shellEnv: string
 /** An approved command. `cwd`: the real path of the folder it runs in, already checked. */
 export type CommandRequest = { command: string; cwd: string };
 
-/** Bytes kept of each of stdout and stderr; lines are kept up to `MAX_MENTION_LINES`. */
-const MAX_OUTPUT_BYTES = 1024 * 1024;
 const DEFAULT_KILL_GRACE_MS = 2000;
 /**
  * How long the output may keep coming once the shell exited, before the processes still holding it are stopped: a job
@@ -175,7 +176,8 @@ function errorCode(error: unknown): string {
  * Run approved `request` as `<shell> -c <command>`, after `env.launcher` when given: hidden, in its own process group,
  * stdin closed, with `env.environment`, else the host's environment inherited. Never rejects. The result starts with
  * `exit code N`, `killed by <signal>`, or `stopped after N seconds` at the timeout, then a `stdout:` and a `stderr:`
- * section, each cut to its first 2,000 lines and 1 MiB; it is `ok` only on exit code 0.
+ * section (`CapturedOutput.section`), each cut to its first 500 and last 1,500 lines when over 2,000 lines or 1 MiB,
+ * and then saved through `env.outputFiles`; it is `ok` only on exit code 0.
  *
  * The timeout and `context.signal` (Stop) end the whole group, a pipeline's other processes included: SIGTERM, then
  * SIGKILL after the grace. Processes the command leaves in its group once the shell exits are stopped the same way,
@@ -251,8 +253,11 @@ export function runCommand(
     const finish = () => {
       child.stdout?.destroy();
       child.stderr?.destroy();
+      // [>]: A run that settled already saved its output: a late close must not save it again.
+      if (settled) return;
+      const { timeoutMs, outputFiles } = env;
       settle(
-        commandResult({ exit, ending, groupEnd, signalFailures, timeoutMs: env.timeoutMs, graceMs, stdout, stderr }),
+        commandResult({ exit, ending, groupEnd, signalFailures, timeoutMs, graceMs, stdout, stderr, outputFiles }),
       );
     };
     /**
@@ -433,6 +438,7 @@ function commandResult(run: {
   graceMs: number;
   stdout: CapturedOutput;
   stderr: CapturedOutput;
+  outputFiles: CommandOutputFiles | undefined;
 }): ToolResult {
   const unreachable = run.groupEnd === "unreachable";
   if (run.ending === "stopped" && run.signalFailures.length === 0) return stopped(TOOL);
@@ -443,7 +449,8 @@ function commandResult(run: {
       : stopped(TOOL).text;
     return { status: "error", text: `${first}\n${failures}` };
   }
-  const sections = `${section("stdout", run.stdout)}\n${section("stderr", run.stderr)}`;
+  const { stdout, stderr, outputFiles } = run;
+  const sections = `${stdout.section("stdout", outputFiles)}\n${stderr.section("stderr", outputFiles)}`;
   if (run.ending === "timeout") {
     const seconds = run.timeoutMs / 1000;
     // [>]: "stopped after N seconds" only once the stop happened; the step row reads that first line.
@@ -472,65 +479,4 @@ function leftoverLine(groupEnd: GroupEnd | undefined, graceMs: number): string {
     default:
       return `${subject} were stopped.`;
   }
-}
-
-/** `name:` then the output on the lines after it, or `name: (empty)`. */
-function section(name: string, output: CapturedOutput): string {
-  const text = output.text();
-  return text === "" ? `${name}: (empty)` : `${name}:\n${text}`;
-}
-
-/**
- * One output stream, kept to its first 2,000 lines and 1 MiB; the rest is counted, never stored, so memory stays
- * bounded whatever the command writes. Lines end at `\n` only: a `\r` of a progress bar stays inside its line.
- */
-class CapturedOutput {
-  private readonly chunks: Buffer[] = [];
-  private keptBytes = 0;
-  private totalBytes = 0;
-  private newlines = 0;
-  private lastByte: number | undefined;
-
-  push(chunk: Buffer): void {
-    if (chunk.length === 0) return;
-    const room = MAX_OUTPUT_BYTES - this.keptBytes;
-    if (room > 0) {
-      const kept = chunk.subarray(0, room);
-      this.chunks.push(kept);
-      this.keptBytes += kept.length;
-    }
-    this.totalBytes += chunk.length;
-    for (let index = chunk.indexOf(10); index !== -1; index = chunk.indexOf(10, index + 1)) this.newlines++;
-    this.lastByte = chunk[chunk.length - 1];
-  }
-
-  /** The output as the result shows it: its kept lines without the final line break, then the notice if cut. */
-  text(): string {
-    if (this.totalBytes === 0) return "";
-    const totalLines = this.newlines + (this.lastByte === 10 ? 0 : 1);
-    const kept = new TextDecoder().decode(toCharacterBoundary(Buffer.concat(this.chunks)));
-    const lines = kept.split("\n");
-    // [>]: A final line break ends the last line, not a new one.
-    if (lines[lines.length - 1] === "") lines.pop();
-    const byteCut = this.totalBytes > this.keptBytes;
-    const shown = lines.slice(0, MAX_MENTION_LINES);
-    // [>]: A line the byte cap cut is shown in part, so it counts among the lines not shown.
-    const partial = byteCut && shown.length === lines.length && !kept.endsWith("\n") ? 1 : 0;
-    const omitted = totalLines - (shown.length - partial);
-    const body = shown.join("\n");
-    return omitted > 0 ? `${body}\n${truncationNotice(omitted)}` : body;
-  }
-}
-
-/** `bytes` without a UTF-8 character the byte cap cut in its middle. */
-function toCharacterBoundary(bytes: Buffer): Buffer {
-  let end = bytes.length;
-  // [>]: The decoder would turn a cut character into U+FFFD, a character the command never wrote: drop it instead.
-  let start = end - 1;
-  while (start >= 0 && start > end - 4 && (bytes[start]! & 0xc0) === 0x80) start--;
-  if (start < 0) return bytes;
-  const lead = bytes[start]!;
-  const length = lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : lead >= 0xc0 ? 2 : 1;
-  if (start + length > end) end = start;
-  return bytes.subarray(0, end);
 }

@@ -29,6 +29,7 @@ import {
   type ToolRunner,
 } from "./chatController";
 import { CodeModeSwitch } from "./codeMode";
+import { TemporaryOutputFiles } from "./commandOutput";
 import { RUN_COMMAND_TOOL } from "./commands";
 import { type ConversationRecord, newConversationId, serializeSummary } from "./conversation";
 import { type MemoryFiles, memoryFiles } from "./conversationFixture";
@@ -58,7 +59,7 @@ import { composeSummaryPrompt, composeSystemPrompt, type InstructionFile, type S
 import { createTlsFixture, removeTlsFixture } from "./tlsFixture";
 import { toolDefinitions } from "./toolCalls";
 import { workspaceToolRunner } from "./toolRunner";
-import { READ_TOOLS, runReadTool, type ToolResult } from "./tools";
+import { READ_TOOLS, ripgrepCandidates, runReadTool, type ToolResult } from "./tools";
 import { vllmOpening, vllmReasoningRest } from "./vllmFixture";
 import { approvalApplier, fileApplier, runWriteTool, WRITE_TOOLS, type WriteApprovalHost } from "./writeTools";
 
@@ -7672,6 +7673,81 @@ describe("ChatController turn events", () => {
       expect(state().entries.at(-1)).toMatchObject({ content: "Second.", status: "done" });
       expect(events).toEqual([done, done]);
     });
+  });
+});
+
+describe("ChatController long command output", () => {
+  test("the end of a long failing output reaches the model, its file readable and never writable", async () => {
+    const prefix = "long-output";
+    const base = realpathSync(mkdtempSync(join(tmpdir(), "broke-code-long-output-")));
+    const workspace = join(base, "ws");
+    mkdirSync(workspace);
+    const outputFiles = new TemporaryOutputFiles(base);
+    const tools = workspaceToolRunner(
+      () => [{ name: "ws", path: workspace }],
+      { ripgrepCandidates: ripgrepCandidates(undefined, process.env.PATH) },
+      (roots) => fileApplier(roots),
+      () => ({ shell: "/bin/sh", timeoutMs: 10_000, outputFiles }),
+    );
+    const controller = new ChatController({
+      apiKeys: { get: async () => undefined },
+      workspaceState: memoryStore(),
+      publish: () => {},
+      mentions: noMentions,
+      store: new ConversationStore(memoryFiles()),
+      providerSupport: new ProviderSupport(),
+      ...noTools,
+      tools,
+    });
+    const state = () => controller.snapshot;
+    const steps = () => state().entries.flatMap((entry) => (entry.role === "tool" ? [entry] : []));
+    try {
+      controller.setProviders({
+        providers: [{ name: "Long", baseUrl: `http://localhost:${server.port}/${prefix}/v1` }],
+        skipped: [],
+      });
+      await until(state, (s) => s.model === "m");
+      const command = "seq 1 2500; echo 'error: boom'; exit 1";
+      scripts.set(prefix, [
+        { content: `<run_command>\n<command>${command}</command>\n</run_command>` },
+        { content: "It failed." },
+      ]);
+      const sent = controller.send("test it");
+      await until(state, (s) => s.approval !== undefined);
+      controller.approve(state().approval!.id);
+      await sent;
+      expect(steps()).toHaveLength(1);
+      expect(steps()[0]).toMatchObject({ status: "error" });
+      expect(JSON.stringify(requests.get(prefix)?.at(-1))).toContain("2500\\nerror: boom\\nstderr: (empty)");
+      const path = / in (\/.+)\]/.exec(steps()[0]!.text)?.[1] ?? "";
+      expect(path).toStartWith(`${outputFiles.root()}/`);
+
+      const call = (tool: string, args: string) => ({
+        content: `<${tool}>\n<path>${path}</path>\n${args}\n</${tool}>`,
+      });
+      scripts.set(prefix, [
+        call("read_file", "<start_line>700</start_line>\n<end_line>701</end_line>"),
+        call("search", "<pattern>^error</pattern>"),
+        call("write_file", "<content>changed</content>"),
+        call("edit_file", "<old>error</old>\n<new>fine</new>"),
+        { content: "Read." },
+      ]);
+      await controller.send("read on");
+      const [, read, found, write, edit] = steps();
+      expect(read).toMatchObject({ status: "ok", text: expect.stringContaining("\n700\n701\n") });
+      expect(found).toMatchObject({ status: "ok", text: expect.stringContaining("2501:error: boom") });
+      for (const refused of [write, edit]) {
+        expect(refused).toMatchObject({
+          status: "error",
+          text: expect.stringContaining("the path is outside the workspace folders"),
+        });
+      }
+      expect(readFileOr(path)).toEndWith("2500\nerror: boom\n");
+    } finally {
+      controller.dispose();
+      outputFiles.dispose();
+      rmSync(base, { recursive: true, force: true });
+    }
   });
 });
 

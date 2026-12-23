@@ -133,6 +133,11 @@ of the user setting `brokeCode.deniedCommands`. It catches a known risky command
 command can be spelled to slip past it; the sandbox is.
 _Avoid_: blocklist, blacklist, forbidden command
 
+**Command output folder**:
+The window's private temporary folder that holds what a command wrote when its result shows only the start and the end.
+The read tools may read it, the write tools may not, and it is removed when the window closes.
+_Avoid_: log folder, output cache
+
 **Queued message**:
 A message the user sends while a reply is in flight (an agent turn or a summary). It waits, under the message box,
 and is sent as if typed then when a turn ends with a final answer or a summary succeeds, its mentions read and its

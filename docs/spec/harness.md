@@ -205,8 +205,10 @@ choice is read once per send, with the tools; everything after a call is read (t
   workspace only. `run_command` is not confined: its `cwd` must be a workspace folder, but an approved command runs
   with the user's rights and can read, change, or delete anything the user can, outside the workspace too; the
   approval is the only guard. In Full access, a command runs without a click inside the sandbox, which refuses its
-  writes outside the workspace (see "Full access" below). The one exception to the file tools' boundary is read-only access to the directories of
-  skills loaded in the current conversation that lie outside the workspace (ADR 0003):
+  writes outside the workspace (see "Full access" below). The file tools' boundary has two exceptions, both read-only: the folder cut command
+  outputs are saved in (see "Commands"), which the runner adds to the read-only roots of `read_file`, `list_files`, and
+  `search` (`ReadToolOptions.commandOutputRoot`) and which counts as no skill, and the directories of skills loaded in
+  the current conversation that lie outside the workspace (ADR 0003):
   - A skill is loaded when the conversation holds an `ok` `load_skill` step for its name, or a user entry whose
     `skill` is `loaded` (a `/<name>` message); an `error` step, a step dropped by Stop, a malformed call, and a
     `failed` user skill load nothing. Before each call the controller maps those names to folders through the current
@@ -474,10 +476,23 @@ choice is read once per send, with the tools; everything after a call is read (t
   it leads a process group of its own, with stdin closed (`ignore`, so a read gets end of file at once) and the host's
   environment.
   - The result's first line is `exit code N`, `killed by <signal>`, or `stopped after N seconds`, then a `stdout:` and
-    a `stderr:` section (`stdout: (empty)` when nothing came), each cut to its first 2,000 lines and 1 MiB (cut
-    between UTF-8 characters) with the mention truncation notice. It is `ok` only on exit code 0; a non-zero code, a
-    signal, a timeout, a spawn failure, and a rejection are `error`. The step row shows the command, then the exit code
-    (or signal, or timeout) and the result's line count.
+    a `stderr:` section (`stdout: (empty)` when nothing came), each cut on its own when over its caps (below). It is
+    `ok` only on exit code 0; a non-zero code, a signal, a timeout, a spawn failure, and a rejection are `error`. The
+    step row shows the command, then the exit code (or signal, or timeout) and the result's line count.
+  - A stream within 2,000 lines and 1 MiB shows whole. Over either, its first 500 and last 1,500 lines show, with one
+    line between them (`CapturedOutput`, `commandOutput.ts`): `[truncated: N lines left out here]`, or, over 1 MiB,
+    `[truncated: N lines left out or cut here]`, since a long line at the cut may show in part. Over 1 MiB, only the
+    first 256 KiB and a rolling last 768 KiB are kept, less a few bytes at the cut, both cut between UTF-8 characters,
+    so fewer lines may show. Memory stays at 1 MiB per stream whatever the command writes.
+  - The kept text of a cut stream is also saved, and the line between the two parts names the file by its absolute
+    path. The file holds the whole stream, or, over 1 MiB, its start and its end with a line `[N bytes left out here]`
+    between them, 1 MiB at most, so `read_file` takes it. `CommandEnv.outputFiles` is the port; the extension passes
+    `TemporaryOutputFiles`: one folder per window in the system's temporary folder (0700, files 0600), made at the
+    first save, the 20 newest files kept, removed on deactivation (a host that crashes leaves it to the system). A file
+    is named by its stream and content, so a command that fails the same way twice still gives the same text to the
+    repeated error check. A folder removed or swapped for a symlink since is never written through: a new one is made.
+    When the save fails, the cause is logged and the result names no path. An output holding a NUL byte is not saved,
+    since `read_file` refuses it as binary. The eval bench passes no port, so its results name no path. After a reload, the path in a saved conversation is refused.
   - `brokeCode.commandTimeoutSeconds` (integer, default 120, at least 1, `application` scope, read from `globalValue`
     at each command; capped at the longest timer delay, about 24 days). At the timeout, or on Stop, New chat, the other
     navigation, and deactivation during the run, the group gets SIGTERM (`process.kill(-pid)`), then SIGKILL two
