@@ -59,7 +59,7 @@ export async function readProblems(
 }
 
 /** One problem's line; `path` already workspace-relative. */
-function problemLine({ path, line, character, severity, message, source }: Diagnostic): string {
+export function problemLine({ path, line, character, severity, message, source }: Diagnostic): string {
   const text = `${path}:${line + 1}:${character + 1} ${severity} ${oneLine(message)}`;
   return source ? `${text} (${source})` : text;
 }

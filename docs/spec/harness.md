@@ -205,6 +205,65 @@ choice is read once per send, with the tools; everything after a call is read (t
   the boundary's refusals are as for the write. Each refusal leaves the file as it is. Residual race, accepted as for
   the write: a write landing between the last read and the unlink is lost with the file.
 
+### The error report of a written change
+
+- The extension wraps the write tools' applier in `reportingApplier` (`src/core/errorReport.ts`): the `ok` result of a
+  change that was written is followed by the errors VS Code reports for that file, severity error only. Example:
+
+  ```text
+  edit_file: replaced the passage in src/a.ts.
+  New errors VS Code reports in this file since the change: 1
+  src/a.ts:12:5 error Cannot find name 'total'. (ts)
+  Errors already there before the change: 2
+  ```
+
+  Each line is written as `@problems` writes it, sorted by position, at most 20, then `[N more errors not shown]`. The
+  last line shows only when there are such errors.
+- New means not accounted for by the errors from before the write, one for one, never by line number, since a change
+  moves the lines below it: matched first by message, source, and the text of the error's own line, then the rest by
+  message and source. A created file has no errors from before, so all of its errors are new.
+- When the errors from before the write are not known, none is called new: the lead line reads "Errors VS Code reports
+  in this file (some may have been there before the change): N", and every error is listed under it.
+- The host opens an existing file in the background before the approval request, never showing it, so the time the user
+  takes to decide is time its language service has. Its language id decides how its errors are read, both before the
+  write and after it, when the file is opened (again). Each of the two reads takes at most 2 seconds, and Stop ends it.
+- TypeScript and JavaScript (`typescript`, `typescriptreact`, `javascript`, `javascriptreact`): asked for, since VS
+  Code's TypeScript extension reports by itself only for files open in a tab. Its command `typescript.tsserverRequest`
+  answers `syntacticDiagnosticsSync` and `semanticDiagnosticsSync` about the text the editor holds, with or without a
+  tab. The write waits for the first answer; the second is asked for once the editor holds the new text. No answer
+  before the write leaves those errors unknown; none after it gives no report. The extension disabled, a command that
+  fails, or validation turned off in the settings (`js/ts.validate.enabled`, `typescript.validate.enable`,
+  `javascript.validate.enable`) gives no report either. Only the TypeScript extension's own errors are listed, not
+  another extension's, such as a linter's: waiting for one would cost each clean change the whole 2 seconds. Its style
+  checks, such as an unused variable, are left out as the warnings the editor shows, unless
+  `reportStyleChecksAsWarnings` is off.
+- `plaintext`: no language service, so no wait and no report. Nor for a write that changes only line breaks, in any
+  language: it adds no error.
+- Every other language: the report depends on the language's extension, and some report only for files open in a tab, as
+  VS Code's JSON extension does. The errors from before are known when VS Code already held a diagnostic for the file
+  loaded with its planned text, or has reported on that text since, and nothing changed for 300 ms. The write waits for
+  the file to open, never for these errors, so an auto-approved write of a file that was not open usually leaves them
+  unknown, and so does the first error in a clean file its language service had no reason to report on. After the write,
+  the report waits for a diagnostics change that comes while the editor holds the new text, then for 300 ms without
+  another. A change from before the write never counts.
+- The errors from before are read between Accept and the second check for unsaved changes, so text typed during that wait
+  refuses the write, and Stop during it cancels the write.
+- The report never says that a file is clean. With no new error, or when nothing came in time, the result is the tool's
+  own text alone: nothing tells the two apart. Accepted costs, for the languages that are not asked: a write to a file
+  whose language service reports nothing, such as a clean file that stays clean, takes the whole 2 seconds; and a
+  service that answers after a faster one has gone quiet is missed.
+- Accepted limits. In a language that is not asked, a document already open whose diagnostics have not caught up with a
+  save made just before the change may make an old error read as new: requiring a fresh diagnostics change before each
+  write would leave the errors from before unknown for nearly every write. A file written through a symlinked folder,
+  whose document VS Code knows under its other path, gets no report.
+- Stop during the wait after the write ends the turn as at any other moment of a call, its step dropped; the change is recorded before
+  the wait, so "Undo changes" holds it. A host that fails is logged and adds nothing: a written change never becomes an
+  error. A rejected, cancelled, refused, failed, or `alreadyWritten` change adds nothing.
+- A write a script makes gets no report: its result is a value the script reads, whose shape must not change.
+- The step row shows a write's own line counts, never the lines of its result, so the report does not change it. The
+  tools' descriptions and the system prompt do not mention the report. The eval bench has no language service and no
+  report; no eval was run for it.
+
 ## Workspace boundary
 
 - The file tools (`read_file`, `list_files`, `search`, `write_file`, `edit_file`, and `load_skill`) act inside the open

@@ -105,6 +105,15 @@ Ask and Auto-edit it runs without asking, in the **sandbox**, the clicked run in
 and so does one a **denied command** matches. "Manage always-run commands" in the Command Palette removes it.
 _Avoid_: allowlist, trusted command, whitelisted command
 
+**Error report**:
+The errors VS Code reports for a file after `write_file` or `edit_file` changed it, added to the call's result: those
+new since the change, one line each, and how many were already there. When the errors from before the change are not
+known, it lists the file's errors without calling any new. TypeScript and JavaScript files are checked on demand; for
+the others it depends on the language's extension, and some, such as JSON's, report only for files open in a tab. Left
+out when it has no error to list or VS Code reports nothing in time, so its absence never means that the file is clean.
+A script's writes get none.
+_Avoid_: diagnostics check, lint feedback, problems (that is `@problems`)
+
 **Question**:
 One question the model asks the user inside an agent turn with the `ask_user` tool, when only the user can settle a
 choice. The chat shows it where an **approval** shows, with the options the model proposes and a field for another
