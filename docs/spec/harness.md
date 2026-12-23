@@ -205,8 +205,10 @@ choice is read once per send, with the tools; everything after a call is read (t
   workspace only. `run_command` is not confined: its `cwd` must be a workspace folder, but an approved command runs
   with the user's rights and can read, change, or delete anything the user can, outside the workspace too; the
   approval is the only guard. In Full access, a command runs without a click inside the sandbox, which refuses its
-  writes outside the workspace (see "Full access" below). The one exception to the file tools' boundary is read-only access to the directories of
-  skills loaded in the current conversation that lie outside the workspace (ADR 0003):
+  writes outside the workspace (see "Full access" below). The file tools' boundary has two exceptions, both read-only: the folder cut command
+  outputs are saved in (see "Commands"), which the runner adds to the read-only roots of `read_file`, `list_files`, and
+  `search` (`ReadToolOptions.commandOutputRoot`) and which counts as no skill, and the directories of skills loaded in
+  the current conversation that lie outside the workspace (ADR 0003):
   - A skill is loaded when the conversation holds an `ok` `load_skill` step for its name, or a user entry whose
     `skill` is `loaded` (a `/<name>` message); an `error` step, a step dropped by Stop, a malformed call, and a
     `failed` user skill load nothing. Before each call the controller maps those names to folders through the current
@@ -474,10 +476,23 @@ choice is read once per send, with the tools; everything after a call is read (t
   it leads a process group of its own, with stdin closed (`ignore`, so a read gets end of file at once) and the host's
   environment.
   - The result's first line is `exit code N`, `killed by <signal>`, or `stopped after N seconds`, then a `stdout:` and
-    a `stderr:` section (`stdout: (empty)` when nothing came), each cut to its first 2,000 lines and 1 MiB (cut
-    between UTF-8 characters) with the mention truncation notice. It is `ok` only on exit code 0; a non-zero code, a
-    signal, a timeout, a spawn failure, and a rejection are `error`. The step row shows the command, then the exit code
-    (or signal, or timeout) and the result's line count.
+    a `stderr:` section (`stdout: (empty)` when nothing came), each cut on its own when over its caps (below). It is
+    `ok` only on exit code 0; a non-zero code, a signal, a timeout, a spawn failure, and a rejection are `error`. The
+    step row shows the command, then the exit code (or signal, or timeout) and the result's line count.
+  - A stream within 2,000 lines and 1 MiB shows whole. Over either, its first 500 and last 1,500 lines show, with one
+    line between them (`CapturedOutput`, `commandOutput.ts`): `[truncated: N lines left out here]`, or, over 1 MiB,
+    `[truncated: N lines left out or cut here]`, since a long line at the cut may show in part. Over 1 MiB, only the
+    first 256 KiB and a rolling last 768 KiB are kept, less a few bytes at the cut, both cut between UTF-8 characters,
+    so fewer lines may show. Memory stays at 1 MiB per stream whatever the command writes.
+  - The kept text of a cut stream is also saved, and the line between the two parts names the file by its absolute
+    path. The file holds the whole stream, or, over 1 MiB, its start and its end with a line `[N bytes left out here]`
+    between them, 1 MiB at most, so `read_file` takes it. `CommandEnv.outputFiles` is the port; the extension passes
+    `TemporaryOutputFiles`: one folder per window in the system's temporary folder (0700, files 0600), made at the
+    first save, the 20 newest files kept, removed on deactivation (a host that crashes leaves it to the system). A file
+    is named by its stream and content, so a command that fails the same way twice still gives the same text to the
+    repeated error check. A folder removed or swapped for a symlink since is never written through: a new one is made.
+    When the save fails, the cause is logged and the result names no path. An output holding a NUL byte is not saved,
+    since `read_file` refuses it as binary. The eval bench passes no port, so its results name no path. After a reload, the path in a saved conversation is refused.
   - `brokeCode.commandTimeoutSeconds` (integer, default 120, at least 1, `application` scope, read from `globalValue`
     at each command; capped at the longest timer delay, about 24 days). At the timeout, or on Stop, New chat, the other
     navigation, and deactivation during the run, the group gets SIGTERM (`process.kill(-pid)`), then SIGKILL two
@@ -599,8 +614,18 @@ choice is read once per send, with the tools; everything after a call is read (t
   `malformedCalls`, and a call that parses, or a call Plan refuses, resets that count. Consecutive `error` steps for
   the same tool repeating either the same trimmed error text or the same arguments (`FailureLoopTracker` in
   `failureLoop.ts`) append a short redirect note (`REPEATED_ERROR_NUDGE`) on the second failure (when the turn is not
-  already halting on `stepLimit`) and halt the turn with reason `repeatedErrors` on the third (`MAX_REPEATED_ERRORS`);
-  any `ok` or `malformed` step resets the streak. Stop ends the turn at once, during a reply or a tool
+  already halting on `stepLimit`) and halt the turn with reason `repeatedErrors` on the third (`MAX_REPEATED_ERRORS`).
+  An `ok` step of a read tool (`READ_TOOLS`) between two failures changes nothing, so it keeps the streak when the next
+  failure has the same tool and the same arguments; with other arguments that failure is a new attempt and starts a new
+  streak, even with the same error text. Any other `ok` step, or a `malformed` one, resets the streak. A call the user
+  rejected, or a `run_script` call whose script made a call the user rejected, is a decision and not a failure: it
+  resets the streak, gets no note, and never halts the turn this way. A command the denied list refuses in Full access
+  still counts as a failure. The same `ok`
+  read (tool, arguments, and exact result) repeated with no other step between gets a note (`REPEATED_READ_NUDGE`) on
+  the third (when the turn is not already halting on `stepLimit`) and halts the turn with reason `repeatedReads` on the
+  fifth (`MAX_REPEATED_READS`). A later re-read never counts, since the older result may have been left out of the
+  request (`KEPT_RECENT_STEPS`, below), an automatic summary starts the count again, since it replaces the results, and
+  neither does a repeated `ok` `run_command`, since polling is legitimate. Stop ends the turn at once, during a reply or a tool
   run: the step in flight is dropped, nothing later runs, and the record is saved as it stands. A failed reply ends
   the turn `failed`; so does an unexpected exception inside the turn (a bug), with an `internal` error giving its
   message, logged with its stack, so the composer never stays locked. Truncate tool results longer than about 2,000 lines and say so in the result.

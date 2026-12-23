@@ -26,7 +26,7 @@ export type LastTurnActions = { user: number; reply: number; continues: boolean 
  * own automatic summary and an unsent summary (failed, stopped, halted, empty) do not count. Retry shows under the
  * turn's last reply that is not a summary (a summary that took the turn's only reply otherwise), whatever it ended on;
  * Continue also needs the last entry not to be a summary and that reply to have ended `stopped`, or `halted` on the
- * step limit or on malformed calls. A `contextFull` halt would only halt again.
+ * step limit, malformed calls, repeated errors, or repeated reads. A `contextFull` halt would only halt again.
  */
 export function lastTurnActions(entries: readonly ChatEntry[]): LastTurnActions | undefined {
   const user = entries.findLastIndex((entry) => entry.role === "user");
@@ -47,7 +47,8 @@ export function lastTurnActions(entries: readonly ChatEntry[]): LastTurnActions 
     (ended?.status === "halted" &&
       (ended.haltReason === "stepLimit" ||
         ended.haltReason === "malformedCalls" ||
-        ended.haltReason === "repeatedErrors"));
+        ended.haltReason === "repeatedErrors" ||
+        ended.haltReason === "repeatedReads"));
   const endsOnSummary = last.role === "assistant" && last.summary === true;
   return { user, reply, continues: stopped && !endsOnSummary };
 }

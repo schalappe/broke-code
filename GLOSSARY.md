@@ -41,7 +41,8 @@ _Avoid_: last reply, plan entry
 
 **Continue**:
 A new user message, shown as "Continue", that asks the model to carry on from where its last agent turn stopped:
-offered after **Stop**, the step limit, or three malformed calls, never after a context-full stop. It removes nothing.
+offered after **Stop**, the step limit, three malformed calls, or a repeated failing call or read, never after a
+context-full stop. It removes nothing.
 _Avoid_: resume, keep going
 
 **Edit**:
@@ -142,6 +143,11 @@ An entry Full access refuses a command for, and any mode the **check command**, 
 of the user setting `brokeCode.deniedCommands`. It catches a known risky command early and is never the guard, since a
 command can be spelled to slip past it; the sandbox is.
 _Avoid_: blocklist, blacklist, forbidden command
+
+**Command output folder**:
+The window's private temporary folder that holds what a command wrote when its result shows only the start and the end.
+The read tools may read it, the write tools may not, and it is removed when the window closes.
+_Avoid_: log folder, output cache
 
 **Queued message**:
 A message the user sends while a reply is in flight (an agent turn or a summary). It waits, under the message box,

@@ -4013,9 +4013,9 @@ describe("retry and continue", () => {
     }
   });
 
-  test("Continue shows only after Stop, a step-limit halt, or a malformed-calls halt", () => {
+  test("Continue shows only after Stop or a halt other than a full context", () => {
     expect(html([question, reply("stopped")])).toContain(CONTINUE);
-    for (const haltReason of ["stepLimit", "malformedCalls"] as const) {
+    for (const haltReason of ["stepLimit", "malformedCalls", "repeatedErrors", "repeatedReads"] as const) {
       const shown = html([question, reply("halted", { haltReason }), readStep]);
       expect(count(shown, CONTINUE)).toBe(1);
       expect(shown).toContain(RETRY);
